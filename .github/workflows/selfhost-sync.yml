@@ -6,7 +6,7 @@ name: Self-hosted sync
 on:
   workflow_dispatch:
   push:
-    branches: [selfhost-sync]
+    branches: [main, selfhost-sync]
 
 jobs:
   xcode-matrix:
