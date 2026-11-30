@@ -1,0 +1,281 @@
+name: TVBox
+options:
+  bundleIdPrefix: com.tvbox
+  developmentLanguage: en
+  knownRegions: [en, zh-Hans, zh-Hant, ja]
+  deploymentTarget:
+    macOS: '15.0'
+    iOS: '17.0'
+    tvOS: '17.0'
+settings:
+  base:
+    SWIFT_VERSION: '6.0'
+    # SwiftUI sometimes builds ForEach/LazyVGrid content off the main thread (crash reports from iOS 18,
+    # 26 and 27). Swift 6's runtime isolation check then traps in those @MainActor view closures
+    # (_dispatch_assert_queue_fail in SitesView/SiteView grids). Swift 5 had no such check, and building
+    # a view there is safe, so keep the compile-time checks and drop the runtime trap.
+    # https://developer.apple.com/forums/thread/802729
+    OTHER_SWIFT_FLAGS: $(inherited) -Xfrontend -disable-dynamic-actor-isolation
+    MARKETING_VERSION: '1.8.34'
+    CURRENT_PROJECT_VERSION: '72'
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: Yingxia
+    INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.entertainment
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ''
+    # Config/iCloud.entitlements once the App IDs and profiles have iCloud (Sources/TVCore/CloudSync.swift).
+    ICLOUD_ENTITLEMENTS: ''
+    # YES once the App IDs and profiles have Sign in with Apple, with an entitlements file that has it
+    # (Config/AppleSignIn.entitlements or Config/iCloud-AppleSignIn.entitlements as ICLOUD_ENTITLEMENTS). Info.plist's
+    # YingxiaAppleSignIn tells the app (App/AccountStore.swift); Telegram sign-in works without it.
+    APPLE_SIGN_IN: 'NO'
+    # Debug builds only: another accounts server baked in, e.g. Services/accounts/test/serve.mjs on the Mac's LAN address
+    # for a phone (ACCOUNTS_SERVER=http://192.168.1.2:8790). Release builds ignore it.
+    ACCOUNTS_SERVER: ''
+    # The viewer's own sync server (Sources/TVCore/ServerSyncStore.swift): yingxia-sync over HTTPS.
+    # Both set: favorites, Continue Watching, subscriptions and the source order sync there instead of
+    # iCloud, and the build needs no iCloud entitlement. Either empty: the app uses iCloud as before.
+    SYNC_SERVER: ''
+    SYNC_TOKEN: ''
+packages:
+  # Symlinks to the root Package.swift, Sources, Vendor and Tests. Xcode walks every file under a
+  # local package before building, so pointing it at the repo root made it scan build/ (minutes).
+  TVCore:
+    path: Packages/TVCore
+  # Mac updates (App/MacUpdater.swift). Scripts/make-appcast.sh uses the same version's tools.
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.0
+  # The Mac detail page's aurora backdrop (App/DetailAurora.swift).
+  ColorfulX:
+    url: https://github.com/Lakr233/ColorfulX
+    # 6.1.1 is no help: its DisplayLink dependency also declares swift-tools 6.2, so Xcode 26 is required
+    # either way. Build with 26.2, the 26 line that does not reject upstream's constructs.
+    exactVersion: 6.2.1
+targetTemplates:
+  SharedApp:
+    type: application
+    sources:
+      - path: App
+      # Release notes the website publishes; the bundled copy shows What's New offline.
+      - path: website/public/releases.json
+        buildPhase: resources
+    dependencies:
+      - package: TVCore
+    info:
+      path: Config/Info-${target_name}.plist
+      properties:
+        CFBundleDisplayName: Yingxia
+        CFBundleDevelopmentRegion: en
+        CFBundleLocalizations: [en, zh-Hans, zh-Hant, ja]
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: Connect to the local media and subscription services you configure, and find Yingxia on your other devices.
+        # Play On (Sources/TVCore/PlayOn.swift): iOS browses and advertises only the Bonjour types listed here.
+        NSBonjourServices: [_yingxia._tcp]
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        # Whether this build signs in with Apple (App/AccountStore.swift): the APPLE_SIGN_IN setting.
+        YingxiaAppleSignIn: $(APPLE_SIGN_IN)
+        YingxiaAccountsServer: $(ACCOUNTS_SERVER)
+        # Where the library syncs (Sources/TVCore/ServerSyncStore.swift): empty means iCloud.
+        YingxiaSyncServer: $(SYNC_SERVER)
+        YingxiaSyncToken: $(SYNC_TOKEN)
+targets:
+  TVBox-macOS:
+    templates: [SharedApp]
+    platform: macOS
+    sources:
+      - path: App
+      - path: Config/macOS/Assets.xcassets
+      # Artwork of the icons in Settings › App Icon, drawn as the Dock icon (Design/make-app-icons.swift).
+      - path: Config/AppIcons.xcassets
+      - path: build/ScriptHost
+        type: folder
+        buildPhase: resources
+      - path: build/PythonHost
+        type: folder
+        buildPhase: resources
+      - path: build/JavaHost
+        type: folder
+        buildPhase: resources
+    preBuildScripts:
+      - name: Embed Dandanplay API configuration
+        script: '"$SRCROOT/Scripts/embed-dandanplay-config.py"'
+        basedOnDependencyAnalysis: false
+      - name: Check the bundled Java host
+        script: '"$SRCROOT/Scripts/check-java-host.sh" "$SRCROOT/build/JavaHost/host.jar" && touch "$DERIVED_FILE_DIR/java-host-checked"'
+        # Declared, so the script sandbox lets it read them and it runs again only when one changes.
+        inputFiles:
+          - $(SRCROOT)/Scripts/check-java-host.sh
+          - $(SRCROOT)/Runtime/JavaHost/src/main/java/tvbox/runtime/BytecodeCompatibility.java
+          - $(SRCROOT)/build/JavaHost/host.jar
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/java-host-checked
+    dependencies:
+      - package: Sparkle
+      - package: ColorfulX
+    info:
+      properties:
+        # yingxia://import, the link a web page uses to hand over a subscription (#167). The same scheme
+        # carries the Douyin sign-in on iPhone, where the target below registers it.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.tvbox.yingxia.handoff
+            CFBundleURLSchemes: [yingxia]
+        # Open With: a .json, .m3u, .txt, .py or .js file opens as a subscription (#983, App/TVBoxApp.swift).
+        # Alternate, so Yingxia is offered but never becomes the default app for these types.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Subscription File
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.json, public.m3u-playlist, public.plain-text, public.python-script, com.netscape.javascript-source]
+        # Sparkle (App/MacUpdater.swift) picks the appcast for the package in code. Every update must be signed
+        # with this key (private half: ~/.sparkle/yingxia_ed25519.key on the release Mac), and so must the appcast.
+        SUPublicEDKey: GH90e0snzIFHgk1wn+91KyrD6jbOnOu7sC7GJPWdG6c=
+        SUEnableAutomaticChecks: true
+        SUAutomaticallyUpdate: true
+        SUScheduledCheckInterval: 21600
+        SUVerifyUpdateBeforeExtraction: true
+        SURequireSignedFeed: true
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.jo32.yingxia.macos
+      CODE_SIGN_ENTITLEMENTS: $(ICLOUD_ENTITLEMENTS)
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  TVBox-iOS:
+    templates: [SharedApp]
+    preBuildScripts:
+      - name: Embed Dandanplay API configuration
+        script: '"$SRCROOT/Scripts/embed-dandanplay-config.py"'
+        basedOnDependencyAnalysis: false
+    platform: iOS
+    sources:
+      - path: Runtime/AppleRuntime/Native/AppleRuntime.m
+      # Python sources: opens the CPython that the embed step below adds (Scripts/build-apple-python.sh).
+      - path: Runtime/AppleRuntime/Native/ApplePython.c
+      # App icons, Classic (the app's own) and the alternates Settings › App Icon offers, from
+      # Design/make-app-icons.swift. Classic's dark and tinted versions are generated by Design/make-ios-icon.swift.
+      - path: Config/iOS/Assets.xcassets
+      # The same icons' artwork for the picker.
+      - path: Config/AppIcons.xcassets
+      - path: Config/iOS/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    postBuildScripts:
+      - name: Embed on-device Java runtime
+        script: |
+          set -eu
+          RUNTIME="$SRCROOT/build/AppleRuntime/$PLATFORM_NAME"
+          test -f "$RUNTIME/lib/libTVAppleRuntime.a"
+          "$SRCROOT/Scripts/check-java-host.sh" "$RUNTIME/Resources/JavaHost/host.jar"
+          "$SRCROOT/Scripts/check-apple-runtime.sh" "$RUNTIME"
+          rsync -a --delete "$RUNTIME/Resources/lib/" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/lib/"
+          rsync -a --delete "$RUNTIME/Resources/JavaHost/" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/JavaHost/"
+        basedOnDependencyAnalysis: false
+      - name: Embed on-device Python runtime
+        script: '"$SRCROOT/Scripts/embed-apple-python.sh"'
+        basedOnDependencyAnalysis: false
+      - name: Embed on-device Node runtime
+        script: '"$SRCROOT/Scripts/embed-node-mobile.sh"'
+        basedOnDependencyAnalysis: false
+    settings:
+      HEADER_SEARCH_PATHS: $(inherited) $(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include
+      OTHER_LDFLAGS: $(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics
+      ENABLE_USER_SCRIPT_SANDBOXING: NO
+      ENABLE_DEBUG_DYLIB: NO
+      # An archive (TestFlight) strips every symbol by default, but the embedded JVM looks up its jimage
+      # and JNI entry points with dlsym; keep the global ones that -export_dynamic exports.
+      STRIP_STYLE: non-global
+      ARCHS: arm64
+      PRODUCT_BUNDLE_IDENTIFIER: com.jo32.yingxia.ios
+      CODE_SIGN_ENTITLEMENTS: $(ICLOUD_ENTITLEMENTS)
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      # Keep in step with AppIconChoice (App/AppIcons.swift).
+      ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-MediaPocketGray AppIcon-MediaLayers AppIcon-PlayTriangle AppIcon-SealMusic AppIcon-ShibaManga AppIcon-CatCinema AppIcon-AnimalTrio AppIcon-Panda AppIcon-Arc AppIcon-Classic AppIcon-Aurora AppIcon-Porcelain AppIcon-Obsidian AppIcon-Azure AppIcon-Daybreak AppIcon-Iris AppIcon-Lagoon AppIcon-RoseQuartz AppIcon-Citrus AppIcon-Cosmic
+      TARGETED_DEVICE_FAMILY: '1,2'
+    info:
+      properties:
+        ITSAppUsesNonExemptEncryption: false
+        # Let UIKit and Core Animation use ProMotion rates during gestures and transitions.
+        CADisableMinimumFrameDurationOnPhone: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        # Save Frame in the player (#1342), and Save Code to Photos, where a sign-in code can be scanned by the app on the same phone.
+        NSPhotoLibraryAddUsageDescription: Adds frames you save from videos, and sign-in codes, to Photos.
+        # Downloads keep going in the background as continued-processing tasks (iOS 26, App/DownloadsView.swift).
+        BGTaskSchedulerPermittedIdentifiers: [$(PRODUCT_BUNDLE_IDENTIFIER).downloads.*]
+        # The video plays on a connected display (App/ExternalDisplay.swift). iOS 27 also needs the scene
+        # accessory the player screen registers; earlier systems offer the scene from this role alone.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:
+              - UISceneConfigurationName: External Display
+                UISceneDelegateClassName: ExternalDisplaySceneDelegate
+        # yingxia://douyin-login, the code an Apple TV shows to receive the Douyin sign-in.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.tvbox.yingxia.handoff
+            CFBundleURLSchemes: [yingxia]
+        # The share sheet and Open In: a .json, .m3u, .txt, .py or .js file opens as a subscription (#983,
+        # App/TVBoxApp.swift). Alternate, so Yingxia is offered but never becomes the default app for these types;
+        # in place, so the app copies the file itself and Open In leaves no copy in Documents/Inbox.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Subscription File
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.json, public.m3u-playlist, public.plain-text, public.python-script, com.netscape.javascript-source]
+        LSSupportsOpeningDocumentsInPlace: true
+  TVBox-tvOS:
+    templates: [SharedApp]
+    preBuildScripts:
+      - name: Embed Dandanplay API configuration
+        script: '"$SRCROOT/Scripts/embed-dandanplay-config.py"'
+        basedOnDependencyAnalysis: false
+    platform: tvOS
+    sources:
+      - path: Runtime/AppleRuntime/Native/AppleRuntime.m
+      # Python sources: opens the CPython that the embed step below adds (Scripts/build-apple-python.sh).
+      - path: Runtime/AppleRuntime/Native/ApplePython.c
+      # Layered app icon, its alternates and the top shelf images, generated by Design/make-tvos-icon.swift.
+      - path: Config/tvOS/Assets.xcassets
+      # The icons' artwork for Settings › App Icon and AppMark.
+      - path: Config/AppIcons.xcassets
+      - path: Config/tvOS/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    postBuildScripts:
+      - name: Embed on-device Java runtime
+        script: |
+          set -eu
+          RUNTIME="$SRCROOT/build/AppleRuntime/$PLATFORM_NAME"
+          test -f "$RUNTIME/lib/libTVAppleRuntime.a"
+          "$SRCROOT/Scripts/check-java-host.sh" "$RUNTIME/Resources/JavaHost/host.jar"
+          "$SRCROOT/Scripts/check-apple-runtime.sh" "$RUNTIME"
+          rsync -a --delete "$RUNTIME/Resources/lib/" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/lib/"
+          rsync -a --delete "$RUNTIME/Resources/JavaHost/" "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/JavaHost/"
+        basedOnDependencyAnalysis: false
+      - name: Embed on-device Python runtime
+        script: '"$SRCROOT/Scripts/embed-apple-python.sh"'
+        basedOnDependencyAnalysis: false
+      - name: Embed on-device Node runtime
+        script: '"$SRCROOT/Scripts/embed-node-mobile.sh"'
+        basedOnDependencyAnalysis: false
+    settings:
+      HEADER_SEARCH_PATHS: $(inherited) $(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/include
+      OTHER_LDFLAGS: $(inherited) -Wl,-force_load,$(SRCROOT)/build/AppleRuntime/$(PLATFORM_NAME)/lib/libTVAppleRuntime.a -Wl,-export_dynamic -lc++ -lz -liconv -framework Security -framework CoreGraphics
+      ENABLE_USER_SCRIPT_SANDBOXING: NO
+      ENABLE_DEBUG_DYLIB: NO
+      # An archive (TestFlight) strips every symbol by default, but the embedded JVM looks up its jimage
+      # and JNI entry points with dlsym; keep the global ones that -export_dynamic exports.
+      STRIP_STYLE: non-global
+      ARCHS: arm64
+      PRODUCT_BUNDLE_IDENTIFIER: com.jo32.yingxia.tv
+      CODE_SIGN_ENTITLEMENTS: $(ICLOUD_ENTITLEMENTS)
+      ASSETCATALOG_COMPILER_APPICON_NAME: App Icon & Top Shelf Image
+    info:
+      properties:
+        ITSAppUsesNonExemptEncryption: false
+        # The alternate icons (Settings › App Icon), image stacks in Config/tvOS/Assets.xcassets. tvOS takes them as an
+        # array of names. ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES would make actool write iOS's dictionary form,
+        # which App Store Connect refuses for tvOS (ITMS-90471, "missing the Alternate Icon asset").
+        # Keep in step with AppIconChoice (App/AppIcons.swift) and the iOS list above.
+        CFBundleIcons:
+          CFBundleAlternateIcons: [AppIcon-MediaPocketGray, AppIcon-MediaLayers, AppIcon-PlayTriangle, AppIcon-SealMusic, AppIcon-ShibaManga, AppIcon-CatCinema, AppIcon-AnimalTrio, AppIcon-Panda, AppIcon-Arc, AppIcon-Classic, AppIcon-Aurora, AppIcon-Porcelain, AppIcon-Obsidian, AppIcon-Azure, AppIcon-Daybreak, AppIcon-Iris, AppIcon-Lagoon, AppIcon-RoseQuartz, AppIcon-Citrus, AppIcon-Cosmic]

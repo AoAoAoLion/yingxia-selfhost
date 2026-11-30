@@ -1,0 +1,232 @@
+import Foundation
+import Testing
+@testable import TVCore
+
+private final class DownloadCounts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Int] = [:]
+    func increment(_ key: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        values[key, default: 0] += 1
+        return values[key]!
+    }
+    func count(_ key: String) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return values[key, default: 0]
+    }
+}
+
+private final class DownloadProtocol: URLProtocol, @unchecked Sendable {
+    static let counts = DownloadCounts()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let count = Self.counts.increment(url.absoluteString)
+        let conditional = url.path.contains("conditional") && request.value(forHTTPHeaderField: "If-None-Match") == "\"v1\""
+        let status = conditional ? 304 : (url.path.contains("retry") && count == 1 ? 503 : 200)
+        let body = url.path.contains("bytes") ? String(repeating: "p", count: 131_072) : (url.path.contains("changed") && count > 1 ? "plugin-v2" : "plugin")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) {
+            self.client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["ETag": "\"v1\"", "Content-Length": String(status == 304 ? 0 : body.utf8.count)])!, cacheStoragePolicy: .notAllowed)
+            if status != 304, url.path.contains("bytes") {
+                self.client?.urlProtocol(self, didLoad: Data(body.utf8.prefix(65_536)))
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+                    self.client?.urlProtocol(self, didLoad: Data(body.utf8.dropFirst(65_536)))
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+            } else {
+                if status != 304 { self.client?.urlProtocol(self, didLoad: Data(body.utf8)) }
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+    }
+    override func stopLoading() {}
+}
+
+private func downloadHTTP() -> HTTPClient {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [DownloadProtocol.self]
+    return HTTPClient(session: URLSession(configuration: configuration))
+}
+
+@Test func simultaneousSourcesShareOnePluginDownload() async throws {
+    let cache = PluginDownloads()
+    let http = downloadHTTP()
+    let url = URL(string: "https://example.com/\(UUID()).jar")!
+    try await withThrowingTaskGroup(of: Data.self) { group in
+        for _ in 0..<8 { group.addTask { try await cache.data(at: url, http: http) } }
+        for try await data in group { #expect(data == Data("plugin".utf8)) }
+    }
+    _ = try await cache.data(at: url, http: http)
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 1)
+}
+
+@Test func pluginDownloadFailureCanBeRetried() async throws {
+    let cache = PluginDownloads()
+    let http = downloadHTTP()
+    let url = URL(string: "https://example.com/retry/\(UUID()).jar")!
+    await #expect(throws: (any Error).self) { try await cache.data(at: url, http: http) }
+    #expect(try await cache.data(at: url, http: http) == Data("plugin".utf8))
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 2)
+}
+
+@Test func pluginDownloadCacheExpiresAndEvicts() async throws {
+    let http = downloadHTTP()
+    let expired = PluginDownloads(lifetime: 0)
+    let url = URL(string: "https://example.com/\(UUID()).jar")!
+    _ = try await expired.data(at: url, http: http)
+    _ = try await expired.data(at: url, http: http)
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 2)
+    let bounded = PluginDownloads()
+    let urls = (0..<5).map { _ in URL(string: "https://example.com/\(UUID()).jar")! }
+    for item in urls { _ = try await bounded.data(at: item, http: http) }
+    _ = try await bounded.data(at: urls[0], http: http)
+    #expect(DownloadProtocol.counts.count(urls[0].absoluteString) == 2)
+}
+
+
+@Test func pluginDiskCacheSurvivesRestartAndRepairsCorruption() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = URL(string: "https://example.com/\(UUID()).jar")!
+    let first = PluginDownloads(directory: folder)
+    let data = try await first.data(at: url, http: downloadHTTP())
+    #expect(PluginChecksum.sha256(data) == "5e689e2b01672bf33996e75d5e372ff60c536ce1599a1458e867cd8f4bef5160")
+    let restarted = PluginDownloads(directory: folder)
+    #expect(try await restarted.data(at: url, http: downloadHTTP()) == data)
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 1)
+    let artifact = folder.appendingPathComponent(PluginChecksum.sha256(data) + ".bin")
+    try Data("broken".utf8).write(to: artifact)
+    let repaired = PluginDownloads(directory: folder)
+    #expect(try await repaired.data(at: url, http: downloadHTTP()) == data)
+    #expect(try Data(contentsOf: artifact) == data)
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 2)
+}
+
+@Test func pluginDiskCacheRevalidatesAndDetectsSameURLChanges() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let conditional = URL(string: "https://example.com/conditional/\(UUID()).jar")!
+    let first = PluginDownloads(lifetime: 0, directory: folder)
+    let data = try await first.data(at: conditional, http: downloadHTTP())
+    let restarted = PluginDownloads(lifetime: 0, directory: folder)
+    // An expired disk copy is used at once and revalidated in the background.
+    #expect(try await restarted.data(at: conditional, http: downloadHTTP()) == data)
+    try await eventually { DownloadProtocol.counts.count(conditional.absoluteString) == 2 }
+    let changed = URL(string: "https://example.com/changed/\(UUID()).jar")!
+    let original = try await first.data(at: changed, http: downloadHTTP())
+    #expect(try await restarted.data(at: changed, http: downloadHTTP()) == original)
+    // The background refresh stores the new content for the next request.
+    let later = PluginDownloads(lifetime: 0, directory: folder)
+    var update = Data()
+    try await eventually {
+        update = (try? await later.data(at: changed, http: downloadHTTP())) ?? Data()
+        return update == Data("plugin-v2".utf8)
+    }
+    #expect(PluginChecksum.sha256(update) != PluginChecksum.sha256(original))
+    // The old immutable content remains available; existing sessions are not modified in place.
+    #expect(try Data(contentsOf: folder.appendingPathComponent(PluginChecksum.sha256(original) + ".bin")) == original)
+}
+
+private func eventually(_ condition: () async throws -> Bool) async throws {
+    let deadline = Date().addingTimeInterval(5)
+    while try await !condition() {
+        guard Date() < deadline else { Issue.record("Condition not met in time"); return }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+}
+
+@Test func pluginBuildProgressIsRequestScopedAndHasNoInventedPercentage() async throws {
+    let origin = URL(string: "https://example.com/progress")!
+    let site = Site(key: UUID().uuidString, name: "Test", type: 3, api: "csp_Test", raw: [:])
+    let progress = PluginPreparation(site: site, origin: origin)
+    progress.report(.downloading, received: 25, expected: 100)
+    #expect(PluginPreparation.snapshot(site: site, origin: origin)?.fraction == 0.25)
+    progress.report(.converting, converted: 8, reused: 10)
+    #expect(PluginPreparation.snapshot(site: site, origin: origin)?.fraction == nil)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("progress.json")
+    let monitor = progress.observe(file)
+    defer { monitor.cancel(); progress.finish() }
+    try Data(#"{"stage":"converting","converted":12,"reused":30}"#.utf8).write(to: file, options: .atomic)
+    let deadline = Date().addingTimeInterval(2)
+    while PluginPreparation.snapshot(site: site, origin: origin)?.converted != 12, Date() < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(PluginPreparation.snapshot(site: site, origin: origin)?.reused == 30)
+    progress.finish()
+    progress.report(.loading)
+    #expect(PluginPreparation.snapshot(site: site, origin: origin) == nil)
+}
+
+private final class TransferSamples: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [(PluginPreparation.Stage, Int64, Int64?)] = []
+    func add(_ stage: PluginPreparation.Stage, _ received: Int64, _ expected: Int64?) {
+        lock.lock(); defer { lock.unlock() }; samples.append((stage, received, expected))
+    }
+    var hasBytes: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return samples.contains { $0.0 == .downloading && $0.1 > 0 && $0.1 < 131_072 && $0.2 == 131_072 }
+    }
+}
+
+@Test func pluginDownloadReportsActualByteProgress() async throws {
+    let cache = PluginDownloads()
+    let samples = TransferSamples()
+    let url = URL(string: "https://example.com/bytes/\(UUID()).jar")!
+    _ = try await cache.data(at: url, http: downloadHTTP()) { stage, received, expected in
+        samples.add(stage, received, expected)
+    }
+    #expect(samples.hasBytes)
+}
+
+@Test func pluginProgressObservesUpdatesAfterAnExistingStaleFile() async throws {
+    let origin = URL(string: "https://example.com/stale-progress")!
+    let site = Site(key: UUID().uuidString, name: "Test", type: 3, api: "csp_Test", raw: [:])
+    let progress = PluginPreparation(site: site, origin: origin)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("progress.json")
+    try Data(#"{"stage":"converting","converted":99,"reused":0}"#.utf8).write(to: file)
+    try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: file.path)
+    progress.report(.queued)
+    let monitor = progress.observe(file)
+    defer { monitor.cancel(); progress.finish() }
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(PluginPreparation.snapshot(site: site, origin: origin)?.stage == .queued)
+    try Data(#"{"stage":"loading","converted":0,"reused":0,"host":"uop.quark.cn"}"#.utf8).write(to: file, options: .atomic)
+    try await eventually { PluginPreparation.snapshot(site: site, origin: origin)?.host == "uop.quark.cn" }
+    #expect(PluginPreparation.snapshot(site: site, origin: origin)?.stage == .loading)
+    #expect(PluginPreparation.snapshot(site: site, origin: origin)?.converted == 0)
+}
+
+/// Hosts that answer a missing `./py/x.py` with their home page made Python sources fail with
+/// "SyntaxError: invalid syntax (<digest>.py, line 1)" (report d4cb1f05eaec and its family).
+@Test func aWebPageIsNotRunAsAScript() throws {
+    for page in ["<!DOCTYPE html>\n<html lang=\"zh-CN\">", "\u{FEFF}\n  <html><head>", "<!doctype html><title>404</title>"] {
+        #expect(throws: TVError.self) { try PluginDownloads.refuseWebPageScript(Data(page.utf8)) }
+    }
+    // Scripts that only mention a page further in still run.
+    for script in ["# coding=utf-8\nhtml = '<html>'\n", "\"\"\"<!DOCTYPE html> template\"\"\"\n", "from base.spider import Spider\n", ""] {
+        #expect(throws: Never.self) { try PluginDownloads.refuseWebPageScript(Data(script.utf8)) }
+    }
+}
+
+// Adding a script's address again hands the store what came down for it: from then on that runs, at once and after a
+// relaunch, not the older stored copy first (#1431).
+@Test func aScriptAddedAgainReplacesTheStoredCopy() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: "plugins-\(UUID())", directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let http = downloadHTTP()
+    let url = URL(string: "https://example.com/\(UUID()).py")!
+    let cache = PluginDownloads(directory: directory)
+    #expect(try await cache.data(at: url, http: http) == Data("plugin".utf8))
+    await cache.store(Data("plugin-v2".utf8), for: url)
+    #expect(try await cache.data(at: url, http: http) == Data("plugin-v2".utf8))
+    #expect(try await PluginDownloads(directory: directory).data(at: url, http: http) == Data("plugin-v2".utf8))
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 1)
+}

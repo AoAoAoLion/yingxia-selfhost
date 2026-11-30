@@ -1,0 +1,821 @@
+#if DEBUG
+import AVFoundation
+import SwiftUI
+import TVCore
+#if os(macOS)
+import WebKit
+#endif
+
+/// Debug-only launch hooks for screenshot QA on simulators without input:
+/// `simctl launch <device> <bundle> -qaSection live -qaPage channels:0`.
+/// Launch arguments land in UserDefaults' argument domain, so nothing persists.
+enum QALaunch {
+    static var section: AppSection? { UserDefaults.standard.string(forKey: "qaSection").flatMap(AppSection.init(rawValue:)) ?? sectionByKey }
+    private static var sectionByKey: AppSection? {
+        switch UserDefaults.standard.string(forKey: "qaSection") {
+        case "home": .home
+        case "discover": .discover
+        case "live": .live
+        case "music": .music
+        case "manga": .manga
+        case "novels": .novels
+        case "search": .search
+        case "sites": .sites
+        case "favorites": .favorites
+        case "downloads": .downloads
+        case "files": .files
+        case "history": .history
+        case "settings": .settings
+        case "messages": .messages
+        case "more": .more
+        default: nil
+        }
+    }
+    static var page: String? { UserDefaults.standard.string(forKey: "qaPage") }
+    /// `-qaScroll live` scrolls Watch Now to that section once recommendations have loaded.
+    static var scrollTarget: String? { UserDefaults.standard.string(forKey: "qaScroll") }
+
+    #if os(macOS)
+    @MainActor private static func webView(in view: NSView) -> WKWebView? {
+        if let web = view as? WKWebView { return web }
+        for child in view.subviews { if let web = webView(in: child) { return web } }
+        return nil
+    }
+    #endif
+
+    @MainActor static func start(_ store: Store) async {
+        #if os(iOS)
+        // Temporary screenshot sessions only; a regular launch restores normal auto-lock.
+        UIApplication.shared.isIdleTimerDisabled = UserDefaults.standard.bool(forKey: "qaKeepAwake")
+        UserDefaults.standard.removeObject(forKey: "qaDiscoverTrailer")
+        #endif
+        // `-qaAListServer <address>` adds that AList server to Cloud Files, as the Add form would.
+        if let address = UserDefaults.standard.string(forKey: "qaAListServer"), let url = try? WebAddress.resolve(address) {
+            if let server = await AList.probe(url) { _ = try? AListServers.add([server]) }
+        }
+        // `-qaWebDAVServer <address>` adds that WebDAV share, as the Add form would (a local share for Cloud Files QA).
+        if let address = UserDefaults.standard.string(forKey: "qaWebDAVServer"), let url = URL(string: address),
+           let server = try? await WebDAV.shared.probe(url) {
+            _ = try? AListServers.add([server])
+        }
+        // `-qaFnOSServer <address> -qaServerUser <name> -qaServerPassword <password>` adds a 飞牛 fnOS NAS, as the Add form would.
+        if let address = UserDefaults.standard.string(forKey: "qaFnOSServer"), let url = try? WebAddress.resolve(address),
+           var server = await FnOS.probe(url) {
+            server.username = UserDefaults.standard.string(forKey: "qaServerUser") ?? ""
+            server.password = UserDefaults.standard.string(forKey: "qaServerPassword") ?? ""
+            if (try? await FnOS.shared.check(server)) != nil { _ = try? AListServers.add([server]) }
+        }
+        guard section != nil || page != nil || UserDefaults.standard.string(forKey: "qaPlay") != nil
+                || UserDefaults.standard.string(forKey: "qaDownload") != nil
+                || UserDefaults.standard.string(forKey: "qaPlayLive") != nil
+                || UserDefaults.standard.string(forKey: "qaPlayURL") != nil
+                || UserDefaults.standard.string(forKey: "qaPlayChannel") != nil else { return }
+        if UserDefaults.standard.bool(forKey: "qaResetHistory") { store.playbackHistory.clear() }
+        #if os(macOS)
+        // `-qaWindowSnapshot <png> [-qaWindowSize 1230x830] [-qaSnapshotDelay 20]`: draws the main window into a PNG
+        // itself, for a Mac with no display or no screen-recording permission.
+        if let path = UserDefaults.standard.string(forKey: "qaWindowSnapshot") {
+            Task { @MainActor in
+                let size = (UserDefaults.standard.string(forKey: "qaWindowSize") ?? "").split(separator: "x").compactMap { Double($0) }
+                try? await Task.sleep(for: .seconds(1))
+                if size.count == 2 { NSApp.windows.first { $0.isVisible }?.setContentSize(NSSize(width: size[0], height: size[1])) }
+                // `-qaResizeSheet 1300x850`: resizes the window showing a web page (a sign-in sheet) as a person would, while it loads.
+                let resize = (UserDefaults.standard.string(forKey: "qaResizeSheet") ?? "").split(separator: "x").compactMap { Double($0) }
+                if resize.count == 2 {
+                    try? await Task.sleep(for: .seconds(6))
+                    for window in NSApp.windows where window.isVisible {
+                        if let view = window.contentView?.superview, Self.webView(in: view) != nil { window.setContentSize(NSSize(width: resize[0], height: resize[1])) }
+                    }
+                }
+                let delay = UserDefaults.standard.object(forKey: "qaSnapshotDelay") == nil ? 20 : UserDefaults.standard.double(forKey: "qaSnapshotDelay")
+                try? await Task.sleep(for: .seconds(delay))
+                // The main window into the path; each other visible window (a sheet, a popover) beside it as <path>-1.png, -2…
+                for (index, window) in NSApp.windows.filter(\.isVisible).enumerated() {
+                    guard let view = window.contentView?.superview, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    let file = index == 0 ? path : (path as NSString).deletingPathExtension + "-\(index).png"
+                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: file))
+                    // A web view draws in another process, so cacheDisplay leaves it blank: its own snapshot goes beside
+                    // as <file>-web.png, with the window's size limits and the page zoom in <file>.txt.
+                    if let web = Self.webView(in: view) {
+                        let base = (file as NSString).deletingPathExtension
+                        let info = "frame=\(window.frame) resizable=\(window.styleMask.contains(.resizable)) min=\(window.minSize) contentMin=\(window.contentMinSize) web=\(web.bounds.size) pageZoom=\(web.pageZoom)\n"
+                        try? info.write(toFile: base + ".txt", atomically: true, encoding: .utf8)
+                        if let image = try? await web.takeSnapshot(configuration: nil), let tiff = image.tiffRepresentation {
+                            try? NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: base + "-web.png"))
+                        }
+                    }
+                }
+            }
+        }
+        #endif
+        // `-qaEnhance up,smooth` saves the Picture settings (unlike passing the keys, which would pin them
+        // and stop the player's menu from switching them).
+        if let enhance = UserDefaults.standard.string(forKey: "qaEnhance") {
+            UserDefaults.standard.set(enhance.contains("up"), forKey: VideoEnhancement.upscaleKey)
+            UserDefaults.standard.set(enhance.contains("smooth"), forKey: VideoEnhancement.smoothKey)
+        }
+        if UserDefaults.standard.bool(forKey: "qaResetPlayerSettings") {
+            EpisodeSkipSettings().saveGlobal(defaults: store.playbackDefaults)
+            for key in store.playbackDefaults.dictionaryRepresentation().keys where key.hasPrefix("episodeSkip.v1.") || key == "episodeSkip.auto.v2" {
+                store.playbackDefaults.removeObject(forKey: key)
+            }
+        }
+        if UserDefaults.standard.bool(forKey: "qaResetCache") { MediaCache.shared.clear() }
+        if let subscription = UserDefaults.standard.string(forKey: "qaSubscription") {
+            // With isolated data the QA subscription is the only one, as before several subscriptions:
+            // one left from an earlier run would come first and win the duplicate source keys.
+            if UserDefaults.standard.bool(forKey: "qaIsolatedData") {
+                for entry in store.subscriptions where entry.address != subscription { store.removeSubscription(entry) }
+            }
+            await store.importSubscription(address: subscription)
+        }
+        // `-qaAgentTool <name> -qaAgentArgs <json>`: runs one of the assistant's tools (App/Agent/Tools/AgentToolsQA.swift).
+        AgentToolsQA.start(store)
+        // `-qaOpenProfile <name>` opens that profile, adding it first if there is none by that name; `main` is the main one.
+        if let name = UserDefaults.standard.string(forKey: "qaOpenProfile") {
+            store.openProfile(name == "main" ? .main : Profiles.shared.all.first { $0.name == name } ?? Profiles.shared.add(named: name))
+        }
+        if QASweep.enabled, let config = store.subscription { Task.detached(priority: .utility) { await QASweep.run(config) } }
+        // `-qaSeedHistory <source key>:<video id>` records that video's first episode as part watched, for Watch Now's
+        // Up Next and Continue Watching.
+        if let seeds = UserDefaults.standard.string(forKey: "qaSeedHistory"), let config = store.subscription {
+            // Several, separated by commas, fill the History page; each is a little further along than the last.
+            for (index, seed) in seeds.split(separator: ",").enumerated() {
+                let parts = seed.split(separator: ":", maxSplits: 1).map(String.init)
+                guard parts.count == 2, let site = config.sites.first(where: { $0.key == parts[0] }) else { continue }
+                let client = CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL).applying(config)
+                if let video = try? await client.detail(parts[1]), let episode = video.episodes.first {
+                    store.playbackHistory.record(PlaybackHistoryContext(origin: config.origin, site: site, video: video, episode: episode),
+                                                 position: 30 + Double(index * 11 % 80), duration: 120)
+                }
+            }
+        }
+        if let section { store.section = section }
+        if let page, page.hasPrefix("search:") {
+            // Let the tab settle first: switching sections suspends a search that is already running.
+            try? await Task.sleep(for: .seconds(2))
+            store.searchVideos(String(page.dropFirst(7)))
+        }
+        // `-qaPlayLive [<platform>:]<room>` opens a live room (Bilibili by default) in the player.
+        if let target = UserDefaults.standard.string(forKey: "qaPlayLive") {
+            let parts = target.split(separator: ":", maxSplits: 1).map(String.init)
+            if let platform = LivePlatform(rawValue: parts.count == 2 ? parts[0] : "bilibili"), let room = parts.last,
+               let url = URL(string: "\(platform.scheme)://room/\(room)") {
+                store.playing = Channel(name: "Live \(room)", group: platform.name, url: url)
+            }
+        }
+        // `-qaSubtitleSource <address>` adds that subtitle-source script (#576 M2) before anything plays, and
+        // `-qaSubtitleSourceKeys '{apiKey=value;}'` gives it its keys (a property-list dictionary: the argument domain
+        // drops a JSON object it can't read).
+        if let address = UserDefaults.standard.string(forKey: "qaSubtitleSource"), let url = URL(string: address) {
+            do {
+                let item = try await SubtitleSourceLibrary.shared.add(address: url)
+                let keys = UserDefaults.standard.dictionary(forKey: "qaSubtitleSourceKeys") as? [String: String]
+                if let keys { await SubtitleSourceLibrary.shared.setValues(keys, for: item.id) }
+                let stored = await SubtitleSourceLibrary.shared.values(for: item.id).count
+                Diagnostics.shared.record(.info, "qa", "subtitle source \(item.id) keys given=\(keys?.count ?? -1) stored=\(stored)")
+            } catch {
+                Diagnostics.shared.record(.warning, "qa", "subtitle source not added: \(error.localizedDescription)")
+            }
+        }
+        // `-qaPlayURL <address>` plays a media link as it is (an MKV on a local server, say); with `-qaResume <seconds>`,
+        // from there, as a saved position resumes. `-qaSubtitleURLs <a,b,...>` are its source's subtitle files, as a
+        // cloud-drive plugin's `subs` would be (#576). `-qaPlayHeaders <JSON object>` are its source's request headers.
+        if let address = UserDefaults.standard.string(forKey: "qaPlayURL"), var url = URL(string: address) {
+            // `-qaPlayCloud <bytes>`: the file streams as a drive file of that size does (`CloudStreams`), for stalls
+            // and renewals with a local server (#2109).
+            let cloudLength = UserDefaults.standard.integer(forKey: "qaPlayCloud")
+            if cloudLength > 0 {
+                let source = CloudStreams.Source(url: url, headers: [:], length: cloudLength, name: url.lastPathComponent)
+                url = CloudStreams.register(source) { source }
+            }
+            let resume = UserDefaults.standard.double(forKey: "qaResume")
+            let subtitles = (UserDefaults.standard.string(forKey: "qaSubtitleURLs") ?? "").split(separator: ",").compactMap { URL(string: String($0)) }
+                .map { ExternalSubtitle(name: $0.lastPathComponent, url: $0) }
+            // A launch argument that looks like a property list arrives as a dictionary; JSON arrives as text.
+            let headers = UserDefaults.standard.dictionary(forKey: "qaPlayHeaders") as? [String: String]
+                ?? UserDefaults.standard.string(forKey: "qaPlayHeaders").flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) } ?? [:]
+            store.playing = Channel(name: url.lastPathComponent, group: "QA", url: url, headers: headers, resumePosition: resume > 0 ? resume : nil, subtitles: subtitles)
+        }
+        // `-qaLiveCheck 1` loads every live playlist of the subscription, as the Live tab does, and logs each result.
+        if UserDefaults.standard.bool(forKey: "qaLiveCheck") {
+            for source in store.liveSources where !source.isBuiltIn {
+                do {
+                    let playlist = try await HTTPClient().playlist(source)
+                    Diagnostics.shared.record(.info, "qa", "live-check \(source.name): \(playlist.channels.count) channels, first=\(playlist.channels.first?.name ?? "-")")
+                } catch {
+                    Diagnostics.shared.record(.warning, "qa", "live-check \(source.name): \(error.localizedDescription)")
+                }
+            }
+        }
+        // `-qaPlayChannel <index>` plays that channel of the subscription's first live playlist, picked from its list as
+        // the Live tab does: Previous and Next Channel and the channel list go through the playlist (#1010).
+        if let index = UserDefaults.standard.string(forKey: "qaPlayChannel").flatMap(Int.init),
+           let source = store.liveSources.first(where: { !$0.isBuiltIn }) {
+            do {
+                let playlist = try await HTTPClient().playlist(source)
+                let channels = playlist.channels
+                let guide = LiveGuide.address(for: source, playlist: playlist.guide, in: store).map {
+                    LiveGuide(address: $0, context: GuideRequestContext(sourceID: source.id, origin: source.url, headers: source.headers))
+                }
+                if let guide { Task { await guide.load(channels) } }
+                if channels.indices.contains(index) {
+                    store.watch(channels[index], in: LiveLineup(title: source.name, channels: channels), guide: guide)
+                }
+            } catch {
+                Diagnostics.shared.record(.warning, "qa", "playlist not loaded: \(error.localizedDescription)")
+            }
+        }
+        // `-qaPlay <site key>:<video id>[:<episode index>]` opens that source's video in the player.
+        if let target = UserDefaults.standard.string(forKey: "qaPlay"), let config = store.subscription {
+            let parts = target.split(separator: ":", maxSplits: 2).map(String.init)
+            if parts.count >= 2, let site = config.sites.first(where: { $0.key == parts[0] }) {
+                let client = CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL)
+                do {
+                    let video = try await client.detail(parts[1])
+                    let index = min(parts.count > 2 ? Int(parts[2]) ?? 0 : 0, max(0, video.episodes.count - 1))
+                    if video.episodes.indices.contains(index) {
+                        let episode = video.episodes[index]
+                        store.playing = store.catalogChannel(try await client.playback(episode), video: video, episode: episode, client: client)
+                    }
+                } catch { store.error = error.localizedDescription }
+            }
+        }
+        // `-qaDownload <site key>:<video id>[:<count>]` queues that video's first episodes (2 by default).
+        if let target = UserDefaults.standard.string(forKey: "qaDownload"), let config = store.subscription {
+            let parts = target.split(separator: ":", maxSplits: 2).map(String.init)
+            if parts.count >= 2, let site = config.sites.first(where: { $0.key == parts[0] }) {
+                do {
+                    let video = try await CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL).detail(parts[1])
+                    for episode in video.episodes.prefix(parts.count > 2 ? Int(parts[2]) ?? 2 : 2) {
+                        DownloadLibrary.shared.download(DownloadSource(site: site, videoID: parts[1], episode: episode), title: video.name,
+                                                        poster: video.poster, posterHeaders: video.posterHeaders)
+                    }
+                } catch { store.error = error.localizedDescription }
+            }
+        }
+        // `-qaPlayCaching <seconds>` plays, that long after launch, the first video still being cached that can play
+        // meanwhile (#1264); `-qaPlayCachingEpisode <text>` picks the one whose episode name contains it.
+        if let wait = Double(UserDefaults.standard.string(forKey: "qaPlayCaching") ?? "") {
+            let wanted = UserDefaults.standard.string(forKey: "qaPlayCachingEpisode")
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(wait))
+                if let item = DownloadLibrary.shared.items.first(where: { $0.playsWhileCaching && (wanted == nil || $0.episode.contains(wanted!)) }) {
+                    store.playing = store.savedChannel(item)
+                }
+            }
+        }
+        // `-qaPlayCached <text>` plays the cached video whose episode name contains it.
+        if let wanted = UserDefaults.standard.string(forKey: "qaPlayCached"),
+           let item = DownloadLibrary.shared.items.first(where: { $0.status == .completed && $0.episode.contains(wanted) }) {
+            store.playing = store.savedChannel(item)
+        }
+        if let page, page.hasPrefix("play-source:"), let config = store.subscription {
+            let key = String(page.dropFirst("play-source:".count))
+            do {
+                guard let site = config.sites.first(where: { $0.key == key }) else { throw QASweep.Failure(message: "Source not found") }
+                let client = CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL).applying(config)
+                var videos: [Video]
+                if let query = UserDefaults.standard.string(forKey: "qaVideoQuery") {
+                    videos = try await QASweep.limit(60) { try await client.list(category: nil, query: query, page: 1).videos }
+                } else {
+                    let home = try await QASweep.limit(60) { try await client.home() }
+                    videos = home.videos
+                    if videos.isEmpty, let category = home.categories.first {
+                        videos = try await QASweep.limit(60) { try await client.list(category: category.id, query: "", page: 1).videos }
+                    }
+                }
+                let videoID = UserDefaults.standard.string(forKey: "qaVideoID")
+                guard let first = videoID.flatMap({ id in videos.first { $0.id == id } }) ?? videos.first else { throw QASweep.Failure(message: "No videos") }
+                let video = try await QASweep.limit(60) { try await client.detail(first.id) }
+                let selectedEpisode = UserDefaults.standard.string(forKey: "qaEpisodeName")
+                // `-qaEpisodeFlag <text>` keeps to lines whose name contains it (嘟嘟 for Baidu).
+                let line = UserDefaults.standard.string(forKey: "qaEpisodeFlag")
+                let episodes = line.map { line in video.episodes.filter { $0.flag.contains(line) } } ?? video.episodes
+                guard let episode = selectedEpisode.flatMap({ name in episodes.first { $0.name == name } ?? episodes.first { $0.name.contains(name) } })
+                    ?? (selectedEpisode == nil ? episodes.first : nil) else { throw QASweep.Failure(message: "No episodes") }
+                // Long enough for a Baidu or Aliyun line's sign-in code to be scanned (PluginSignIn).
+                let channel = try await QASweep.limit(240) { try await client.playback(episode) }
+                let start = UserDefaults.standard.object(forKey: "qaStartAt") == nil ? nil : UserDefaults.standard.double(forKey: "qaStartAt")
+                store.playing = store.catalogChannel(channel, video: video, episode: episode, client: client, resumePosition: start)
+            } catch {
+                store.error = error.localizedDescription
+                let file = URL.cachesDirectory.appending(path: "qa-playback.json")
+                try? JSONSerialization.data(withJSONObject: ["source": key, "stage": "resolve", "error": error.localizedDescription]).write(to: file, options: .atomic)
+            }
+        }
+        // `-qaPage play-file:<quark|uc|alist|drive key>:<folder>` plays the folder's first video, or with
+        // `-qaFileName <text>` the first whose name contains it, as choosing it in Cloud Files does.
+        if let page, page.hasPrefix("play-file:") {
+            let parts = page.split(separator: ":", maxSplits: 2).map(String.init)
+            if parts.count == 3, let drive = filesDrive(parts[1]) {
+                do {
+                    let files = try await CloudFiles.list(drive, folder: parts[2])
+                    let wanted = UserDefaults.standard.string(forKey: "qaFileName")
+                    guard let file = files.first(where: { drive.plays($0) && (wanted == nil || $0.name.contains(wanted!)) }) else { throw QASweep.Failure(message: "No file") }
+                    store.playFile(file, in: CloudFilesFolder(drive: drive, id: parts[2], name: folderName(parts[2], drive),
+                                                              files: files.filter { $0.kind == file.kind && drive.plays($0) },
+                                                              subtitles: CloudFiles.subtitles(files, in: drive)))
+                } catch { store.error = error.localizedDescription }
+            }
+        }
+        if page == "resume-last", let entry = store.playbackHistory.entries.first {
+            await store.resumeHistory(entry)
+        }
+        if page == "player", let url = URL(string: "http://127.0.0.1:8765/clip.mp4") {
+            store.playing = Channel(name: "测试频道 01", url: url)
+        }
+        if page == "player-error", let url = URL(string: "http://127.0.0.1:8765/missing.mp4") {
+            store.playing = Channel(name: "无法播放的频道", url: url)
+        }
+        // A live channel whose stream never answers, from Scripts/test-tv-ui.sh's server.
+        if page == "player-stall", let url = URL(string: "http://127.0.0.1:8776/stall.m3u8") {
+            store.playing = Channel(name: "卡住的直播", url: url)
+        }
+    }
+
+    /// "quark", "uc", "alist" (the first AList server) or a drive's key.
+    static func filesDrive(_ spec: String) -> CloudFilesDrive? {
+        spec == "alist" ? CloudFiles.drives().first { if case .alist = $0 { true } else { false } } : CloudFiles.drive(key: spec)
+    }
+
+    static func folderName(_ folder: String, _ drive: CloudFilesDrive) -> String {
+        folder == drive.root ? drive.name : (folder as NSString).lastPathComponent
+    }
+
+    /// `-qaPage app-icon`: Settings › App Icon. `-qaPage color-theme`: Settings › Color Theme;
+    /// `-colorTheme <name>` starts in that theme.
+    @MainActor @ViewBuilder private static var appIconPage: some View {
+        AppIconSettingsView()
+    }
+
+    /// The pushed page to show as the section's root, so detail screens can be captured without taps.
+    @MainActor @ViewBuilder static func page(for section: AppSection, store: Store) -> some View {
+        // Pages that need no subscription, so an App Store build (`-qaAppStore 1`) can show them before one is added.
+        if section == self.section, store.subscription == nil, page == "cloud-accounts" {
+            CloudDriveView()
+        } else if section == self.section, store.subscription == nil, let page, page.hasPrefix("cloud-login:"),
+                  let drive = CloudDriveQRLogin.Drive(rawValue: String(page.dropFirst("cloud-login:".count))) {
+            CloudQRLoginView(drive: drive) {}
+        } else if section == self.section, page == "subtitle-style" {
+            SubtitleStyleView()
+        } else if section == self.section, page == "danmaku-style" {
+            DanmakuSettingsView()
+        } else if section == self.section, page == "book-sources" {
+            NovelSourcesView()
+        } else if section == self.section, page == "app-icon" {
+            appIconPage
+        } else if section == self.section, page == "color-theme" {
+            ColorThemeSettingsView()
+        } else if section == self.section, page == "profiles" {
+            // `-qaPage profiles`: Settings › Profiles (#1456).
+            ProfilesView()
+        } else if section == self.section, page == "account" {
+            // `-qaPage account`: Settings › Account; `-qaAccounts <url>` for a local server (Services/accounts/test/serve.mjs).
+            AccountView()
+        } else if section == self.section, page == "points" {
+            // `-qaPage points`: How Points Work.
+            PointsGuideView()
+        } else if section == self.section, page == "feedback" {
+            // `-qaPage feedback`: Send Feedback, with or without a subscription.
+            FeedbackView()
+        } else if section == self.section, let page, let config = store.subscription {
+            let parts = page.split(separator: ":", maxSplits: 2).map(String.init)
+            switch parts.first {
+            case "site":
+                if let site = config.sites.first(where: { $0.key == parts.dropFirst().first }) {
+                    SiteView(site: site, origin: config.origin, jarURL: config.spiderURL, initialQuery: UserDefaults.standard.string(forKey: "qaQuery") ?? "")
+                }
+            case "detail":
+                if parts.count == 3, let site = config.sites.first(where: { $0.key == parts[1] }),
+                   // `-qaVideoName`, `-qaVideoPoster` and `-qaVideoRemarks` stand in for the list card a real video opens from.
+                   let video = Video(json: ["vod_id": .string(parts[2]), "vod_name": .string(UserDefaults.standard.string(forKey: "qaVideoName") ?? "测试影片 \(parts[2])"),
+                                            "vod_pic": .string(UserDefaults.standard.string(forKey: "qaVideoPoster") ?? "http://127.0.0.1:8765/poster.png"),
+                                            "vod_remarks": .string(UserDefaults.standard.string(forKey: "qaVideoRemarks") ?? "更新至 36 集")],
+                                     origin: config.origin) {
+                    VideoDetailView(video: video, client: CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL))
+                }
+            // `-qaPage setting:<source key>:<action>` runs one of a plugin's listed settings (`Video.action`).
+            case "setting":
+                if parts.count == 3, let site = config.sites.first(where: { $0.key == parts[1] }),
+                   let video = Video(json: ["vod_id": .string(parts[2]), "vod_name": .string(UserDefaults.standard.string(forKey: "qaVideoName") ?? parts[2]), "action": .string(parts[2])], origin: config.origin) {
+                    PluginActionPage(video: video, client: CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL), action: parts[2])
+                }
+            case "open-detail":
+                if parts.count == 3, let site = config.sites.first(where: { $0.key == parts[1] }),
+                   let video = Video(json: ["vod_id": .string(parts[2]), "vod_name": .string("测试影片 \(parts[2])")], origin: config.origin) {
+                    RouteLink { VideoDetailView(video: video, client: CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL)) } label: {
+                        Text("Open video").font(.title2).padding(24)
+                    }
+                    .accessibilityIdentifier("qa.open-detail")
+                }
+            // `-qaPage up:<source key>:<mid>` opens a Bilibili UP主's space; `-qaPage comments:<aid>:<total>` a video's comments.
+            case "up":
+                if parts.count == 3, let site = config.sites.first(where: { $0.key == parts[1] }), let mid = Int(parts[2]) {
+                    bilibiliSpace(mid: mid, name: UserDefaults.standard.string(forKey: "qaVideoName") ?? "UP主",
+                                  client: CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL))
+                }
+            case "comments":
+                if parts.count == 3, let aid = Int(parts[1]) {
+                    BilibiliCommentsView(aid: aid, total: Int(parts[2]) ?? 0,
+                                         cover: UserDefaults.standard.string(forKey: "qaVideoPoster").flatMap(URL.init(string:)),
+                                         coverHeaders: Bilibili.imageHeaders)
+                }
+            #if os(tvOS)
+            // `-qaPage chapters:<aid>_<cid>` shows a Bilibili part's Chapters tab as the player's info panel does.
+            case "chapters":
+                QABilibiliChapters(part: parts.dropFirst().first.flatMap(BilibiliAPI.Part.init(address:)))
+            #endif
+            case "channels":
+                if let index = Int(parts.dropFirst().first ?? ""), config.lives.indices.contains(index) {
+                    ChannelListView(source: config.lives[index])
+                }
+            // `-qaPage folder:<quark|uc|alist|drive key>:<folder>` opens that Cloud Files folder; `-qaFilesPosters 1` as posters.
+            case "folder":
+                if parts.count == 3, let drive = filesDrive(parts[1]) {
+                    CloudFolderView(drive: drive, folder: parts[2], name: folderName(parts[2], drive),
+                                    inheritsPosters: UserDefaults.standard.bool(forKey: "qaFilesPosters"))
+                }
+            // `-qaPage files-title:<quark|uc|alist|drive key>:<folder>` opens that folder as a title, as its poster does (#880).
+            case "files-title":
+                if parts.count == 3, let drive = filesDrive(parts[1]) {
+                    VideoDetailView(video: CloudFilesSource.titleVideo(CloudFile(id: parts[2], name: folderName(parts[2], drive), isFolder: true)),
+                                    client: CloudFilesSource.client(drive, origin: config.origin))
+                }
+            case "alist-add": QASheet { AListServerForm(server: AListServer(name: "", address: "")) {} }
+            case "runtime": RuntimeView()
+            #if !os(tvOS)
+            // `-qaPage arrange-subscriptions`: Settings › Arrange Subscriptions.
+            case "arrange-subscriptions": ArrangeSubscriptionsView()
+            #endif
+            // `-qaPage subscription:<n>`: Settings › the nth subscription (from 0).
+            case "subscription":
+                if let entry = store.subscriptions.dropFirst(Int(parts.dropFirst().first ?? "") ?? 0).first {
+                    #if os(tvOS)
+                    TVSubscriptionPage(entry: entry)
+                    #else
+                    SubscriptionDetailView(entry: entry)
+                    #endif
+                }
+            // `-qaPage novel-list:<n>`: Settings › Book Sources › the nth list (from 0).
+            case "novel-list":
+                if let list = NovelStore.shared.lists.dropFirst(Int(parts.dropFirst().first ?? "") ?? 0).first { NovelListView(url: list.address) }
+            case "logs": DiagnosticsView()
+            #if os(tvOS)
+            case "telegram": TelegramGroupView()
+            #endif
+            case "cache": CacheSettingsView()
+            #if os(iOS)
+            case "playback": PlaybackSettingsView()
+            case "privacy": PrivacySettingsView()
+            #endif
+            case "licenses": LicensesView()
+            case "bilibili-account": BilibiliAccountView()
+            case "douyin-account": DouyinAccountView()
+            #if !os(tvOS)
+            case "douyin-login": DouyinLoginView { _ in }
+            #endif
+            #if os(iOS)
+            // The sheet a scanned Apple TV code opens, for a TV at a made-up address.
+            case "douyin-handoff":
+                if let link = DouyinHandoff.Link(URL(string: "yingxia://douyin-login?host=192.168.1.20&port=50000&key=" + String(repeating: "A", count: 43))!) {
+                    DouyinHandoffView(link: link)
+                }
+            #endif
+            case "bilibili-live": if let platform = LivePlatform(rawValue: "bilibili") { LivePlatformView(platform: platform) }
+            // `-qaPage live:<douyu|huya|douyin|bilibili>`, with `-qaQuery <text>` to show its search.
+            case "live":
+                if let platform = parts.dropFirst().first.flatMap(LivePlatform.init(rawValue:)) {
+                    LivePlatformView(platform: platform, initialQuery: UserDefaults.standard.string(forKey: "qaQuery") ?? "")
+                }
+            // `-qaPage live-plugins` (`-qaQuery <source key>` adds that source), `-qaPage live-plugin:<pluginId>`.
+            case "live-plugins": LivePluginsView(initialSource: UserDefaults.standard.string(forKey: "qaQuery"))
+            case "live-plugin":
+                if let plugin = parts.dropFirst().first.flatMap({ LivePlugins.shared.installed($0) }) { LivePluginPage(plugin: plugin) }
+            #if !os(tvOS)
+            // `-qaPage live-plugin-sign-in:<pluginId>`: the plugin's web sign-in sheet.
+            case "live-plugin-sign-in":
+                if let plugin = parts.dropFirst().first.flatMap({ LivePlugins.shared.installed($0) }) { QALivePluginSignIn(plugin: plugin) }
+            #endif
+            // `-qaPage live-plugin-qr:<pluginId>`: the plugin's QR sign-in, in the page itself.
+            case "live-plugin-qr":
+                if let plugin = parts.dropFirst().first.flatMap({ LivePlugins.shared.installed($0) }) { QALivePluginQR(plugin: plugin) }
+            case "danmaku-list": QADanmakuList()
+            case "danmaku-settings": QADanmakuSettings()
+            // `-qaPage cloud-login:<quark|uc|baidu|aliyun|pan115|tianyi|pan123|guangya>`; `cloud-accounts` shows the accounts page.
+            case "cloud-login": CloudQRLoginView(drive: parts.dropFirst().first.flatMap(CloudDriveQRLogin.Drive.init(rawValue:)) ?? .quark) {}
+            case "cloud-accounts": CloudDriveView()
+            #if os(macOS)
+            // `-qaPage drive-sign-in:<quark|uc>`: the Mac's sign-in sheet on the drive's own page.
+            case "drive-sign-in":
+                if let provider = parts.dropFirst().first.flatMap(CloudProvider.init(rawValue:)), provider.signsInOnWeb {
+                    QASheet { CloudLoginView(provider: provider) { _, _ in } }
+                }
+            #endif
+            #if os(iOS)
+            // `-qaPage web-sign-in:<bilibili|quark|uc|baidu|aliyun>`: the service's sign-in sheet; with
+            // `-qaShowCode 1` it opens on the code for another phone.
+            case "web-sign-in":
+                if let service = parts.dropFirst().first.flatMap(WebSignIn.init(rawValue:)) {
+                    QASheet {
+                        WebSignInView(service: service, showingCode: UserDefaults.standard.bool(forKey: "qaShowCode"), signedIn: {}) {
+                            if let drive = CloudDriveQRLogin.Drive(rawValue: service.rawValue) { CloudQRLoginView(drive: drive) {} }
+                            else { ScrollView { BilibiliCodeSignIn { _ in }.padding(24) }.screenBackdrop() }
+                        }
+                    }
+                }
+            #endif
+            #if DEBUG
+            // `-qaPage plugin-sign-in:<baidu|aliyun>`: a source's sign-in prompt with a made-up code.
+            case "plugin-sign-in":
+                if let prompt = PluginSignIn.Prompt.sample(drive: parts.dropFirst().first ?? "baidu") { QASheet { PluginSignInView(prompt: prompt) } }
+            // `-qaPage catpaw-sign-in -qaCatPawBundle <index.js address> -qaCatPawSource /spider/<key>/3 [-qaCatPawProvider quark]`:
+            // the bundle's own sign-in sheet (UC's TV token unless a provider is given), on a simulator with NodeMobile.
+            case "catpaw-sign-in":
+                let bundle = UserDefaults.standard.string(forKey: "qaCatPawBundle") ?? ""
+                let source = UserDefaults.standard.string(forKey: "qaCatPawSource") ?? "/spider/wogg/3"
+                let entry = try? JSONSerialization.data(withJSONObject: ["sites": [["key": "qa_catpaw", "name": "CatPawOpen", "type": 3, "api": bundle, "catPawOpen": source]]])
+                if let origin = URL(string: bundle), let entry, let site = (try? Subscription.parse(entry, origin: origin))?.sites.first {
+                    let provider = UserDefaults.standard.string(forKey: "qaCatPawProvider") ?? "ucToken"
+                    QASheet { CatPawSignInView(client: CatalogClient(site: site, origin: origin), provider: provider) {} }
+                }
+            #endif
+            default: EmptyView()
+            }
+        }
+    }
+
+    static func overrides(_ section: AppSection) -> Bool {
+        guard section == self.section, let page else { return false }
+        return ["site", "setting", "detail", "open-detail", "channels", "runtime", "subscription", "novel-list", "arrange-subscriptions", "logs", "feedback", "telegram", "cache", "playback", "privacy", "licenses", "app-icon", "color-theme", "profiles", "account", "points", "cloud-login", "cloud-accounts", "subtitle-style", "danmaku-style", "book-sources", "drive-sign-in", "bilibili-account", "douyin-account", "douyin-login", "douyin-handoff", "bilibili-live", "live", "danmaku-list", "danmaku-settings", "web-sign-in", "plugin-sign-in", "catpaw-sign-in", "folder", "files-title", "alist-add", "up", "comments", "chapters", "live-plugins", "live-plugin", "live-plugin-sign-in", "live-plugin-qr"].contains(page.split(separator: ":").first.map(String.init) ?? "")
+    }
+}
+
+/// Shows a page the app presents as a sheet the same way, over an empty page.
+private struct QASheet<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var shown = false
+    var body: some View {
+        Color.clear.task { shown = true }.sheet(isPresented: $shown) { content() }
+    }
+}
+
+/// Debug-only on-device source sweep: `-qaSection settings -qaSweep 1 [-qaSweepWorkers 1] [-qaSweepFresh 1] [-qaSweepHomeTimeout 60] [-qaSweepRuntime javascript] [-qaSweepPorted 1]`.
+/// `-qaSweepPorted 1` runs only sources with a bundled lite port; each record then says whether the port or the JAR answered.
+/// Use one worker for JAR sources: the embedded runtime keeps two plugin runtimes, so parallel sources evict each other.
+/// Runs every source the platform can run through the app's own CatalogClient
+/// (home -> category -> detail -> playback -> first media bytes) and writes
+/// Library/Caches/qa-sweep/results.json after each source, so a relaunch resumes where it stopped.
+enum QASweep {
+    struct Record: Codable, Sendable {
+        var key: String, name: String, type: Int, api: String, runtime: String, hidden: Bool
+        var ok = false
+        var stage = "home"
+        var error: String?
+        var steps: [String] = []
+        var seconds = 0.0
+    }
+    struct Timeout: LocalizedError { let seconds: Double; var errorDescription: String? { "timed out after \(Int(seconds))s" } }
+    struct Failure: LocalizedError { let message: String; var errorDescription: String? { message } }
+
+    static var enabled: Bool { UserDefaults.standard.bool(forKey: "qaSweep") }
+    static let folder = URL.cachesDirectory.appending(path: "qa-sweep")
+
+    static func run(_ config: Subscription) async {
+        await PluginLocator.shared.use(config.pluginArchives)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appending(path: "results.json")
+        let fresh = UserDefaults.standard.bool(forKey: "qaSweepFresh")
+        let previous = fresh ? [] : ((try? JSONDecoder().decode([Record].self, from: Data(contentsOf: file))) ?? [])
+        let recorder = Recorder(file: file, records: previous)
+        let done = Set(previous.map(\.key))
+        let only = UserDefaults.standard.string(forKey: "qaSweepRuntime")
+        let ported = UserDefaults.standard.bool(forKey: "qaSweepPorted")
+        let sites = config.sites.filter { !done.contains($0.key) && (only == nil || "\($0.runtime)" == only) && (!ported || $0.runsLitePort) }
+        let workers = max(1, UserDefaults.standard.integer(forKey: "qaSweepWorkers").nonZero ?? 3)
+        await recorder.status("running \(sites.count) of \(config.sites.count) sources, \(done.count) already done")
+        await withTaskGroup(of: Void.self) { group in
+            var iterator = sites.makeIterator()
+            for _ in 0..<workers { if let site = iterator.next() { group.addTask { await recorder.add(test(site, config)) } } }
+            while await group.next() != nil {
+                if let site = iterator.next() { group.addTask { await recorder.add(test(site, config)) } }
+            }
+        }
+        await recorder.status("finished")
+    }
+
+    static func test(_ site: Site, _ config: Subscription) async -> Record {
+        var record = Record(key: site.key, name: site.name, type: site.type, api: site.api, runtime: "\(site.runtime)", hidden: site.hidden)
+        let started = Date()
+        defer { record.seconds = Date().timeIntervalSince(started) }
+        guard site.canBrowse(jarURL: config.spiderURL) else {
+            record.stage = "support"; record.error = site.compatibility
+            return record
+        }
+        let client = CatalogClient(site: site, origin: config.origin, jarURL: config.spiderURL).applying(config)
+        do {
+            let homeLimit = UserDefaults.standard.double(forKey: "qaSweepHomeTimeout")
+            let home = try await limit(homeLimit > 0 ? homeLimit : 120) { try await client.home() }
+            record.steps.append("home: \(home.categories.count) categories, \(home.videos.count) videos")
+            var videos = home.videos
+            if videos.isEmpty {
+                record.stage = "category"
+                for category in home.categories.prefix(3) {
+                    do {
+                        videos = try await limit(60) { try await client.list(category: category.id, query: "", page: 1) }.videos
+                        record.steps.append("category \(category.name): \(videos.count) videos")
+                    } catch { record.steps.append("category \(category.name): \(describe(error))") }
+                    if !videos.isEmpty { break }
+                }
+            }
+            if videos.isEmpty, site.searchable {
+                record.stage = "search"
+                videos = try await limit(60) { try await client.list(category: nil, query: "我的", page: 1) }.videos
+                record.steps.append("search: \(videos.count) videos")
+            }
+            guard let first = videos.first else { throw Failure(message: "no videos from home, categories or search") }
+            record.stage = "detail"
+            let video = try await limit(60) { try await client.detail(first.id) }
+            record.steps.append("detail \(video.name): \(video.episodes.count) episodes")
+            guard let episode = video.episodes.first else { throw Failure(message: "detail has no episodes") }
+            record.stage = "play"
+            let channel = try await limit(60) { try await client.playback(episode) }
+            record.steps.append("play: \(channel.url.absoluteString.prefix(160))")
+            record.stage = "media"
+            record.steps.append("media: " + (try await limit(30) { try await probe(channel) }))
+            record.ok = true
+            record.stage = "done"
+        } catch { record.error = describe(error) }
+        if site.runsLitePort {
+            let fallbacks = await Diagnostics.shared.snapshot().entries.filter { $0.category == "lite.fallback" && $0.message.hasPrefix(site.key + " ") }
+            record.steps.append(fallbacks.isEmpty ? "runtime: lite port" : "runtime: JAR fallback (\(fallbacks.last!.message))")
+        }
+        return record
+    }
+
+    /// Reads the first bytes of the media and names what it looks like.
+    static func probe(_ channel: Channel) async throws -> String {
+        var request = URLRequest(url: channel.url, timeoutInterval: 20)
+        for (field, value) in channel.headers { request.setValue(value, forHTTPHeaderField: field) }
+        request.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        var head: [UInt8] = []
+        for try await byte in bytes { head.append(byte); if head.count >= 512 { break } }
+        guard (200..<300).contains(status) else { throw Failure(message: "media HTTP \(status)") }
+        let text = String(decoding: head, as: UTF8.self)
+        let page = response.mimeType == "text/html" || ["<html", "<!doctype", "<head"].contains { text.lowercased().contains($0) }
+        let kind = text.hasPrefix("#EXTM3U") ? "m3u8" : head.count > 8 && String(decoding: head[4..<8], as: UTF8.self) == "ftyp" ? "mp4"
+            : head.first == 0x47 ? "mpeg-ts" : page ? "HTML page" : "unknown"
+        if kind == "HTML page" { throw Failure(message: "media URL returned an HTML page") }
+        return "HTTP \(status) \(response.mimeType ?? "?") \(kind)"
+    }
+
+    static func describe(_ error: Error) -> String {
+        let text = error.localizedDescription
+        let detail = String(describing: error)
+        return (text == detail ? text : text + " | " + detail).prefix(400).description
+    }
+
+    /// A stuck plugin call cannot be cancelled, so the caller stops waiting instead.
+    static func limit<T: Sendable>(_ seconds: Double, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let gate = Gate()
+        return try await withCheckedThrowingContinuation { continuation in
+            let work = Task {
+                do { let value = try await operation(); if gate.claim() { continuation.resume(returning: value) } }
+                catch { if gate.claim() { continuation.resume(throwing: error) } }
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(seconds))
+                if gate.claim() { work.cancel(); continuation.resume(throwing: Timeout(seconds: seconds)) }
+            }
+        }
+    }
+    final class Gate: @unchecked Sendable {
+        private let lock = NSLock(); private var claimed = false
+        func claim() -> Bool { lock.withLock { defer { claimed = true }; return !claimed } }
+    }
+    actor Recorder {
+        let file: URL
+        var records: [Record]
+        init(file: URL, records: [Record]) { self.file = file; self.records = records }
+        func add(_ record: Record) {
+            records.append(record)
+            try? JSONEncoder().encode(records).write(to: file, options: .atomic)
+            status("\(records.count) done, \(records.filter(\.ok).count) ok, last \(record.key)")
+        }
+        func status(_ text: String) {
+            try? Data(text.utf8).write(to: file.deletingLastPathComponent().appending(path: "status.txt"), options: .atomic)
+        }
+    }
+}
+
+private extension Int { var nonZero: Int? { self == 0 ? nil : self } }
+
+/// `-qaPage danmaku-settings`: the player's Danmaku sheet over a page's player, which makes only its own views dark.
+/// On Apple TV it covers the screen, as the player's Danmaku menu presents it (#1089).
+private struct QADanmakuSettings: View {
+    @State private var model = CatalogDanmakuModel()
+    var body: some View {
+        #if os(tvOS)
+        Color.black.ignoresSafeArea()
+            .fullScreenCover(isPresented: .constant(true)) { CatalogDanmakuSettingsView(model: model, channelName: "仙逆 · 第01集") }
+        #else
+        Color.black.ignoresSafeArea()
+            .sheet(isPresented: .constant(true)) {
+                CatalogDanmakuSettingsView(model: model, channelName: "仙逆 · 第01集").playerSheet()
+            }
+            .environment(\.colorScheme, .dark)
+        #endif
+    }
+}
+
+/// `-qaPage danmaku-list`: the player's 弹幕 tab with sample comments, to check the focused row.
+private struct QADanmakuList: View {
+    /// `-qaDanmakuPlayer <hls url>` gives the list a real clock (paused at 2:20) for the now-highlight and the strip.
+    @State private var player: AVPlayer = {
+        guard let address = UserDefaults.standard.string(forKey: "qaDanmakuPlayer"), let url = URL(string: address) else { return AVPlayer() }
+        let player = AVPlayer(url: url)
+        player.seek(to: CMTime(seconds: 140, preferredTimescale: 600))
+        return player
+    }()
+    private let comments: [Danmaku] = {
+        let texts = ["失恋模式", "有用的小玩意增加了", "见缝插针属于是", "我曾经有一部手机", "这个好", "直击要害", "前方高能",
+                     "哈哈哈哈哈哈哈", "这一段的配乐真的绝了，建议单曲循环", "第一次看到这里的人举个手", "细节拉满", "泪目", "打卡", "这个镜头太美了"]
+        let colors: [UInt32] = [0xFFFFFF, 0xFFFFFF, 0xFFFFFF, 0xFFD700, 0xFE0302, 0x00CD00, 0x4266BE, 0xFFFFFF, 0xCC0273]
+        var list: [Danmaku] = []
+        for index in 0..<300 {
+            // Clusters around 1:00, 2:20 and 7:30, like a real episode's busy moments.
+            let centre = [60.0, 140.0, 450.0, Double(index % 600)][index % 4]
+            let time = max(1, min(599, centre + Double((index * 37) % 41) - 20))
+            list.append(Danmaku(time: time, position: .scroll, color: colors[index % colors.count], text: texts[(index * 5 + index / 14) % texts.count]))
+        }
+        return list.sorted { $0.time < $1.time }
+    }()
+    var body: some View {
+        #if os(tvOS)
+        // A cover so focus starts on the first row instead of the tab bar.
+        Color.clear.fullScreenCover(isPresented: .constant(true)) { DanmakuListView(player: player, comments: comments) }
+        #else
+        // The list as the player shows it: a sheet over the picture.
+        LinearGradient(colors: [Color(red: 0.1, green: 0.16, blue: 0.3), .black], startPoint: .top, endPoint: .bottom)
+            .ignoresSafeArea()
+            .sheet(isPresented: .constant(true)) { DanmakuListView(player: player, comments: comments).danmakuListPresentation() }
+        #endif
+    }
+}
+#endif
+
+#if DEBUG && os(tvOS)
+private struct QABilibiliChapters: View {
+    let part: BilibiliAPI.Part?
+    @State private var chapters: [PlaybackChapter] = []
+    @State private var failure: String?
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.ignoresSafeArea()
+            if !chapters.isEmpty { PlayerChaptersView(player: AVPlayer(), chapters: chapters).frame(height: 330).background(.thinMaterial) }
+        }
+        .overlay { if let failure { Text(failure).foregroundStyle(.white) } }
+        .task {
+            guard let part else { failure = "no part"; return }
+            do { chapters = try await BilibiliAPI.playerInfo(part).chapters; if chapters.isEmpty { failure = "no chapters" } }
+            catch { failure = "\(error)" }
+        }
+    }
+}
+#endif
+
+#if DEBUG && !os(tvOS)
+/// A live plugin's web sign-in sheet, once its manifest is read.
+private struct QALivePluginSignIn: View {
+    let plugin: LivePlugins.Installed
+    @State private var flow: LivePluginLoginFlow?
+    var body: some View {
+        Color.clear
+            .task { flow = await LivePlugins.shared.loginFlow(plugin.pluginId) }
+            .sheet(isPresented: .constant(flow != nil)) { if let flow { LivePluginWebSignIn(plugin: plugin, flow: flow) } }
+    }
+}
+#endif
+
+#if DEBUG
+
+/// A live plugin's QR sign-in, once its manifest is read.
+private struct QALivePluginQR: View {
+    let plugin: LivePlugins.Installed
+    @State private var plan: LivePluginQRPlan?
+    @State private var device = false
+    var body: some View {
+        ZStack {
+            if let plan { LivePluginQRPage(plugin: plugin, plan: plan, useWebPage: {}) }
+            else if device { LivePluginDevicePage(plugin: plugin) }
+        }
+        .task {
+            plan = await LivePlugins.shared.qrLogin(plugin.pluginId)
+            device = await LivePlugins.shared.signsInByDeviceCode(plugin.pluginId)
+        }
+    }
+}
+#endif

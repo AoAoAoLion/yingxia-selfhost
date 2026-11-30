@@ -1,0 +1,639 @@
+#if os(tvOS)
+import XCTest
+
+/// Apple TV navigation with the Siri Remote against Scripts/qa-server.py (Scripts/test-tv-ui.sh).
+final class TVNavigationUITests: XCTestCase {
+    override func setUp() { continueAfterFailure = false }
+
+    /// Back on a video page whose details are still loading returns to the source. With nothing
+    /// focusable on the page, tvOS used to hand the press to the system, which left the app.
+    func testBackWhileDetailsLoadReturnsToTheSource() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "open-detail:qa-stall:1", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/stall-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let open = app.buttons["qa.open-detail"]
+        XCTAssertTrue(open.waitForExistence(timeout: 60), "The QA page did not appear")
+        // Focus starts in the tab sidebar on the left; move right into the page until Select opens the video.
+        // The page's skeleton: the placeholder where Play will be holds focus while the details load.
+        let loading = app.descendants(matching: .any)["detail.loading"]
+        for _ in 0..<4 where !loading.exists {
+            remote.press(.right); sleep(1)
+            remote.press(.select)
+            _ = loading.waitForExistence(timeout: 5)
+        }
+        XCTAssertTrue(loading.exists, "The video page did not open")
+        sleep(3)
+        remote.press(.menu)
+        sleep(3)
+        XCTAssertEqual(app.state, .runningForeground, "Back left the app")
+        XCTAssertFalse(loading.exists, "Back did not leave the loading video page")
+        XCTAssertTrue(open.waitForExistence(timeout: 10), "Back did not return to the previous page")
+    }
+
+    /// Back once a video page has given up returns to the source. When the details failed, the error card's buttons
+    /// sat below the full-screen hero, and with no episodes there was no Play: nothing on the page took focus, and
+    /// Back did nothing.
+    func testBackAfterDetailsFailReturnsToTheSource() throws { try backAfterTheVideoPageGivesUp(source: "qa-broken", focused: "detail.retry") }
+    func testBackFromAVideoWithoutEpisodesReturnsToTheSource() throws { try backAfterTheVideoPageGivesUp(source: "qa-no-episodes", focused: "detail.goBack") }
+
+    private func backAfterTheVideoPageGivesUp(source: String, focused identifier: String) throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "open-detail:\(source):1", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/stall-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let open = app.buttons["qa.open-detail"]
+        XCTAssertTrue(open.waitForExistence(timeout: 60), "The QA page did not appear")
+        let action = app.buttons[identifier]
+        for _ in 0..<4 where !action.exists {
+            remote.press(.right); sleep(1)
+            remote.press(.select)
+            _ = action.waitForExistence(timeout: 10)
+        }
+        XCTAssertTrue(action.exists, "The video page did not offer \(identifier)")
+        sleep(2)
+        XCTAssertTrue(action.hasFocus, "\(identifier) did not take focus")
+        remote.press(.menu)
+        sleep(3)
+        XCTAssertEqual(app.state, .runningForeground, "Back left the app")
+        XCTAssertTrue(open.waitForExistence(timeout: 10), "Back did not return to the previous page")
+    }
+
+    /// Back while a live stream is still loading closes the player. AVKit's player kept the press to itself
+    /// until the picture started, so a stream that never loaded could only be left by quitting the app (#22).
+    func testBackWhileLiveLoadsClosesThePlayer() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "live", "-qaPage", "player-stall", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/stall-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        XCTAssertTrue(waiting.waitForExistence(timeout: 60), "The player did not open")
+        sleep(3)
+        XCUIRemote.shared.press(.menu)
+        sleep(3)
+        XCTAssertEqual(app.state, .runningForeground, "Back left the app")
+        XCTAssertFalse(waiting.exists, "Back did not close the loading player")
+        XCTAssertFalse(app.staticTexts["Can't play this right now"].exists, "The stream failed before Back was pressed")
+    }
+
+    /// Back still closes a loading episode once the transport bar has taken focus: it shows the episode
+    /// buttons, focus moves onto one, and AVKit then kept the press to itself until the picture started.
+    func testBackWhileAnEpisodeLoadsClosesThePlayerFromTheTransportBar() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "play-source:qa-stream-stall", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/stall-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        XCTAssertTrue(waiting.waitForExistence(timeout: 60), "The player did not open")
+        sleep(3)
+        let remote = XCUIRemote.shared
+        remote.press(.select)
+        sleep(2)
+        remote.press(.down)
+        sleep(2)
+        remote.press(.menu)
+        sleep(3)
+        XCTAssertEqual(app.state, .runningForeground, "Back left the app")
+        XCTAssertFalse(waiting.exists, "Back did not close the loading player")
+        XCTAssertFalse(app.staticTexts["Can't play this right now"].exists, "The stream failed before Back was pressed")
+    }
+
+    /// Subtitle Files lists files only; it says where the video's own subtitles are, which people looked for here (#1524).
+    func testSubtitleFilesSaysWhereTheVideosOwnSubtitlesAre() throws {
+        let app = XCUIApplication()
+        // A stream with subtitle tracks of its own, served on port 8777 (an HLS stream from the remuxer, say); the plain QA
+        // clip has none, and then there is no note.
+        let stream = "http://127.0.0.1:8777/master.m3u8"
+        guard (try? Data(contentsOf: URL(string: stream)!)) != nil else { throw XCTSkip("Serve a stream with subtitle tracks at \(stream)") }
+        app.launchArguments = ["-qaSection", "home", "-qaPlayURL", stream, "-qaIsolatedData", "1",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? focused.label : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        _ = waiting.waitForExistence(timeout: 15)
+        for _ in 0..<30 where waiting.exists { sleep(1) }
+        sleep(2)
+        // The bar's buttons are above the timeline: Up reaches them, Right walks along them.
+        remote.press(.up); sleep(2)
+        var trail = [focus()]
+        for _ in 0..<12 where !focus().hasPrefix("Subtitle Files") { remote.press(.right); sleep(1); trail.append(focus()) }
+        snap("bar")
+        XCTAssertTrue(focus().hasPrefix("Subtitle Files"), "Subtitle Files was not reached: \(trail)")
+        remote.press(.select); sleep(2)
+        snap("subtitle-files")
+        let note = "The video's own subtitles are under the speech bubble button."
+        XCTAssertTrue(app.descendants(matching: .any)[note].exists || app.staticTexts.containing(NSPredicate(format: "label == %@", note)).count > 0,
+                      "The note is missing")
+    }
+
+    /// A source page searches from the remote: the search keyboard has no return key, so a Search
+    /// button below it runs the query that was typed, and typing alone does not search.
+    func testSourcePageSearchesWithTheSearchButton() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "site:qa-standard", "-qaSearchDraft", "hello", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        XCTAssertTrue(shown("测试影片 01", in: app).waitForExistence(timeout: 60), "The source page did not load")
+        // `-qaSearchDraft` stands in for typing (UI tests cannot type into the tvOS search keyboard).
+        let submit = app.buttons["site.search.submit"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 10), "A typed query did not show the Search button")
+        // Focus starts in the tab sidebar; right moves it into the search keyboard.
+        remote.press(.right); sleep(1)
+        XCTAssertFalse(shown("hello 01", in: app).exists, "The search ran before it was submitted")
+        // Down from the keyboard lands on the Search button.
+        remote.press(.down); sleep(1)
+        remote.press(.select)
+        XCTAssertTrue(shown("hello 01", in: app).waitForExistence(timeout: 20), "Pressing Search did not show results")
+        XCTAssertFalse(submit.exists, "The Search button stayed after its query ran")
+    }
+    /// A video with several sources and one file each: the rail ends above Play, so Right from the
+    /// Play row once found nothing and the source chips were unreachable with the remote.
+    func testRemoteReachesTheSourceChips() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "open-detail:qa-standard:drive", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let open = app.buttons["qa.open-detail"]
+        XCTAssertTrue(open.waitForExistence(timeout: 60), "The QA page did not appear")
+        let chips = ["夸父原1", "夸父智1", "嘟嘟无限2"].map { app.buttons[$0] }
+        let second = chips[1]
+        for _ in 0..<4 where !second.exists {
+            remote.press(.right); sleep(1); remote.press(.select)
+            _ = second.waitForExistence(timeout: 8)
+        }
+        XCTAssertTrue(second.exists, "The video page did not open")
+        sleep(2)
+        // Play takes focus once the details load; Download is under it, as on the Bilibili page, and the episodes are
+        // under the hero.
+        XCTAssertTrue(app.buttons["Play"].hasFocus, "Play did not take focus when the details loaded")
+        let file = app.buttons["[18.35GB] 玩-居-宗 01.mkv"]
+        remote.press(.down); sleep(1)
+        XCTAssertTrue(app.buttons["detail.download"].hasFocus || app.buttons["detail.favorite"].hasFocus, "Down from Play did not reach Download or Favorite")
+        // The rows under the hero are lazy: the file's row exists only once it is on screen.
+        func inRail() -> Bool { (file.exists && file.hasFocus) || chips.contains { $0.exists && $0.hasFocus } }
+        for _ in 0..<4 where !inRail() { remote.press(.down); sleep(1) }
+        XCTAssertTrue(inRail(), "Down from Download did not reach the episode rail")
+        if file.exists && file.hasFocus { remote.press(.up); sleep(1) }
+        XCTAssertTrue(chips.contains { $0.hasFocus }, "Up from the file did not reach the source chips")
+        for _ in 0..<3 where !second.hasFocus {
+            remote.press(chips[0].hasFocus ? .right : .left); sleep(1)
+        }
+        remote.press(.select); sleep(1)
+        XCTAssertTrue(second.isSelected, "Select did not switch the source")
+        // Left from the chips goes back to the left column.
+        for _ in 0..<3 where chips.contains(where: { $0.hasFocus }) { remote.press(.left); sleep(1) }
+        XCTAssertFalse(chips.contains { $0.hasFocus } || file.hasFocus, "Left did not leave the episode rail")
+    }
+    /// The Bilibili source's home rows are Discover's: Left from a row's first cover opens See All, which lists the row
+    /// (the home's rows give way to it).
+    func testBilibiliRowSeeAllOpensFromTheLeft() throws {
+        let app = XCUIApplication()
+        // A version no release is newer than: the What's New screen would cover the page.
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "site:builtin.bilibili", "-qaIsolatedData", "1", "-qaVersion", "99",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        // See All is a hidden sliver until Left reveals it: wait for the rows.
+        let mores = app.buttons.matching(identifier: "watchnow.more")
+        let popular = app.staticTexts["Popular"]
+        XCTAssertTrue(popular.waitForExistence(timeout: 90), "The home has no Popular row")
+        sleep(3)
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        // Focus starts in the tab sidebar: Right into the page, then Down past the search keyboard, the sign-in card and
+        // the chips to a cover, taller than any control.
+        remote.press(.right); sleep(2)
+        for _ in 0..<8 where !(focused.exists && focused.frame.height > 150) { remote.press(.down); sleep(1) }
+        XCTAssertTrue(focused.frame.height > 150, "Down did not reach a row of covers: \(focused.identifier) \(focused.frame)")
+        snap("cover")
+        let seeAll = mores.matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        for _ in 0..<4 where !seeAll.exists { remote.press(.left); sleep(1) }
+        snap("see all")
+        XCTAssertTrue(seeAll.exists, "Left from the row's first cover did not reach See All")
+        remote.press(.select); sleep(5)
+        snap("listed")
+        XCTAssertFalse(popular.exists, "See All did not open the row's list")
+    }
+
+    /// The address row on Add Subscription opens its alert and the app keeps answering the remote. On tvOS 27 any
+    /// alert or sheet over a page pushed in a tab froze the app: `openRoute` was a new closure on every update, so
+    /// the stack never settled (#272).
+    func testAddSubscriptionAddressOpensWithoutFreezing() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "settings", "-qaIsolatedData", "1",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let add = app.buttons["Add Subscription"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 60), "Settings did not appear")
+        sleep(3)
+        // A notice about a newer version can cover the page at launch, with its OK in focus.
+        if app.buttons["OK"].exists { remote.press(.select); sleep(2) }
+        remote.press(.right); sleep(1)
+        for _ in 0..<20 where !add.hasFocus { remote.press(.down); usleep(600_000) }
+        XCTAssertTrue(add.hasFocus, "Add Subscription did not take focus")
+        remote.press(.select)
+        let address = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Subscription URL'")).firstMatch
+        XCTAssertTrue(address.waitForExistence(timeout: 10), "Add Subscription did not open")
+        sleep(2)
+        for _ in 0..<4 where !address.hasFocus { remote.press(.up); usleep(600_000) }
+        remote.press(.select)
+        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 10), "The address alert did not appear")
+        remote.press(.menu); sleep(2)
+        XCTAssertFalse(app.alerts.firstMatch.exists, "Back did not close the address alert")
+        XCTAssertTrue(address.exists, "Back from the alert left Add Subscription")
+        remote.press(.menu); sleep(2)
+        XCTAssertTrue(add.waitForExistence(timeout: 10), "Back did not return to Settings")
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+    /// A typed address stays when the alert closes by anything but Cancel. tvOS 18 also shows the alert's text field
+    /// as a button under it, the first one Down reaches; selecting it closed the alert and dropped the address (#291).
+    func testAddSubscriptionKeepsTheTypedAddress() throws {
+        let typed = "http://127.0.0.1:8776/config.json"
+        let app = XCUIApplication()
+        // On tvOS 18, XCTest's runtime-issue hook crashed the app on a UIKit log fault when the text field took focus.
+        app.launchEnvironment = ["OS_ACTIVITY_MODE": "disable"]
+        app.launchArguments = ["-qaSection", "settings", "-qaIsolatedData", "1",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let add = app.buttons["Add Subscription"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 60), "Settings did not appear")
+        sleep(3)
+        if app.buttons["OK"].exists { remote.press(.select); sleep(2) }
+        remote.press(.right); sleep(1)
+        for _ in 0..<20 where !add.hasFocus { remote.press(.down); usleep(600_000) }
+        remote.press(.select)
+        let address = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Subscription URL'")).firstMatch
+        XCTAssertTrue(address.waitForExistence(timeout: 10), "Add Subscription did not open")
+        sleep(2)
+        for _ in 0..<4 where !address.hasFocus { remote.press(.up); usleep(600_000) }
+        remote.press(.select)
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 10), "The address alert did not appear")
+        sleep(1)
+        // Select opens the keyboard on the focused text field; Menu returns to the alert with the text kept.
+        remote.press(.select); sleep(3)
+        app.typeText(typed); sleep(1)
+        remote.press(.menu); sleep(2)
+        XCTAssertTrue(alert.exists, "Leaving the keyboard closed the alert")
+        let fieldButton = alert.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Subscription URL'")).firstMatch
+        let close = fieldButton.exists ? fieldButton : alert.buttons["Done"].firstMatch
+        for _ in 0..<3 where !close.hasFocus { remote.press(.down); usleep(700_000) }
+        for _ in 0..<2 where !close.hasFocus { remote.press(.right); usleep(700_000) }
+        XCTAssertTrue(close.hasFocus, "\(close.label) did not take focus")
+        remote.press(.select); sleep(2)
+        XCTAssertFalse(alert.exists, "\(close.label) did not close the alert")
+        XCTAssertTrue(address.label.hasSuffix(typed), "The typed address was not kept: \(address.label)")
+    }
+    /// Back on a title's page opened with Up Next's Show Details returns to Watch Now.
+    func testBackFromUpNextDetailsReturnsToWatchNow() throws {
+        let app = launchWatchNowWithHistory()
+        let remote = XCUIRemote.shared
+        let details = app.buttons["home.upNext.details"]
+        XCTAssertTrue(details.waitForExistence(timeout: 60), "Up Next did not appear")
+        sleep(3)
+        for _ in 0..<4 where !details.hasFocus { remote.press(.right); sleep(1) }
+        XCTAssertTrue(details.hasFocus, "Show Details did not take focus")
+        remote.press(.select)
+        try backFromDetails(app, to: details)
+    }
+
+    /// Back on a title's page opened from a Continue Watching card's menu returns to Watch Now.
+    func testBackFromContinueWatchingDetailsReturnsToWatchNow() throws {
+        let app = launchWatchNowWithHistory()
+        let remote = XCUIRemote.shared
+        let card = app.buttons["history.resume.1"]
+        XCTAssertTrue(card.waitForExistence(timeout: 60), "Continue Watching did not appear")
+        sleep(3)
+        // Focus starts in the tab sidebar: Right into Up Next, then Down to the row.
+        let resume = app.buttons["home.upNext.resume"]
+        for _ in 0..<4 where !resume.hasFocus { remote.press(.right); sleep(1) }
+        for _ in 0..<4 where !card.hasFocus { remote.press(.down); sleep(1) }
+        XCTAssertTrue(card.hasFocus, "The card did not take focus")
+        remote.press(.select, forDuration: 1.5)
+        let show = app.buttons["Show Details"]
+        XCTAssertTrue(show.waitForExistence(timeout: 5), "The card's menu did not open")
+        for _ in 0..<3 where !show.hasFocus { remote.press(.up); usleep(700_000) }
+        remote.press(.select)
+        try backFromDetails(app, to: card)
+    }
+
+    private func launchWatchNowWithHistory() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "home", "-qaIsolatedData", "1", "-qaResetHistory", "1", "-qaSeedHistory", "qa-standard:1",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        return app
+    }
+
+    private func backFromDetails(_ app: XCUIApplication, to origin: XCUIElement) throws {
+        let favorite = app.buttons["detail.favorite"]
+        XCTAssertTrue(favorite.waitForExistence(timeout: 30), "The title's page did not open")
+        sleep(3)
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.lifetime = .keepAlways; add(shot)
+        XCUIRemote.shared.press(.menu)
+        sleep(3)
+        XCTAssertEqual(app.state, .runningForeground, "Back left the app")
+        XCTAssertFalse(favorite.exists, "Back did not leave the title's page")
+        XCTAssertTrue(origin.waitForExistence(timeout: 10) && origin.isHittable, "Back did not return to Watch Now")
+    }
+
+    /// Down from the download queue reaches the finished episodes under it while other episodes are still downloading.
+    func testRemoteReachesDownloadedEpisodesWhileOthersDownload() throws {
+        let app = XCUIApplication()
+        // Episodes 1 and 2 arrive at once, 3 and 4 take minutes (Scripts/qa-server.py).
+        app.launchArguments = ["-qaSection", "downloads", "-qaIsolatedData", "1", "-qaDownload", "qa-downloads:1:4", "-downloadsSimultaneous", "4",
+                               "-qaSubscription", "http://127.0.0.1:8776/downloads-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        // What's New covers the page on a fresh install.
+        if app.buttons["OK"].waitForExistence(timeout: 20) { remote.press(.select); sleep(2) }
+        let episodes = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Play 第'"))
+        XCTAssertTrue(app.buttons["Pause"].firstMatch.waitForExistence(timeout: 60), "Nothing was downloading")
+        // Episodes 1 and 2 finish in a moment. Below a queue as tall as the screen, a lazy list never built them.
+        sleep(10)
+        XCTAssertTrue(app.buttons["Pause"].firstMatch.exists, "Nothing was still downloading")
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        remote.press(.right); sleep(1)
+        var trail: [String] = []
+        for _ in 0..<14 where !episodes.allElementsBoundByIndex.contains(where: { $0.hasFocus }) {
+            trail.append(focused.exists ? focused.label : "-")
+            remote.press(.down); usleep(800_000)
+        }
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.lifetime = .keepAlways; add(shot)
+        XCTAssertTrue(episodes.allElementsBoundByIndex.contains(where: { $0.hasFocus }),
+                      "Down never reached the downloaded episodes; focus went \(trail.joined(separator: " > "))")
+    }
+
+    /// Down from the storage card reaches a show when fewer are cached than fit in a row (#1324). It moved to the sort
+    /// buttons at the right and stopped there, with no show under them; Up still goes back the same way.
+    func testRemoteReachesASingleCachedShow() throws {
+        let app = XCUIApplication()
+        // Episode 1 arrives at once (Scripts/qa-server.py): one film, one card at the left.
+        app.launchArguments = ["-qaSection", "downloads", "-qaIsolatedData", "1", "-qaDownload", "qa-downloads:1:1",
+                               "-qaSubscription", "http://127.0.0.1:8776/downloads-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        if app.buttons["OK"].waitForExistence(timeout: 20) { remote.press(.select); sleep(2) }
+        let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Play '")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 60), "The episode was never cached")
+        sleep(3)
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        remote.press(.right); sleep(1)
+        var trail: [String] = []
+        for _ in 0..<4 where !card.hasFocus {
+            remote.press(.down); usleep(800_000)
+            trail.append(focused.exists ? focused.label : "-")
+        }
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.lifetime = .keepAlways; add(shot)
+        XCTAssertTrue(card.hasFocus, "Down never reached the cached show; focus went \(trail.joined(separator: " > "))")
+        // Up goes to the sort buttons above the shows, then to the storage card.
+        let top = card.frame.minY
+        remote.press(.up); sleep(1)
+        XCTAssertTrue(!card.hasFocus && focused.frame.maxY <= top && !focused.label.hasPrefix("Storage"),
+                      "Up from the show did not reach the sort buttons: \(focused.label)")
+        remote.press(.up); sleep(1)
+        XCTAssertTrue(focused.label.hasPrefix("Storage"), "Up from the sort buttons did not reach the storage card: \(focused.label)")
+    }
+
+    /// Delete All on Apple TV asks for a second press instead of a dialog, which hangs a pushed tvOS page (#272). Moving
+    /// off the button takes the question back; the second press empties the cache (#1704).
+    func testDeleteAllAsksForASecondPress() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "downloads", "-qaIsolatedData", "1", "-qaDownload", "qa-downloads:1:1",
+                               "-qaSubscription", "http://127.0.0.1:8776/downloads-config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        if app.buttons["OK"].waitForExistence(timeout: 20) { remote.press(.select); sleep(2) }
+        let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Play '")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 60), "The episode was never cached")
+        sleep(3)
+        let deleteAll = app.buttons["downloads.deleteAll"]
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        remote.press(.right); sleep(1)
+        for _ in 0..<4 where !card.hasFocus { remote.press(.down); usleep(800_000) }
+        XCTAssertTrue(card.hasFocus, "Down never reached the cached show")
+        // Up to the header's buttons, then right to Delete All, the last of them.
+        remote.press(.up); sleep(1)
+        var trail: [String] = []
+        for _ in 0..<4 where !deleteAll.hasFocus {
+            trail.append(focused.exists ? focused.label : "-")
+            remote.press(.right); usleep(800_000)
+        }
+        XCTAssertTrue(deleteAll.hasFocus, "Right along the header never reached Delete All; focus went \(trail.joined(separator: " > "))")
+        XCTAssertEqual(deleteAll.label, "Delete All")
+        remote.press(.select); sleep(1)
+        XCTAssertEqual(deleteAll.label, "Press Again to Delete All", "The first press did not ask again")
+        XCTAssertTrue(card.exists, "The first press already deleted the show")
+        let asking = XCTAttachment(screenshot: app.screenshot()); asking.lifetime = .keepAlways; add(asking)
+        remote.press(.left); sleep(1)
+        remote.press(.right); sleep(1)
+        XCTAssertTrue(deleteAll.hasFocus, "Right did not come back to Delete All")
+        XCTAssertEqual(deleteAll.label, "Delete All", "Moving off the button did not take the question back")
+        remote.press(.select); sleep(1)
+        remote.press(.select); sleep(3)
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.lifetime = .keepAlways; add(shot)
+        XCTAssertFalse(card.exists, "The second press did not delete the cached show")
+    }
+
+    /// Up from anywhere in Global Search's results reaches the search field beside the sidebar button. The field was
+    /// 560 points wide at the left, nothing sat above most of the results, and once a search had run the field could
+    /// not be reached to search again.
+    func testUpFromSearchResultsReachesTheSearchField() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "search", "-qaQuery", "hello", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        if app.buttons["OK"].waitForExistence(timeout: 20) { remote.press(.select); sleep(2) }
+        let field = app.buttons["search.field"]
+        let results = shown("hello 01", in: app).waitForExistence(timeout: 60)
+        if !results { let shot = XCTAttachment(screenshot: app.screenshot()); shot.lifetime = .keepAlways; add(shot) }
+        XCTAssertTrue(results, "The search showed no results")
+        sleep(3)
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        // Into the results, out to their right end and down a row: the posters furthest from the field.
+        // Focus may start in the tab sidebar; right moves it into the page.
+        remote.press(.right); sleep(1)
+        var down: [String] = []
+        for _ in 0..<6 where !focused.label.contains("hello") {
+            down.append("\(focused.elementType.rawValue):\(focused.identifier):\(focused.label)")
+            remote.press(.down); sleep(1)
+        }
+        let near = XCTAttachment(screenshot: app.screenshot()); near.lifetime = .keepAlways; add(near)
+        XCTAssertTrue(focused.label.contains("hello"), "Focus did not reach the results; went \(down.joined(separator: " > ")) then \(focused.debugDescription.prefix(600))")
+        for _ in 0..<8 { remote.press(.right); usleep(600_000) }
+        remote.press(.down); sleep(1)
+        if !focused.label.contains("hello") { remote.press(.up); sleep(1) }
+        let far = XCTAttachment(screenshot: app.screenshot()); far.lifetime = .keepAlways; add(far)
+        XCTAssertTrue(focused.label.contains("hello"), "Focus left the results; it is on \(focused.label)")
+        var trail: [String] = []
+        for _ in 0..<10 where !field.hasFocus {
+            trail.append(focused.exists ? focused.label : "-")
+            remote.press(.up); usleep(800_000)
+        }
+        let shot = XCTAttachment(screenshot: app.screenshot()); shot.lifetime = .keepAlways; add(shot)
+        XCTAssertTrue(field.hasFocus, "Up never reached the search field; focus went \(trail.joined(separator: " > "))")
+        remote.press(.select)
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 10), "Selecting the field did not open the keyboard")
+    }
+
+    /// A search whose results fit in one row (#481): Down from the search field, and from the far end of the rows
+    /// above the results, reaches them. Without Yingxia's own sources, which
+    /// would add more results.
+    func testDownReachesASingleRowOfSearchResults() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "search", "-qaQuery", "few", "-qaIsolatedData", "1", "-qaNoCloudSources", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        if app.buttons["OK"].waitForExistence(timeout: 20) { remote.press(.select); sleep(2) }
+        let field = app.buttons["search.field"]
+        let results = shown("few 01", in: app).waitForExistence(timeout: 60)
+        let first = XCTAttachment(screenshot: app.screenshot()); first.lifetime = .keepAlways; add(first)
+        XCTAssertTrue(results, "The search showed no results")
+        XCTAssertFalse(shown("few 03", in: app).exists, "The fixture should give two results per source")
+        // Wait for the slow source too, so the rows above the results stop changing.
+        sleep(5)
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        remote.press(.right); sleep(1)
+        for _ in 0..<8 where !field.hasFocus { remote.press(.up); usleep(800_000) }
+        XCTAssertTrue(field.hasFocus, "Up never reached the search field")
+        var trail: [String] = []
+        for _ in 0..<8 where !focused.label.contains("few") {
+            trail.append("\(focused.identifier):\(focused.label)")
+            remote.press(.down); sleep(1)
+        }
+        let down = XCTAttachment(screenshot: app.screenshot()); down.lifetime = .keepAlways; add(down)
+        XCTAssertTrue(focused.label.contains("few"), "Down from the field never reached the results; went \(trail.joined(separator: " > "))")
+        // Now from the far right of each row above the results.
+        for _ in 0..<8 where !field.hasFocus { remote.press(.up); usleep(800_000) }
+        remote.press(.down); sleep(1)
+        for _ in 0..<8 { remote.press(.right); usleep(600_000) }
+        trail = []
+        for _ in 0..<8 where !focused.label.contains("few") {
+            trail.append("\(focused.identifier):\(focused.label)")
+            remote.press(.down); sleep(1)
+        }
+        let far = XCTAttachment(screenshot: app.screenshot()); far.lifetime = .keepAlways; add(far)
+        XCTAssertTrue(focused.label.contains("few"), "Down from the right end never reached the results; went \(trail.joined(separator: " > "))")
+    }
+
+    /// Back on the sidebar of any section other than Watch Now goes to Watch Now; only Back on Watch Now's sidebar
+    /// leaves the app (#499). Back from a page still moves to the sidebar first (#404).
+    func testBackOnTheSidebarGoesToWatchNowBeforeLeaving() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaIsolatedData", "1", "-qaResetHistory", "1", "-qaSeedHistory", "qa-standard:1",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        if app.buttons["OK"].waitForExistence(timeout: 20) { remote.press(.select); sleep(2) }
+        let sources = app.buttons["sources.order.toggle"], watchNow = app.buttons["home.upNext.resume"]
+        XCTAssertTrue(sources.waitForExistence(timeout: 60), "Sources did not appear")
+        sleep(3)
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? "\(focused.elementType.rawValue):\(focused.identifier):\(focused.label)" : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        // Focus starts in the page (the source filter); Back moves it to the sidebar and Sources stays.
+        let inPage = focus()
+        remote.press(.menu); sleep(2)
+        snap("sidebar on Sources")
+        XCTAssertEqual(app.state, .runningForeground, "Back from the page (focus was \(inPage)) left the app")
+        XCTAssertTrue(sources.exists, "Back from the page (focus was \(inPage)) left Sources; focus is \(focus())")
+        let onSidebar = focus()
+        // Back on Sources' sidebar goes to Watch Now.
+        remote.press(.menu)
+        let landed = watchNow.waitForExistence(timeout: 10)
+        sleep(2)
+        snap("Watch Now")
+        XCTAssertEqual(app.state, .runningForeground, "Back on Sources' sidebar (focus was \(onSidebar)) left the app")
+        XCTAssertTrue(landed && !sources.exists, "Back on Sources' sidebar (focus was \(onSidebar)) did not go to Watch Now; focus is \(focus())")
+        let onWatchNow = focus()
+        // Back on Watch Now's sidebar leaves.
+        var presses = 0, trail: [String] = []
+        for _ in 0..<4 where app.state == .runningForeground {
+            remote.press(.menu); presses += 1
+            for _ in 0..<6 where app.state == .runningForeground { sleep(1) }
+            if app.state == .runningForeground { trail.append(focus()); snap("after \(presses)") }
+        }
+        XCTAssertEqual(presses, 1, "Back on Watch Now's sidebar (focus was \(onWatchNow)) left after \(presses) presses: \(trail) state \(app.state.rawValue)")
+    }
+
+    /// 选集 in the player: the info panel (down from the transport bar) has an Episodes tab with the lines and the line's
+    /// episodes, the one playing focused; choosing another episode plays it in the same player.
+    func testPlayerEpisodesTabPlaysAnotherEpisode() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "sites", "-qaPage", "play-source:qa-standard", "-qaIsolatedData", "1",
+                               "-qaSubscription", "http://127.0.0.1:8776/config.json", "-autoPlayNextEpisode", "NO",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? "\(focused.elementType.rawValue):\(focused.identifier):\(focused.label)" : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        // The fixture clip starts at once: the wait may be over before it is looked for.
+        _ = waiting.waitForExistence(timeout: 15)
+        for _ in 0..<30 where waiting.exists { sleep(1) }
+        XCTAssertFalse(waiting.exists, "The picture did not start")
+        sleep(2)
+        remote.press(.select); sleep(2)
+        snap("transport bar")
+        let panel = app.descendants(matching: .any)["player.episodes.panel"]
+        var trail: [String] = []
+        for _ in 0..<4 where !panel.exists {
+            remote.press(.down); sleep(2); trail.append(focus()); snap("down \(trail.count)")
+            if !panel.exists, focused.label == "Episodes" { remote.press(.select); sleep(2); snap("selected Episodes") }
+        }
+        XCTAssertTrue(panel.exists, "No Episodes tab: \(trail)")
+        sleep(1)
+        let first = focus()
+        snap("episodes tab")
+        XCTAssertTrue(first.contains("1"), "Focus did not start on the episode playing: \(first)")
+        remote.press(.right); sleep(1)
+        let second = focus()
+        XCTAssertTrue(second.contains("2"), "Right did not reach episode 2: \(second)")
+        // Up reaches the lines; the other line's episodes show once it is chosen.
+        remote.press(.up); sleep(1)
+        remote.press(.right); sleep(1)
+        let line = focus()
+        remote.press(.select); sleep(2)
+        snap("other line")
+        XCTAssertTrue(line.contains("线路二"), "Up and Right did not reach the second line: \(line)")
+        remote.press(.down); sleep(1)
+        let alternate = focus()
+        XCTAssertTrue(alternate.contains("备用"), "Down did not reach the other line's episode: \(alternate)")
+        // Choosing it plays it: the player stays and the panel closes.
+        remote.press(.select); sleep(6)
+        snap("after choosing")
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertFalse(panel.exists, "The Episodes tab stayed open after choosing an episode")
+    }
+
+    /// Poster titles are part of their card's label, so look for the text anywhere in a label.
+    private func shown(_ text: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+}
+#endif
