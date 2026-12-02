@@ -13,6 +13,14 @@ struct WatchNowPhonePage: View {
     /// Scrolled past the hero: the bar is over the app's own background again.
     @State private var pastHero = false
 
+    /// Self-hosted build note: the synthesized memberwise initializer is `private` because of the private
+    /// stored properties above, which stops `HomeView` (another file) from constructing this page. An explicit
+    /// internal initializer restores that without touching the state properties.
+    init(config: Subscription, sections: Set<HomeSection>) {
+        self.config = config
+        self.sections = sections
+    }
+
     /// The newest titles not finished yet, for the hero.
     private var upNext: [PlaybackHistoryEntry] {
         guard sections.contains(.upNext) else { return [] }
