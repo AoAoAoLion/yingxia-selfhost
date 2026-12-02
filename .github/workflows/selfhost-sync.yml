@@ -5,8 +5,11 @@ name: Self-hosted sync
 #   tvcore   — the real package build, which typechecks every core file alongside the store.
 on:
   workflow_dispatch:
-  push:
-    branches: [main, selfhost-sync]
+    inputs:
+      jobs:
+        description: 'Which app to build: all | ios | tvos'
+        required: false
+        default: all
 
 jobs:
   xcode-matrix:
@@ -56,6 +59,7 @@ jobs:
 
   unsigned-tvos-app:
     name: Build the tvOS app (unsigned artifact)
+    if: github.event.inputs.jobs == 'all' || github.event.inputs.jobs == 'tvos'
     # macOS 26 image: the App layer calls tvOS 27 SDK APIs (VTLowLatencyFrameInterpolation's size query),
     # so it needs the Xcode 27 line, not 26.x. Building the on-device JVM takes a while.
     runs-on: macos-26
@@ -119,6 +123,7 @@ jobs:
 
   unsigned-ios-app:
     name: Build the iOS app (unsigned artifact)
+    if: github.event.inputs.jobs == 'all' || github.event.inputs.jobs == 'ios'
     # Same toolchain as the tvOS job; this is the build SideStore signs and installs on the iPhone.
     runs-on: macos-26
     timeout-minutes: 300
