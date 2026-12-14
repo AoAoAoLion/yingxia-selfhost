@@ -1,0 +1,132 @@
+name: Self-hosted sync
+run-name: Yingxia 1.8.51 (90) — ${{ inputs.jobs }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobs:
+        description: Device platforms to build
+        type: choice
+        required: true
+        default: all
+        options: [all, ios, tvos]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Require a private repository and sync settings
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Reject public repositories
+        env:
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$REPOSITORY_PRIVATE" != true ]; then
+            echo 'Refusing to build a sync-enabled IPA in a public repository.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test IPA configuration and packaging
+        run: python3 -m unittest discover -s ci -p 'test_configure_selfhost_ipa.py' -v
+      - name: Validate sync configuration without logging it
+        env:
+          SYNC_SERVER: ${{ secrets.SYNC_SERVER || vars.SYNC_SERVER }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: python3 Scripts/configure-selfhost-ipa.py --check-config
+
+  harness:
+    name: Test ServerSyncStore against a fake server
+    needs: preflight
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          mkdir -p ci/store-harness/Sources/TVCore ci/store-harness/Tests/TVCoreTests
+          cp Sources/TVCore/{CloudSync,ServerSyncStore}.swift ci/store-harness/Sources/TVCore/
+          cp ci/store-harness/stub/DiagnosticsStub.swift ci/store-harness/Sources/TVCore/
+          cp Tests/TVCoreTests/ServerSyncStoreTests.swift ci/store-harness/Tests/TVCoreTests/
+          swift test --package-path ci/store-harness
+
+  unsigned-app:
+    name: Build the ${{ matrix.platform }} app (unsigned artifact)
+    needs: preflight
+    runs-on: xcode-27
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.jobs == 'ios' && '["iOS"]' || inputs.jobs == 'tvos' && '["tvOS"]' || '["iOS","tvOS"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Check toolchain and prepare ephemeral runner dependencies
+        shell: bash
+        run: |
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk appletvos --show-sdk-version
+          needs=()
+          command -v xcodegen >/dev/null || needs+=(xcodegen)
+          command -v uv >/dev/null || needs+=(uv)
+          command -v mvn >/dev/null || needs+=(maven)
+          command -v autoconf >/dev/null || needs+=(autoconf)
+          command -v automake >/dev/null || needs+=(automake)
+          command -v glibtoolize >/dev/null || needs+=(libtool)
+          command -v cmake >/dev/null || needs+=(cmake)
+          command -v pkg-config >/dev/null || needs+=(pkgconf)
+          if [ "${#needs[@]}" -gt 0 ]; then HOMEBREW_NO_AUTO_UPDATE=1 brew install "${needs[@]}"; fi
+          JAVA_HOME=$(/usr/libexec/java_home -v 19 2>/dev/null || /usr/libexec/java_home -v 21)
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "XCODE_BUILD=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_ENV"
+      - name: Cache frameworks and packaged runtimes
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+            ~/Library/Caches/tvbox-mpv/*/MPV.xcframework
+            ~/Library/Caches/tvbox-sherpa-onnx/*/SherpaOnnx.xcframework
+            ~/Library/Caches/tvbox-nodejs-mobile
+            build/AppleRuntime
+            build/ApplePython
+          key: runtimes-${{ matrix.platform }}-${{ env.XCODE_BUILD }}-${{ hashFiles('Scripts/build-apple-*.sh', 'Scripts/build-java-host.sh', 'Scripts/package-apple-runtime.sh', 'Scripts/sync-apple-javahost.sh', 'Scripts/fetch-node-mobile.sh', 'Runtime/AppleRuntime/**', 'Runtime/JavaHost/**', 'Runtime/PythonHost/**', 'Vendor/MPV/patches/**') }}
+      - name: Build unsigned app
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          USE_PACKAGED_RUNTIMES: '1'
+        run: Scripts/build-self.sh "$PLATFORM"
+      - name: Configure and package the private IPA
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          SYNC_SERVER: ${{ secrets.SYNC_SERVER || vars.SYNC_SERVER }}
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        shell: bash
+        run: |
+          APP=$(find "build/self-$PLATFORM/Build/Products" -maxdepth 2 -name '*.app' -print -quit)
+          test -n "$APP"
+          mkdir -p package/Payload
+          cp -R "$APP" package/Payload/
+          python3 Scripts/configure-selfhost-ipa.py --app "package/Payload/${APP##*/}" --platform "$PLATFORM"
+          IPA="Yingxia-selfhost-1.8.51-90-$PLATFORM-unsigned.ipa"
+          (cd package && zip -qry "../$IPA" Payload)
+          unzip -tq "$IPA" >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Yingxia-selfhost-1.8.51-90-${{ matrix.platform }}-unsigned
+          path: Yingxia-selfhost-1.8.51-90-${{ matrix.platform }}-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7

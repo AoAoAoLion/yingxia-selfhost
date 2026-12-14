@@ -139,6 +139,10 @@ import TVCore
     /// Looks for a newer release. Automatic checks run at most every few hours and announce each
     /// version once; a check someone asks for always runs and reports the outcome.
     func check(manual: Bool = false) async {
+        #if os(iOS) || os(tvOS)
+        // Do not prompt sideloaded users to replace their sync-enabled app. Manual checks still work.
+        guard manual else { return }
+        #endif
         guard !checking, Self.channel != .none else { return }
         if !manual, let lastChecked, Date().timeIntervalSince(lastChecked) < Self.interval { announce(); return }
         checking = true

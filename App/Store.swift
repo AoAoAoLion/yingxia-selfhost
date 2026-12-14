@@ -411,7 +411,7 @@ import TVCore
         #endif
         sourceOrder = SourceOrder(defaults: library.playback)
         sourceFolders = SourceFolders(defaults: library.playback)
-        cloudSync = defaults === UserDefaults.standard && !Self.isolated(defaults) ? CloudSync() : nil
+        cloudSync = defaults === UserDefaults.standard && !Self.isolated(defaults) ? CloudSync(cloud: ServerSyncStore.preferred()) : nil
         let profileFavorites = Favorites(defaults: Self.qaLibraryDefaults(base: defaults) ?? library.defaults)
         favorites = profileFavorites
         MusicOwnModel.install(profileFavorites)

@@ -33,6 +33,9 @@ settings:
     # Debug builds only: another accounts server baked in, e.g. yingxia-accounts test/serve.mjs on the Mac's LAN address
     # for a phone (ACCOUNTS_SERVER=http://192.168.1.2:8790). Release builds ignore it.
     ACCOUNTS_SERVER: ''
+    # Empty values retain the upstream iCloud fallback. Private CI configures only the unsigned artifact.
+    SYNC_SERVER: ''
+    SYNC_TOKEN: ''
     # The Trakt app registered at trakt.tv/oauth/applications (Sources/TVCore/Trakt.swift), for Settings › Trakt. Empty
     # hides Trakt. Release scripts pass both from ~/.config/yingxia/trakt.env or the environment.
     TRAKT_CLIENT_ID: ''
@@ -75,6 +78,8 @@ targetTemplates:
         # Whether this build signs in with Apple (App/AccountStore.swift): the APPLE_SIGN_IN setting.
         YingxiaAppleSignIn: $(APPLE_SIGN_IN)
         YingxiaAccountsServer: $(ACCOUNTS_SERVER)
+        YingxiaSyncServer: $(SYNC_SERVER)
+        YingxiaSyncToken: $(SYNC_TOKEN)
         # Trakt sign-in (Sources/TVCore/Trakt.swift): the TRAKT_CLIENT_ID build setting.
         YingxiaTraktClientID: $(TRAKT_CLIENT_ID)
   WidgetExtension:

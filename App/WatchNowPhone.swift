@@ -15,6 +15,11 @@ struct WatchNowPhonePage: View {
     /// The bar's Clear history asking, as on the history page itself (#3520).
     @State private var confirmsDelete = false
 
+    init(config: Subscription, sections: Set<HomeSection>) {
+        self.config = config
+        self.sections = sections
+    }
+
     /// The newest titles not finished yet, for the hero.
     private var upNext: [PlaybackHistoryEntry] {
         guard sections.contains(.upNext) else { return [] }
