@@ -100,6 +100,20 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           USE_PACKAGED_RUNTIMES: '1'
         run: Scripts/build-self.sh "$PLATFORM"
+      - name: Preserve completed dependencies on compiler failure
+        if: failure()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/Library/Caches/tvbox-ffmpeg/*/FFmpeg.xcframework
+            ~/Library/Caches/tvbox-libass/*/LibASS.xcframework
+            ~/Library/Caches/tvbox-mpv/*/MPV.xcframework
+            ~/Library/Caches/tvbox-sherpa-onnx/*/SherpaOnnx.xcframework
+            ~/Library/Caches/tvbox-nodejs-mobile
+            build/AppleRuntime
+            build/ApplePython
+          key: runtimes-${{ matrix.platform }}-${{ env.XCODE_BUILD }}-${{ hashFiles('Scripts/build-apple-*.sh', 'Scripts/build-java-host.sh', 'Scripts/package-apple-runtime.sh', 'Scripts/sync-apple-javahost.sh', 'Scripts/fetch-node-mobile.sh', 'Runtime/AppleRuntime/**', 'Runtime/JavaHost/**', 'Runtime/PythonHost/**', 'Vendor/MPV/patches/**') }}
       - name: Package unconfigured IPA for local personalization
         env:
           PLATFORM: ${{ matrix.platform }}

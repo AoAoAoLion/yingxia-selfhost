@@ -231,6 +231,16 @@ struct DiscoverBackdrop: View {
         if to < 1 { stops.append(.init(color: color, location: 1)) }
         return stops
     }
+    private func coverFade(_ color: Color, height: CGFloat, fitted: Bool) -> LinearGradient {
+        let stops: [Gradient.Stop]
+        if fitted {
+            let foot: CGFloat = min(1, height / max(heroHeight, 1))
+            stops = Self.footFade(color, from: max(0, foot - 0.32), to: foot)
+        } else {
+            stops = [.init(color: color.opacity(0), location: 0.72), .init(color: color, location: 1)]
+        }
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+    }
     let paint: DiscoverPaint?
     let width: CGFloat
     let heroHeight: CGFloat
@@ -321,20 +331,7 @@ struct DiscoverBackdrop: View {
                         // The foot fades into the colour under it. Drawn over in that colour, not masked: a mask over art
                         // that moves with the scroll was rendered offscreen again on every frame (#3412). The same
                         // picture: the art shows through the gradient as it did through the mask.
-                        .overlay {
-                            if fitsWidth {
-                                // The fade ends at the picture's own foot, not the box's: a landscape cover is shorter
-                                // than the box, and a fade measured on the box began under it, so the picture stopped
-                                // at a hard edge above the colour. Eased, over the picture's lower part: a straight ramp
-                                // shows as a band where it starts and where it ends.
-                                let foot = min(1, pictureHeight / max(heroHeight, 1))
-                                LinearGradient(stops: Self.footFade(paint.color, from: max(0, foot - 0.32), to: foot),
-                                               startPoint: .top, endPoint: .bottom)
-                            } else {
-                                LinearGradient(stops: [.init(color: paint.color.opacity(0), location: 0.72), .init(color: paint.color, location: 1)],
-                                               startPoint: .top, endPoint: .bottom)
-                            }
-                        }
+                        .overlay(coverFade(paint.color, height: pictureHeight, fitted: fitsWidth))
                 }
                 }
             }
