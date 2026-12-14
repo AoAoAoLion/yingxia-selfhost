@@ -434,35 +434,17 @@ final class LoadedLivePlugin: @unchecked Sendable {
         // Also `{platformId, authMode, request: {url, method, ...}}`.
         var options = outer
         if let inner = outer["request"]?.object { options.merge(inner) { _, new in new } }
-        // Split into steps: one condition with the `??` chain and an array literal exceeded the type
-        // checker's budget on Swift 6.2.
-        guard let address = options["url"]?.string else {
-            throw LivePluginError(code: "INVALID_ARGS", message: "url -")
-        }
-        let escaped = address.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
-        guard let url = URL(string: address) ?? escaped.flatMap({ URL(string: $0) }) else {
-            throw LivePluginError(code: "INVALID_ARGS", message: "url \(address)")
-        }
-        let scheme = url.scheme?.lowercased() ?? ""
-        guard scheme == "http" || scheme == "https" else {
-            throw LivePluginError(code: "INVALID_ARGS", message: "url \(address)")
+        guard let address = options["url"]?.string, let url = URL(string: address) ?? URL(string: address.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            throw LivePluginError(code: "INVALID_ARGS", message: "url \(options["url"]?.string ?? "-")")
         }
         var request = URLRequest(url: url)
         request.httpMethod = (options["method"]?.string ?? "GET").uppercased()
         let inner = outer["request"]?.object ?? [:]
-        // Split: a four-way `??` chain of optional maps exceeded the type checker's budget on Swift 6.2.
-        var seconds: Double?
-        if let milliseconds = inner["timeoutMs"]?.double { seconds = milliseconds / 1000 }
-        if seconds == nil, let given = inner["timeout"]?.double { seconds = given }
-        if seconds == nil, let milliseconds = outer["timeoutMs"]?.double { seconds = milliseconds / 1000 }
-        if seconds == nil, let given = outer["timeout"]?.double { seconds = given }
-        request.timeoutInterval = min(120, max(0.1, seconds ?? 20))
+        let seconds = inner["timeoutMs"]?.double.map { $0 / 1000 } ?? inner["timeout"]?.double ?? outer["timeoutMs"]?.double.map { $0 / 1000 } ?? outer["timeout"]?.double ?? 20
+        request.timeoutInterval = min(120, max(0.1, seconds))
         var headers: [String: String] = [:]
-        for (key, value) in options["headers"]?.object ?? [:] {
-            var text: String?
-            if let string = value.string { text = string } else if let number = value.double { text = String(format: "%g", number) }
-            if let text { headers[key] = text }
-        }
+        for (key, value) in options["headers"]?.object ?? [:] { if let text = value.string ?? value.double.map({ String(format: "%g", $0) }) { headers[key] = text } }
         let signedIn = Self.usesAccount(options)
         // A QR sign-in in progress: its own cookie jar, sent to and filled from the sites it talks to.
         var transaction: String?
@@ -794,7 +776,7 @@ public enum LivePluginAccounts {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = Keychain.copyMatching(query as CFDictionary, &result)
         let value = status == errSecSuccess ? (result as? Data).map { String(decoding: $0, as: UTF8.self) } ?? "" : ""
         lock.withLock { cache[id] = value }
         return value
@@ -813,12 +795,12 @@ public enum LivePluginAccounts {
 
     public static func setCookie(_ id: String, _ cookie: String?) {
         let value = cookie?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        SecItemDelete(base(id) as CFDictionary)
+        Keychain.delete(base(id) as CFDictionary)
         if !value.isEmpty {
             var item = base(id)
             item[kSecValueData as String] = Data(value.utf8)
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let status = SecItemAdd(item as CFDictionary, nil)
+            let status = Keychain.add(item as CFDictionary, nil)
             if status != errSecSuccess { Diagnostics.shared.record(.warning, "plugins", "keychain save failed status=\(status)") }
         }
         lock.withLock { cache[id] = value }
@@ -844,19 +826,19 @@ public enum LivePluginTokens {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let value = SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+        let value = Keychain.copyMatching(query as CFDictionary, &result) == errSecSuccess
             ? (result as? Data).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0).object } : nil
         lock.withLock { cache[id] = .some(value) }
         return value
     }
 
     static func set(_ id: String, _ credential: [String: JSONValue]?, notify: Bool = true) {
-        SecItemDelete(base(id) as CFDictionary)
+        Keychain.delete(base(id) as CFDictionary)
         if let credential, let data = try? JSONEncoder().encode(JSONValue.object(credential)) {
             var item = base(id)
             item[kSecValueData as String] = data
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let status = SecItemAdd(item as CFDictionary, nil)
+            let status = Keychain.add(item as CFDictionary, nil)
             if status != errSecSuccess { Diagnostics.shared.record(.warning, "plugins", "keychain save failed status=\(status)") }
         }
         lock.withLock { cache[id] = .some(credential) }

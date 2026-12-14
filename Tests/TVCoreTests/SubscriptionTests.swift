@@ -189,6 +189,14 @@ import Testing
     #expect(try Subscription.parse(Data(m3u.utf8), origin: origin).lives.map(\.url) == [origin])
     let plain = "一台,https://example.com/1.m3u8\r\n二台,https://example.com/2.m3u8"
     #expect(try Subscription.parse(Data(plain.utf8), origin: origin).lives.count == 1)
+    // A GBK list imports bare as it plays inside a configuration's lives[] (#5505).
+    let gbk = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+    let chinese = try #require(String(repeating: "央视频道,#genre#\n中央一台,https://example.com/1.m3u8\n", count: 3).data(using: gbk))
+    #expect(String(data: chinese, encoding: .utf8) == nil)
+    #expect(try Subscription.parse(chinese, origin: origin).lives.map(\.url) == [origin])
+    // Comment and update lines the parser skips may open the list.
+    let headed = "# 直播列表\n更新于 2026-12-09\n央视,#genre#\nCCTV-1,https://example.com/cctv1.m3u8\n"
+    #expect(try Subscription.parse(Data(headed.utf8), origin: origin).lives.count == 1)
     // Broken JSON and other text still fail instead of turning into a playlist.
     #expect(throws: (any Error).self) { try Subscription.parse(Data(#"{"sites":[{"key":"a","api":"https://x/y"}"#.utf8), origin: origin) }
     #expect(throws: (any Error).self) { try Subscription.parse(Data("hello,world\n".utf8), origin: origin) }
@@ -300,4 +308,12 @@ import Testing
     #else
     #expect(site.runtime == .unsupported)
     #endif
+}
+
+@Test func configCentersShowTheirAddress() throws {
+    // The config center's page is shown with its address above it (#3458), without a query that can carry a token.
+    #expect(ConfigCenter.shown(try #require(URL(string: "http://127.0.0.1:52380/website"))) == "127.0.0.1:52380/website")
+    #expect(ConfigCenter.shown(try #require(URL(string: "http://127.0.0.1:9978/proxy?do=pan&token=secret"))) == "127.0.0.1:9978/proxy")
+    #expect(ConfigCenter.shown(try #require(URL(string: "https://pan.example.com/"))) == "pan.example.com")
+    #expect(ConfigCenter.shown(try #require(URL(string: "http://[::1]:8080/config"))) == "[::1]:8080/config")
 }

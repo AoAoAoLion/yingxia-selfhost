@@ -6,6 +6,10 @@ Yingxia's original code is licensed under GPL-3.0-only; see the root [LICENSE](.
 
 [DexLoom](https://github.com/speedyfriend433/DexLoom) is distributed under the MIT License. The vendored license and version record are retained in `Vendor/DexRuntime/`. The app includes its license text in `App/Resources/ThirdPartyNotices.txt`.
 
+## Turntable player style: the Walnut deck
+
+The Walnut record player in Music's Turntable style follows the measurements of the turntable model in [vinyl-deck](https://github.com/madebyalexander/vinyl-deck) (MIT License; its `tools/assets/deck.py`). `Design/turntable/walnut.py` rebuilds that shape without Blender and writes `App/Turntable/turntable-walnut.glb`; none of vinyl-deck's rendered pictures, sounds or fonts are used. The app includes its license text in `App/Resources/ThirdPartyNotices.txt`.
+
 ## Plugin runtime (Java host, all platforms)
 
 | Dependency | License | Notes |
@@ -54,6 +58,18 @@ How Unicorn's and Keystone's GPL-2.0 terms apply to apps that embed this runtime
 
 Portions of this software are copyright © 1996-2026 The FreeType Project (https://freetype.org). All rights reserved.
 
+## Second player engine
+
+[mpv](https://mpv.io) 0.41.0 (LGPL-2.1-or-later, built with `-Dgpl=false`) and [libplacebo](https://code.videolan.org/videolan/libplacebo) 7.360.1 (LGPL-2.1-or-later) play files that AVPlayer can't show as they are, such as HDR video on a screen without HDR. `Scripts/build-apple-mpv.sh` builds both from upstream sources plus the patches in `Vendor/MPV/patches` (four from Streamyfin's [MPVKit](https://github.com/streamyfin/MPVKit) fork, including the AVFoundation video output by Alex Kim, and one of ours), against the FFmpeg and libass above, and links them statically; `Vendor/MPV/` keeps the license and an upstream record (`UPSTREAM.md`). As with FFmpeg, the complete source of the app, including that script and the patches, is available under the GPL, so the libraries can be rebuilt and relinked.
+
+## Read Aloud
+
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) v2.0.4 (Apache-2.0) runs the novel reader's voice on iPhone, iPad and Mac, on [ONNX Runtime](https://github.com/microsoft/onnxruntime) 1.28.2 (MIT, with its third-party notices). Linked with them: kaldi-native-fbank, kaldi-native-io, kaldi-decoder, kaldi-hmm-gmm, kaldifst, OpenFst and simple-sentencepiece (Apache-2.0), KISS FFT (BSD-3-Clause), utf8proc (MIT and Unicode), hclust-cpp (BSD-2-Clause), nlohmann/json (MIT) and Eigen's unmodified headers (MPL-2.0). `Scripts/build-apple-sherpa-onnx.sh` builds them from unmodified upstream sources and links them statically; `Vendor/SherpaOnnx/` keeps their licenses and an upstream record (`UPSTREAM.md`).
+
+On iPhone, iPad and Mac GPUs the voice runs on [MLX Swift](https://github.com/ml-explore/mlx-swift) 0.33.0 (MIT), with Kokoro's network vendored from [mlx-audio-swift](https://github.com/Neywa-Labs/mlx-audio-swift) (MIT, copyright © 2025 Prince Canuma); `Sources/KokoroMLX/` keeps its license and an upstream record (`UPSTREAM.md`).
+
+The voice, [Kokoro-82M v1.1-zh](https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh) by hexgrad (Apache-2.0), is not part of the app; it downloads when a reader asks for it.
+
 ## Reference implementation
 
 The scripts of the recommended sources are not part of this app: the sources service serves them and the app
@@ -92,3 +108,22 @@ The spider libraries are pinned in `Runtime/PythonHost/requirements.txt`. Each o
 ## Mac detail aurora (ColorfulX)
 
 [ColorfulX](https://github.com/Lakr233/ColorfulX) 6.2.1 (MIT) draws the aurora backdrop on the Mac detail page (`App/DetailAurora.swift`). It brings in three packages by the same author, all MIT: ColorVector 2.0.0, DisplayLink 3.0.1 and SpringInterpolation 3.0.1. The app includes its license text in `App/Resources/ThirdPartyNotices.txt`.
+
+## Rating logos
+
+The rating badges (`App/RatingBadges.swift`) show each site's own mark next to its score, to say where the score
+comes from. The marks are SVGs in `App/Assets.xcassets/Ratings`, bundled with the app and never fetched. They were
+flattened for the asset catalog (`<use>` references and CSS classes written out as plain shapes and attributes,
+metadata removed); shapes and colors are unchanged. Each mark is a trademark of its owner.
+
+| Asset | Source | Terms |
+| --- | --- | --- |
+| `RatingIMDb` | [IMDB Logo 2016.svg](https://commons.wikimedia.org/wiki/File:IMDB_Logo_2016.svg) (Wikimedia Commons) | Public domain on Commons; IMDb trademark |
+| `RatingTMDB` | TMDB's "Primary short" logo, [Logos & Attribution](https://www.themoviedb.org/about/logos-attribution) | TMDB's attribution rules |
+| `RatingTrakt` | [Trakt.tv-favicon.svg](https://commons.wikimedia.org/wiki/File:Trakt.tv-favicon.svg) (Wikimedia Commons), Trakt's mark | Public domain on Commons; Trakt trademark, shown as the attribution Trakt's API policy asks for |
+| `RatingDouban` | The [Simple Icons](https://simpleicons.org) `douban` glyph (simple-icons 13.21.0, CC0-1.0) in white on Simple Icons' Douban green (#007722), as on Douban's app icon | CC0-1.0; Douban trademark |
+| `RatingBangumi` | Drawn for Yingxia after Bangumi's (bgm.tv) TV-cat mark, in Bangumi's pink (#F09199) | Our drawing; Bangumi trademark, shown to name the score's source |
+| `RatingTomatoFresh`, `RatingTomatoRotten` | [Rotten Tomatoes.svg](https://commons.wikimedia.org/wiki/File:Rotten_Tomatoes.svg), [Rotten Tomatoes rotten.svg](https://commons.wikimedia.org/wiki/File:Rotten_Tomatoes_rotten.svg) (Wikimedia Commons, after Pentagram's 2018 icons) | Public domain on Commons; Rotten Tomatoes trademark |
+| `RatingPopcornUpright`, `RatingPopcornSpilled` | [Rotten Tomatoes positive audience.svg](https://commons.wikimedia.org/wiki/File:Rotten_Tomatoes_positive_audience.svg), [Rotten Tomatoes negative audience.svg](https://commons.wikimedia.org/wiki/File:Rotten_Tomatoes_negative_audience.svg) (Wikimedia Commons) | Public domain on Commons; Rotten Tomatoes trademark |
+| `RatingMetacritic` | [Metacritic logo Roundel.svg](https://commons.wikimedia.org/wiki/File:Metacritic_logo_Roundel.svg) (Wikimedia Commons) | Public domain on Commons; Metacritic trademark |
+| `RatingLetterboxd` | [Letterboxd-Logo-H-Pos-RGB.svg](https://commons.wikimedia.org/wiki/File:Letterboxd-Logo-H-Pos-RGB.svg) (Wikimedia Commons), cropped to its three dots | Public domain on Commons; Letterboxd trademark |

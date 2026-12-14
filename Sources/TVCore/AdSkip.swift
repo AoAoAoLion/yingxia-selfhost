@@ -12,7 +12,7 @@ public enum AdSkip {
     /// A run is an ad only when it is this short ...
     static let longestRun = 60.0
     /// ... all the runs removed are this share of the video at most ...
-    static let largestShare = 0.10
+    static let largestShare = 0.15
     /// ... they are no more than this many different ads (one shown at every break counts once) ...
     static let mostAds = 4
     /// ... and the video is at least this long (a short clip's intro is part of it).
@@ -57,16 +57,24 @@ public enum AdSkip {
         }
         tail = pending
         let total = segments.reduce(0) { $0 + $1.duration }
-        guard segments.count > 1, total >= shortestVideo, segments.contains(where: { $0.discontinuity }) else { return nil }
+        guard segments.count > 1, total >= shortestVideo else { return nil }
 
         // Which family of segments is the film: the one holding most of the time.
         var time: [String: Double] = [:]
         for segment in segments { time[family(segment.url), default: 0] += segment.duration }
         guard let film = time.max(by: { $0.value < $1.value })?.key else { return nil }
 
+        // Runs are split by discontinuity; a playlist with none (fingerprint ads, iQIYI-style) is split where the
+        // family changes instead, and the same guards below decide what goes.
         var runs: [Range<Int>] = []
         var start = 0
-        for index in 1..<segments.count where segments[index].discontinuity { runs.append(start..<index); start = index }
+        let hasDiscontinuity = segments.contains(where: { $0.discontinuity })
+        for index in 1..<segments.count {
+            let boundary = hasDiscontinuity
+                ? segments[index].discontinuity
+                : family(segments[index].url) != family(segments[index - 1].url)
+            if boundary { runs.append(start..<index); start = index }
+        }
         runs.append(start..<segments.count)
         guard runs.count > 1 else { return nil }
 
@@ -83,21 +91,46 @@ public enum AdSkip {
         let seconds = removed.reduce(0.0) { $0 + segments[$1].reduce(0) { $0 + $1.duration } }
         guard !removed.isEmpty, ads.count <= mostAds, removed.count < runs.count, seconds <= total * largestShare else { return nil }
         let dropped = Set(removed.flatMap { Array($0) })
-        // Init sections, byte ranges and the like inside a removed run could be what the rest relies on. A key is only
-        // left behind when the segment that plays next sets its own, so the film is decrypted exactly as before.
+        // The key in effect just before each segment in the original playlist. A removed run can change it
+        // (an unencrypted ad sets METHOD=NONE between encrypted parts of the film), so the rebuild below
+        // carries it across: every kept segment plays with exactly the key it had, and only the ad is gone.
+        var keyBefore: [[String]] = []
+        keyBefore.reserveCapacity(segments.count)
+        var current = header.filter { $0.hasPrefix("#EXT-X-KEY:") }
+        for segment in segments {
+            keyBefore.append(current)
+            let keys = segment.tags.filter { $0.hasPrefix("#EXT-X-KEY:") }
+            if !keys.isEmpty { current = keys }
+        }
+        // Init sections, byte ranges and the like inside a removed run could be what the rest relies on, so a
+        // run holding any of those is left alone. A run holding only keys is cut: the rebuild carries the key
+        // that was in effect across it. The one exception is a run that sets the playlist's first real key —
+        // the film never had one, so the film after it plays with the ad's key, and cutting the run would
+        // leave the film's decryption resting on a key whose only source was the ad. METHOD=NONE is not a
+        // real key (it only says the run is unencrypted), so carrying it across is always safe.
         for run in removed {
             let tags = segments[run].flatMap { $0.tags }.filter { !$0.hasPrefix("#EXTINF:") }
-            guard !tags.isEmpty else { continue }
             guard tags.allSatisfy({ $0.hasPrefix("#EXT-X-KEY:") }) else { return nil }
-            if let next = segments.indices[run.upperBound...].first(where: { !dropped.contains($0) }),
+            let setsFirstRealKey = !tags.isEmpty && keyBefore[run.lowerBound].isEmpty
+                && tags.contains(where: { !$0.contains("METHOD=NONE") })
+            if setsFirstRealKey,
+               let next = segments.indices[run.upperBound...].first(where: { !dropped.contains($0) }),
                !segments[next].tags.contains(where: { $0.hasPrefix("#EXT-X-KEY:") }) { return nil }
         }
 
         var lines = header
         var first = true
+        var have = header.filter { $0.hasPrefix("#EXT-X-KEY:") }
         for (index, segment) in segments.enumerated() where !dropped.contains(index) {
             // A discontinuity before the very first segment says nothing.
             if segment.discontinuity, !first { lines.append("#EXT-X-DISCONTINUITY") }
+            let ownKeys = segment.tags.filter { $0.hasPrefix("#EXT-X-KEY:") }
+            if ownKeys.isEmpty, have != keyBefore[index] {
+                lines += keyBefore[index]
+                have = keyBefore[index]
+            } else if !ownKeys.isEmpty {
+                have = ownKeys
+            }
             lines += segment.tags
             lines.append(segment.address)
             first = false
@@ -107,46 +140,11 @@ public enum AdSkip {
         return Result(text: lines.joined(separator: "\n") + "\n", runs: removed.count, seconds: seconds, host: host)
     }
 
-    /// Where a segment comes from: its host, its folder and its file name with the numbers (and hash-like runs) taken out.
+    /// Where a segment comes from: its host and its folder. The file name is left out on purpose: sources that
+    /// name every segment at random (a fresh hash per segment) would otherwise shatter the film into one family
+    /// per segment, and a repeated ad would then hold more time than any single film family and be taken for the
+    /// film itself (#5513 follow-up, 8K playlist). Same-folder ads are still told apart by the runs they sit in.
     static func family(_ url: URL) -> String {
-        let name = url.lastPathComponent.replacingOccurrences(of: "[0-9a-fA-F]{6,}|[0-9]+", with: "#", options: .regularExpression)
-        return "\(url.host() ?? "")|\(url.deletingLastPathComponent().path)|\(name)"
-    }
-
-    /// The address to open so the playlist's ads are cut (`LiveRepair`'s loader does it), or nil when the video's playlist
-    /// has none, can't be read in a few seconds, or is not one this applies to. A master playlist is judged by its first
-    /// variant; the loader then cleans each variant it is asked for.
-    public static func route(_ url: URL, headers: [String: String]) async -> URL? {
-        guard enabled else { return nil }
-        func fetch(_ address: URL) async -> (String, URL)? {
-            var request = URLRequest(url: address, timeoutInterval: 6)
-            headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-            // Read as it comes, and no more than 4 MB: an .m3u8 address that sends an endless MPEG-TS stream (IPTV
-            // relays) would otherwise be held whole, growing until the system ends the app, before AVPlayer starts.
-            guard let (stream, response) = try? await URLSession.shared.bytes(for: request) else { return nil }
-            defer { stream.task.cancel() }
-            guard (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else { return nil }
-            var data = Data()
-            do {
-                for try await byte in stream {
-                    data.append(byte)
-                    if data.count == 1024, HLSProxy.binary(data) != nil { return nil }
-                    if data.count >= 4 << 20 { return nil }
-                }
-            } catch { return nil }
-            return (String(decoding: data, as: UTF8.self), response.url ?? address)
-        }
-        guard var (text, origin) = await fetch(url), text.hasPrefix("#EXTM3U") || text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else { return nil }
-        if text.contains("#EXT-X-STREAM-INF") {
-            let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard let marker = lines.firstIndex(where: { $0.hasPrefix("#EXT-X-STREAM-INF") }),
-                  let variant = lines[(marker + 1)...].first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
-                  let address = URL(string: variant, relativeTo: origin)?.absoluteURL,
-                  let next = await fetch(address) else { return nil }
-            (text, origin) = next
-        }
-        guard let result = clean(text, origin: origin) else { return nil }
-        Diagnostics.shared.record(.info, "player", "ads found runs=\(result.runs) seconds=\(Int(result.seconds)) host=\(result.host)")
-        return LiveRepair.address(url, headers: headers, skipsAds: true)
+        return "\(url.host() ?? "")|\(url.deletingLastPathComponent().path)"
     }
 }

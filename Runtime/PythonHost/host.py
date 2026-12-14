@@ -4,20 +4,32 @@ macOS runs one sandboxed process per source: `host.py --serve request.json` load
 `ready.json`, then reads one JSON command per stdin line and writes `responses/<id>.json`. Without
 `--serve` it answers `params` once on stdout. iOS and tvOS embed the interpreter and import this module
 instead: `handle(json)` answers one request for any of the app's Python sources (ApplePython.c).
-Spider `localProxy` responses are served from a loopback HTTP server for playback.
+Spider `localProxy` (or FongMi's newer `proxy`) responses are served from a loopback HTTP server for playback.
 """
+import base64
+import contextlib
+import datetime
+import http.client
 import inspect
+import io
 import json
+import gzip
 import os
 import re
 import sys
 import threading
 import traceback
+import weakref
+import builtins
+import importlib
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+from types import ModuleType
 from urllib.parse import parse_qsl, urljoin, urlsplit
+from uuid import uuid4
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, 'site-packages')]
@@ -32,8 +44,38 @@ import urllib3
 from base import spider as base
 import cancellation
 from cancellation import RequestScope, RequestStopped
+from base.proxy_children import MANIFEST_LIMIT, bind_manifest, bind_values, manifest_kind
 
 urllib3.disable_warnings()
+
+# The embedded interpreter (iOS and tvOS): CPython gives every thread Python starts a 16 MB stack there, and
+# an app has only a few GB of address space, shared with the Java and Node runtimes. A request's deadline
+# timer, each HTTP call, each source's media proxy and every worker of a spider's thread pool is such a
+# thread, so checking or searching many Python sources ran out of address space: "can't start new thread",
+# and then the app quit (#5611). 1 MB is a thread's stack on Android, which these spiders are written for;
+# recursion that deep still ends in RecursionError. Requests themselves run on the app's own 8 MB threads.
+if sys.platform in ('ios', 'tvos'):
+    try:
+        threading.stack_size(1024 * 1024)
+    except (ValueError, RuntimeError):
+        pass
+
+# A spider's thread pools belong to its source. Many scripts keep one for good (`self.pool = ThreadPoolExecutor(16)`)
+# and never shut it down, so its idle workers outlived the source: the embedded interpreter closes the least
+# recently used sources, and after 40 such sources 640 workers were still parked (#5611). Each pool made while a
+# source's code runs is noted here and shut down when that source closes.
+_owner = threading.local()
+_executor_init = ThreadPoolExecutor.__init__
+
+
+def _owned_executor_init(executor, *args, **kwargs):
+    _executor_init(executor, *args, **kwargs)
+    session = getattr(_owner, 'session', None)
+    if session is not None:
+        session.executors.add(executor)
+
+
+ThreadPoolExecutor.__init__ = _owned_executor_init
 
 
 def log(*values):
@@ -73,22 +115,190 @@ def recorded_failure():
     return last_failure if _shared else getattr(_thread, 'failure', None)
 
 
+# iOS and tvOS: the HTTP proxy set in Settings > Wi-Fi, {host, port, exceptions} from EmbeddedPythonHost on every
+# request. CPython reads the system proxy only on macOS (_scproxy), so without it requests went direct and failed
+# ("HTTP 0") on networks that reach a site only through that proxy. A VPN-style proxy app needs nothing: iOS routes
+# Python's sockets through it. Loopback, LAN and the proxy's exceptions stay direct, like EmbeddedNodeHost's agents.
+system_proxy = None
+_DIRECT = re.compile(r'^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fe80:)')
+
+
+def use_system_proxy(value):
+    global system_proxy
+    try:
+        host, port = str(value['host']), int(value['port'])
+    except (KeyError, TypeError, ValueError):
+        system_proxy = None
+        return
+    exceptions = tuple(str(rule).lower() for rule in value.get('exceptions') or ())
+    system_proxy = ('http://' + ('[' + host + ']' if ':' in host else host) + ':' + str(port), exceptions) if host else None
+
+
+def with_system_proxy(url, proxies):
+    """A request's proxies: the spider's own for the URL's scheme, else the system proxy unless the host is direct."""
+    if not system_proxy:
+        return proxies
+    parts = urlsplit(url)
+    host = (parts.hostname or '').lower()
+    if not host or (proxies or {}).get(parts.scheme) or (proxies or {}).get('all') or host == 'localhost' \
+            or host.endswith('.local') or _DIRECT.match(host) \
+            or any(host.endswith(rule[1:]) if rule.startswith('*.') else host == rule for rule in system_proxy[1]):
+        return proxies
+    return {**(proxies or {}), parts.scheme: system_proxy[0]}
+
+
+# Cloudflare's check ("Just a moment...") on iPhone, iPad and Mac. The app passes it in a web view, which earns a
+# cf_clearance cookie; Cloudflare takes that cookie only with the browser's User-Agent and from Apple's network stack,
+# never from Python's OpenSSL. So a host that answered with the check is fetched through the app from then on
+# (Sources/TVCore/CloudflareRelay.swift), and the spider gets the page as if requests had fetched it. Apple TV has no
+# web view: there the check page reaches the spider as before.
+clearance_relay = None
+_relayed_hosts = set()
+_relay_client = requests.Session()
+_relay_client.trust_env = False  # loopback: never through a proxy
+
+
+def use_clearance_relay(value):
+    global clearance_relay
+    try:
+        clearance_relay = 'http://127.0.0.1:%d/%s/fetch' % (int(value['port']), str(value['token']))
+    except (KeyError, TypeError, ValueError):
+        clearance_relay = None
+
+
+def is_challenge(response):
+    """Cloudflare's check page, or its block page for clients it takes for bots (Apple's network stack often passes)."""
+    if response.status_code not in (403, 429, 503):
+        return False
+    if response.headers.get('cf-mitigated', '').lower() == 'challenge':
+        return True
+    if 'cloudflare' not in response.headers.get('Server', '').lower() \
+            or 'html' not in response.headers.get('Content-Type', '').lower():
+        return False
+    try:
+        head = response.content[:65536]
+    except Exception:
+        return False
+    return b'challenge-platform' in head or b'_cf_chl_opt' in head or b'Attention Required! | Cloudflare' in head
+
+
+def relayed(session, prepared, options, scope):
+    """`prepared` fetched by the app, as a requests Response; None when the app can't fetch it."""
+    body = prepared.body
+    if body is not None and not isinstance(body, (bytes, bytearray, str)):
+        return None  # a streamed upload
+    if isinstance(body, str):
+        body = body.encode('utf-8')
+    timeout = options.get('timeout')
+    timeout = timeout[-1] if isinstance(timeout, tuple) else timeout
+    payload = {'method': prepared.method, 'url': prepared.url,
+               'headers': [[str(name), str(value)] for name, value in prepared.headers.items()],
+               'body': base64.b64encode(bytes(body)).decode('ascii') if body else None,
+               'redirect': options.get('allow_redirects', True) is not False,
+               'timeout': timeout if isinstance(timeout, (int, float)) else 20}
+    request = requests.Request('POST', clearance_relay, data=json.dumps(payload).encode('utf-8'),
+                               headers={'Content-Type': 'application/json'}).prepare()
+    # The app may wait for the viewer to finish the check, for up to 55 s.
+    limit = (5, scope.timeout(130) if scope else 130)
+    try:
+        answer = (scope.run(_send, _relay_client, request, timeout=limit) if scope
+                  else _send(_relay_client, request, timeout=limit)).json()
+    except (requests.RequestException, ValueError) as error:
+        log('PY_RELAY_FAILED', error)
+        return None
+    if not isinstance(answer, dict) or 'status' not in answer:
+        log('PY_RELAY_FAILED', answer.get('error') if isinstance(answer, dict) else answer)
+        return None
+    response = requests.Response()
+    response.status_code = int(answer['status'])
+    response.reason = http.client.responses.get(response.status_code, '')
+    response.headers = requests.structures.CaseInsensitiveDict((name, value) for name, value in answer.get('headers') or ())
+    response._content = base64.b64decode(answer.get('body') or '')
+    response._content_consumed = True
+    response.raw = io.BytesIO(response._content)
+    response.url = answer.get('url') or prepared.url
+    response.request = prepared
+    response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+    response.elapsed = datetime.timedelta(0)
+    keeps = not isinstance(getattr(session.cookies, '_policy', None), base._NoCookies)
+    for item in answer.get('cookies') or ():
+        cookie = requests.cookies.create_cookie(item['name'], item['value'], domain=item.get('domain') or '',
+                                                path=item.get('path') or '/')
+        response.cookies.set_cookie(cookie)
+        if keeps:
+            session.cookies.set_cookie(cookie)
+    return response
+
+
+def take_drives(given):
+    """A call's `drives` (strings by `self.env` key) without the viewer's cookies, and those cookies: Source Variables ›
+    Cookies (Sources/TVCore/SourceCookies.swift) come under '@cookies' as a JSON list of [domain, name, value], a site
+    before its subdomains. Mirrored in ScriptHost/host.mjs and ScriptAssets/tvbox/prelude.js."""
+    drives = {str(key): value for key, value in given.items() if isinstance(value, str)} if isinstance(given, dict) else {}
+    packed = drives.pop('@cookies', '')
+    try:
+        cookies = [tuple(str(part) for part in item) for item in json.loads(packed)
+                   if isinstance(item, list) and len(item) == 3] if packed else []
+    except ValueError:
+        cookies = []
+    return drives, cookies
+
+
+def with_site_cookies(prepared):
+    """The viewer's cookies for the request's site or a parent site, in place of a cookie of the same name the request
+    names itself (a spider's `cookies=`, its session's jar, its own header). They are the running source's: the thread's
+    owner, or the one source a Mac process serves."""
+    owner = getattr(_owner, 'session', None)
+    cookies = getattr(owner.runtime if owner else base._runtime, 'site_cookies', None)
+    if not cookies:
+        return
+    host = (urlsplit(prepared.url).hostname or '').lower()
+    mine = {}
+    for domain, name, value in cookies:
+        if host and (host == domain or host.endswith('.' + domain)):
+            mine[name] = value
+    if not mine:
+        return
+    own = [part.strip() for part in (prepared.headers.get('Cookie') or '').split(';')
+           if part.strip() and part.split('=', 1)[0].strip() not in mine]
+    prepared.headers['Cookie'] = '; '.join(own + [f'{name}={value}' for name, value in mine.items()])
+
+
 def send(session, prepared, **options):
-    """Record the last upstream failure, and bound waits."""
-    host = urlsplit(prepared.url).netloc
+    """Record the last upstream failure, bound waits, use the system proxy, add the viewer's cookies, and get past
+    Cloudflare's check."""
+    with_site_cookies(prepared)
+    parts = urlsplit(prepared.url)
+    host = parts.netloc
+    if system_proxy:
+        options['proxies'] = with_system_proxy(prepared.url, options.get('proxies'))
     # In an embedded request, the call also ends when the app gives up on the request (cancellation.py).
     scope = cancellation.current()
     if scope:
         options['timeout'] = scope.timeout(options.get('timeout'))
     elif options.get('timeout') is None:
         options['timeout'] = 20
+    hostname = (parts.hostname or '').lower()
+    if clearance_relay and hostname in _relayed_hosts:
+        response = relayed(session, prepared, options, scope)
+        if response is not None:
+            return checked(host, parts.path, response, 'PY_HTTP_RELAY')
     try:
         response = scope.run(_send, session, prepared, **options) if scope else _send(session, prepared, **options)
     except requests.RequestException as error:
         record_failure(RemoteFailure(host, 0, f'Network request failed: {error}'))
         log('PY_HTTP_FAILED', host, error)
         raise
-    log('PY_HTTP', host + urlsplit(prepared.url).path, response.status_code)
+    if clearance_relay and is_challenge(response):
+        answer = relayed(session, prepared, options, scope)
+        if answer is not None and not is_challenge(answer):
+            _relayed_hosts.add(hostname)
+            return checked(host, parts.path, answer, 'PY_HTTP_RELAY')
+    return checked(host, parts.path, response, 'PY_HTTP')
+
+
+def checked(host, path, response, label):
+    log(label, host + path, response.status_code)
     if response.status_code >= 400:
         record_failure(RemoteFailure(host, response.status_code, f'The source {host} returned HTTP {response.status_code}'))
     elif (failure := recorded_failure()) and failure.host == host:
@@ -100,6 +310,13 @@ requests.Session.send = send
 
 
 def envelope(error):
+    """The app's answer for a failed call, with what the source asked of `self.env` before it failed (`Session.call`)."""
+    response = _failure(error)
+    response.update(getattr(error, 'tvbox_drive_report', None) or {})
+    return response
+
+
+def _failure(error):
     if isinstance(error, RequestStopped):
         return {'error': str(error), 'errorCode': error.code}
     log(''.join(traceback.format_exception(error)))
@@ -110,12 +327,70 @@ def envelope(error):
     return {'error': f'{type(error).__name__}: {error}', 'errorCode': 'script_error'}
 
 
-def load_source(name, path):
-    loader = SourceFileLoader(name, path)
+class OpenedSourceLoader(SourceFileLoader):
+    """Runs a private script's opened source (Docs/PRIVATE_SCRIPTS.md), which is never kept as a file: no bytecode
+    is cached for it, and tracebacks show no lines of it."""
+
+    def __init__(self, name, path, text):
+        super().__init__(name, path)
+        self.text = text.encode('utf-8')
+
+    def get_data(self, path):
+        return self.text if path == self.path else super().get_data(path)
+
+    def path_stats(self, path):
+        raise OSError('no file')
+
+    def set_data(self, *args, **kwargs):
+        pass
+
+    def get_source(self, name):
+        return None
+
+
+def refuse_private_script(path, text=None):
+    """A clear failure for a private script that reached the host unopened (the CLI, or a build without its key)."""
+    if text is None:
+        try:
+            with open(path, 'rb') as file:
+                text = file.read(96).decode('utf-8', 'replace')
+        except OSError:
+            return
+    if re.match(r'\ufeff?\s*YXS1\.', text[:96]):
+        raise RuntimeError('This is a Yingxia private script: only the Yingxia app opens it. Run the original .py file instead.')
+
+
+def load_source(name, path, session, dependency=None, text=None, importer=None):
+    if dependency is None:
+        refuse_private_script(path, text)
+    loader = SourceFileLoader(name, path) if text is None else OpenedSourceLoader(name, path, text)
     module = module_from_spec(spec_from_loader(name, loader))
-    sys.modules[name] = module
-    loader.exec_module(module)
-    return cancellation.bind(module)
+    module.__dict__['__builtins__'] = dict(vars(builtins), __import__=importer or session.import_dependency)
+    with session.module_lock:
+        if session.modules_closed:
+            raise RuntimeError('Source modules are closed')
+        sys.modules[name] = session.owned_modules[name] = module
+        if dependency is not None:
+            # As upstream's loader, publish the partial object before running source code.
+            # A helper can join a worker that imports itself or a previously loaded peer.
+            session.modules[dependency] = module
+            session.pending_modules.pop(dependency).set()
+    try:
+        loader.exec_module(module)
+        cancellation.bind(module)
+        with session.module_lock:
+            if session.modules_closed:
+                raise RuntimeError('Source modules are closed')
+        return module
+    except BaseException:
+        with session.module_lock:
+            if sys.modules.get(name) is module:
+                del sys.modules[name]
+            if session.owned_modules.get(name) is module:
+                del session.owned_modules[name]
+            if dependency is not None and session.modules.get(dependency) is module:
+                del session.modules[dependency]
+        raise
 
 
 def proxy_failure_status(error):
@@ -161,12 +436,20 @@ def close_body(body):
             pass
 
 
-def buffered(body):
+def buffered(body, limit=None):
     """The whole body as bytes: what a range is cut from, and what the proxy keeps for the next range."""
     if isinstance(body, bytes):
+        if limit is not None and len(body) > limit:
+            raise ValueError('The Python media manifest exceeds the 2 MiB limit')
         return body
     try:
-        return b''.join(body_chunks(body))
+        chunks, size = [], 0
+        for chunk in body_chunks(body):
+            size += len(chunk)
+            if limit is not None and size > limit:
+                raise ValueError('The Python media manifest exceeds the 2 MiB limit')
+            chunks.append(chunk)
+        return b''.join(chunks)
     finally:
         close_body(body)
 
@@ -193,13 +476,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             with session.cache_lock:
                 cached_path, response = session.cached_response
                 if cached_path != self.path:
-                    response = session.proxy_response(self.path)
+                    response = session.proxy_response(self.path, include_body=include_body or ranged)
                     # Spiders never see the player's Range, so a range is cut from the whole body, kept for the
                     # next one. Any other request for a body that arrives as a stream gets it as it arrives,
                     # outside this lock: a live stream may never end, and a movie needn't wait in memory.
                     if ranged or isinstance(response[3], bytes):
                         response = response[:3] + (buffered(response[3]),)
-                        if response[0] == 200 and len(response[3]) <= 512 * 1024 * 1024:
+                        if response[0] == 200 and not manifest_kind(response[1], response[3]) \
+                                and len(response[3]) <= 512 * 1024 * 1024:
                             session.cached_response = (self.path, response)
             status, mime, headers, data = response
         except Exception as error:
@@ -238,13 +522,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def send_spider_headers(self, headers):
         for key, value in headers.items():
             if key.lower() not in ('content-length', 'transfer-encoding', 'connection', 'content-type', 'content-range', 'accept-ranges'):
-                self.send_header(key, str(value))
+                for item in value if isinstance(value, list) else [value]:  # net.stream's headers list repeated ones
+                    self.send_header(key, str(item))
 
     def stream(self, status, mime, headers, body, include_body):
         """Sends a body that isn't bytes as it arrives: with the upstream's length when that is the length of what
         is sent (no content coding), otherwise in chunks. Ranges of it go through `answer`'s whole-body path."""
         length = None
-        if isinstance(body, requests.Response):
+        if isinstance(body, requests.Response) and not (status == 200 and manifest_kind(mime, body)):
             coding = body.headers.get('Content-Encoding', '').strip().lower()
             declared = body.headers.get('Content-Length', '').strip()
             if coding in ('', 'identity') and declared.isdigit():
@@ -321,33 +606,127 @@ class Session:
         self.runtime = base._Runtime()
         self.runtime.cache_file = os.path.join(self.profile, 'cache.json')
         self.runtime.load_module = self.load_dependency
+        self.runtime.site_key = str(request.get('key') or '')
+        # Drive sign-ins come with each call (`drives`), only those the source's subscription may read: `call`. The
+        # session's first ones are here too, for a spider that reads `self.cloudDrive` in init(); what init() read
+        # without a value is reported with the first answer.
+        self.runtime.drives, self.runtime.site_cookies = take_drives(request.get('drives'))
+        self.runtime.drive_requests = set()
+        self.runtime.drive_updates = {}
+        self.modules = {}  # this source's loadModule/getDependence modules
+        self.declared_dependencies = set()
+        self.module_name = 'tvbox_spider_' + uuid4().hex  # independent even for two versions of one API
+        self.owned_modules = {}
+        self.module_lock = threading.Lock()  # guards registration/cleanup, never source execution or HTTP
+        self.pending_modules = {}  # name -> event: same-name callers wait only until an object is published
+        self.modules_closed = False
+        self.executors = weakref.WeakSet()  # thread pools this source's code made; see _owned_executor_init
+        # Only source code receives this view. Third-party libraries keep the real importlib,
+        # and imports of its ordinary submodules keep their normal module identity.
+        self.source_importlib = ModuleType('importlib')
+        self.source_importlib.__dict__.update(vars(importlib))
+        self.source_importlib.import_module = self.import_module
+        self.source_importlib.__getattr__ = lambda name: getattr(importlib, name)
         if process_wide:
             base._runtime = self.runtime  # also for spiders the host never sees created
         self.server = None
-        self.runtime.proxy_url = self.start_proxy()
+        self.music = request.get('kind') == 'musicdl'
+        if not self.music:
+            self.runtime.proxy_url = self.start_proxy()
         try:
-            self.spider = self.initialize()
+            with self.owning():
+                self.spider = self.initialize()
         except BaseException:
-            self.server.shutdown()
-            self.server.server_close()
+            try:
+                if self.server:
+                    self.server.shutdown()
+                    self.server.server_close()
+            finally:
+                self.close_executors()
+                self.close_modules()
             raise
 
+    @contextlib.contextmanager
+    def owning(self):
+        """While this source's code runs on this thread, the thread pools it makes are this source's."""
+        previous = getattr(_owner, 'session', None)
+        _owner.session = self
+        try:
+            yield
+        finally:
+            _owner.session = previous
+
+    def close_executors(self):
+        for executor in list(self.executors):
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception as error:
+                log('PY_POOL_SHUTDOWN_FAILED', error)
+
     def load_dependency(self, name):
-        """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile."""
-        if name in sys.modules:
-            return sys.modules[name]
-        if not re.fullmatch(r'[\w.-]{1,80}', name):
-            raise ValueError('Invalid module name: ' + name)
-        folder = os.path.join(self.profile, 'modules')
-        os.makedirs(folder, exist_ok=True)
-        address = urljoin(self.request['api'], name + '.py')
-        path = os.path.join(folder, sha256(address.encode()).hexdigest() + '.py')
-        if not os.path.exists(path):
-            response = requests.get(address, headers={'User-Agent': 'Mozilla/5.0'}, timeout=20)
-            response.raise_for_status()
-            with open(path, 'wb') as stream:
-                stream.write(response.content)
-        return load_source(name, path)
+        """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile. Each source loads its own:
+        one interpreter runs many sources on iOS and tvOS."""
+        while True:
+            with self.module_lock:
+                if self.modules_closed:
+                    raise RuntimeError('Source modules are closed')
+                module = self.modules.get(name)
+                if module is not None:
+                    return module
+                if name in sys.modules and not hasattr(sys.modules[name], '__tvbox_source__'):
+                    return sys.modules[name]  # a bundled library; never owned or removed by this session
+                if not re.fullmatch(r'[\w.-]{1,80}', name):
+                    raise ValueError('Invalid module name: ' + name)
+                pending = self.pending_modules.get(name)
+                if pending is None:
+                    pending = self.pending_modules[name] = threading.Event()
+                    break
+            pending.wait()  # release the session lock so cached/other helpers and close can proceed
+        try:
+            folder = os.path.join(self.profile, 'modules')
+            os.makedirs(folder, exist_ok=True)
+            address = urljoin(self.request['api'], name + '.py')
+            path = os.path.join(folder, sha256(address.encode()).hexdigest() + '.py')
+            if not os.path.exists(path):
+                response = requests.get(address, headers={'User-Agent': 'Mozilla/5.0'}, timeout=20)
+                response.raise_for_status()
+                with open(path, 'wb') as stream:
+                    stream.write(response.content)
+            qualified = self.module_name + '_dependency_' + sha256(name.encode()).hexdigest()[:16]
+            module = load_source(qualified, path, self, name)
+            module.__tvbox_source__ = self.request['api']
+            return module
+        finally:
+            with self.module_lock:
+                if self.pending_modules.get(name) is pending:
+                    del self.pending_modules[name]
+                    pending.set()  # downloading/compiling failed before an object was published
+
+    def import_dependency(self, name, globals=None, locals=None, fromlist=(), level=0):
+        # These are sibling .py files, not remote packages. Keep ordinary/third-party imports
+        # unchanged, and keep this hook in each source/helper's builtins for later method calls.
+        if not level and '.' not in name and (name in self.declared_dependencies or name in self.modules or name in self.pending_modules):
+            module = self.load_dependency(name)
+        else:
+            module = builtins.__import__(name, globals, locals, fromlist, level)
+        return self.source_importlib if module is importlib else module
+
+    def import_module(self, name, package=None):
+        if '.' not in name and (name in self.declared_dependencies or name in self.modules or name in self.pending_modules):
+            return self.load_dependency(name)
+        return importlib.import_module(name, package)
+
+    def close_modules(self):
+        with self.module_lock:
+            self.modules_closed = True
+            for name, module in self.owned_modules.items():
+                if sys.modules.get(name) is module:
+                    del sys.modules[name]
+            self.owned_modules.clear()
+            self.modules.clear()
+            for pending in self.pending_modules.values():
+                pending.set()
+            self.pending_modules.clear()
 
     def start_proxy(self):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), type('SourceProxyHandler', (ProxyHandler,), {'session': self}))
@@ -358,7 +737,19 @@ class Session:
 
     def initialize(self):
         request = self.request
-        module = load_source('tvbox_spider_' + sha256(request['api'].encode()).hexdigest()[:16], request['script'])
+        text = request.get('source')
+        if text is None and request.get('scriptEphemeral'):
+            # A private script's opened source on the Mac: read once, then gone from the disk (Docs/PRIVATE_SCRIPTS.md).
+            with open(request['script'], encoding='utf-8') as file:
+                text = request['source'] = file.read()
+            with contextlib.suppress(OSError):
+                os.remove(request['script'])
+        if self.music:
+            from base.music import MusicSource, MusicImports
+            imports = MusicImports(self, load_source)
+            module = load_source(self.module_name, request['script'], self, text=text, importer=imports)
+            return MusicSource(module, self.profile)
+        module = load_source(self.module_name, request['script'], self, text=text)
         if not hasattr(module, 'Spider'):
             raise RuntimeError('The script defines no Spider class')
         spider_class = module.Spider
@@ -368,16 +759,24 @@ class Session:
             spider_class = type(spider_class.__name__, (spider_class, base.Spider), {'__module__': spider_class.__module__})
         instance = spider_class()
         instance._tvbox_runtime = self.runtime
+        # FongMi's runtime names the site and its runtime before init(); spiders must not depend on the runtime's insides.
+        # An older spider's own siteKey or runtime stays.
+        if 'siteKey' not in vars(instance) and all('siteKey' not in vars(cls) for cls in type(instance).__mro__ if cls is not base.Spider):
+            instance.siteKey = self.runtime.site_key
+        if not hasattr(instance, 'runtime'):
+            instance.runtime = self.runtime
         extension = request.get('ext') or ''
         if not extension:
             extension = dict(parse_qsl(urlsplit(request['api']).query)).get('extend', '')
         instance.extend = extension
-        for name in instance.getDependence() or []:
-            self.load_dependency(str(name))
+        dependencies = [str(name) for name in instance.getDependence() or []]
+        self.declared_dependencies.update(dependencies)
+        for name in dependencies:
+            self.load_dependency(name)
         instance.init(extension)
         return instance
 
-    def proxy_response(self, path):
+    def proxy_response(self, path, include_body=True):
         """Call the spider's localProxy and normalize its [status, mime, body, headers?, base64?] result. The body
         is bytes, or what the spider gave to be read on: an upstream response, a file or an iterator."""
         params = dict(parse_qsl(urlsplit(path).query, keep_blank_values=True))
@@ -394,18 +793,83 @@ class Session:
             # 200 whose error page the player (and the range cache) would take for the media.
             if status == 200 and body.status_code >= 400:
                 status = body.status_code
-            return status, mime, headers, body
-        if body is None:
+        elif body is None:
             body = b''
         elif isinstance(body, str):
             body = body.encode('utf-8')
         elif isinstance(body, (bytes, bytearray, memoryview)):
             body = bytes(body)
+        kind = manifest_kind(mime, body)
+        if status == 200 and kind:
+            coding = next((value for name, value in headers.items() if name.lower() == 'content-encoding'), '')
+            coding = ', '.join(str(item) for item in coding) if isinstance(coding, list) else str(coding)
+            coding = coding.strip().lower()
+            if isinstance(body, requests.Response):
+                response_coding = body.headers.get('Content-Encoding', coding).strip().lower()
+                if (body._content_consumed or hasattr(body.raw, 'stream')) and response_coding \
+                        and all(item.strip() in urllib3.response.HTTPResponse.CONTENT_DECODERS
+                                for item in response_coding.split(',')):
+                    coding = ''  # requests.iter_content already decodes this representation.
+            if coding in ('', 'identity', 'gzip', 'x-gzip'):
+                if include_body or isinstance(body, bytes):
+                    data = buffered(body, MANIFEST_LIMIT)
+                    if coding in ('gzip', 'x-gzip'):
+                        # Bound both encoded input and decoded output; gzip.decompress would expand without a limit.
+                        with gzip.GzipFile(fileobj=io.BytesIO(data)) as decoded:
+                            data = buffered(decoded.read(MANIFEST_LIMIT + 1), MANIFEST_LIMIT)
+                    body = bind_manifest(data, kind, self.runtime.proxy_url)
+                # A decoded/rebound body has its own length and representation validators.
+                # An unread streamed HEAD cannot promise the original length or validators either.
+                excluded = {'content-encoding', 'content-length', 'etag', 'content-md5', 'digest'}
+                headers = {name: value for name, value in headers.items() if name.lower() not in excluded}
+            # Unknown raw codings stay opaque: preserve their body, coding and representation metadata.
+            elif include_body or isinstance(body, bytes):
+                body = buffered(body, MANIFEST_LIMIT)
         return status, mime, headers, body
 
-    def call(self, params):
+    def call(self, params, drives=None):
+        """Answers one TVBox call. `drives`: the sign-ins the source's subscription may read through `self.env`, by
+        key. The answer reports the keys read without a value (`driveRequests`) and written (`driveUpdates`); a failed
+        call's error carries them to `envelope`."""
+        runtime = self.runtime
+        runtime.drives, runtime.site_cookies = take_drives(drives)
+        try:
+            with self.owning():
+                response = self.respond(params)
+        except BaseException as error:
+            report = self.drive_report()
+            if report:
+                try:
+                    error.tvbox_drive_report = report
+                except Exception:
+                    pass
+            raise
+        response.update(self.drive_report())
+        return response
+
+    def drive_report(self):
+        """What the spider asked of `self.env` since the last answer (init() included), then forgotten."""
+        runtime, report = self.runtime, {}
+        if runtime.drive_requests:
+            report['driveRequests'] = sorted(runtime.drive_requests)
+        if runtime.drive_updates:
+            report['driveUpdates'] = dict(runtime.drive_updates)
+        runtime.drive_requests = set()
+        runtime.drive_updates = {}
+        return report
+
+    def respond(self, params):
         spider = self.spider
         record_failure(None)
+        if self.music:
+            from base.music_client import SearchFailure
+            try:
+                result = spider.call(params['function'], json.loads(params['argument']))
+            except SearchFailure:
+                if failure := recorded_failure():
+                    raise failure from None
+                raise
+            return {'result': json.dumps(result, ensure_ascii=False, allow_nan=False)}
         if 'play' in params:
             result = spider.playerContent(params.get('flag') or '', params['play'], [])
         elif 'ids' in params:
@@ -428,16 +892,28 @@ class Session:
             if recorded_failure():
                 raise recorded_failure()
             result = {}
+        result = bind_values(result, self.runtime.proxy_url)
         return {'result': result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)}
 
     def close(self):
+        if self.modules_closed:
+            return
         try:
-            self.spider.destroy()
-        except Exception as error:
-            log('PY_DESTROY_FAILED', error)
-        if self.server:
-            self.server.shutdown()
-            self.server.server_close()
+            try:
+                self.spider.destroy()
+            except Exception as error:
+                log('PY_DESTROY_FAILED', error)
+            net = self.spider.__dict__.get('_net')
+            if net is not None:
+                net.close()
+        finally:
+            try:
+                if self.server:
+                    self.server.shutdown()
+                    self.server.server_close()
+            finally:
+                self.close_executors()
+                self.close_modules()
 
 
 class _Slot:
@@ -456,7 +932,7 @@ MAX_SESSIONS = 8
 
 def handle(text):
     """One request from the app (iOS and tvOS): `session` names the source's spider, opened on first use
-    from `script`, `cache`, `profile`, `api`, `key` and `ext`, and `params` is the TVBox call. Answers like
+    from `script`, `cache`, `profile`, `api`, `key` and `ext`, `params` is the TVBox call and `drives` the sign-ins it may read. Answers like
     `responses/<id>.json`. Requests for different sources run side by side."""
     global _shared, _uses
     _shared = False
@@ -465,8 +941,12 @@ def handle(text):
         if request.get('command') == 'cancel':
             cancellation.cancel(str(request.get('request') or ''))
             return '{}'
+        if request.get('command') == 'restart':
+            return json.dumps({'result': restart(str(request.get('profile') or ''))})
         if request.get('command'):
             return '{}'
+        use_system_proxy(request.get('proxy'))
+        use_clearance_relay(request.get('cloudflare'))
         try:
             timeout = min(140, max(.05, float(request.get('timeoutSeconds', 140))))
         except (TypeError, ValueError):
@@ -489,10 +969,14 @@ def handle(text):
                     scope.check()
                     if slot.session is None:
                         slot.session = Session(request)
-                    response = slot.session.call(request.get('params') or {})
+                    response = slot.session.call(request.get('params') or {}, request.get('drives'))
                 finally:
+                    # HTTP cancellation wakes the read, but capacity belongs to actual work until it leaves.
+                    scope.drain(stopping=sys.exc_info()[0] is not None)
                     slot.lock.release()
+                scope.check()
             finally:
+                scope.drain(stopping=sys.exc_info()[0] is not None)
                 with _slots_lock:
                     slot.users -= 1
     # SystemExit too: a spider's sys.exit() or exit() must not reach ApplePython.c, whose PyErr_Print
@@ -500,6 +984,32 @@ def handle(text):
     except (Exception, SystemExit, RequestStopped) as error:
         response = envelope(error)
     return json.dumps(response, ensure_ascii=False)
+
+
+def restart(profile):
+    """Closes the spider of the source with this profile (its sessions are `<profile>-<script digest>`) when no request
+    uses it, so the source's next request opens it afresh: its script runs again from the top, and with it a local server
+    the script keeps by itself. The app asks after a play link on such a server was refused: iOS and tvOS take a suspended
+    app's listening sockets, and the script's server then stays dead while the spider goes on answering with its address
+    (issue #5538). True when a spider was closed."""
+    closing = []
+    with _slots_lock:
+        for key, slot in list(_slots.items()):
+            if not profile or not key.startswith(profile + '-') or slot.users or not slot.lock.acquire(blocking=False):
+                continue
+            try:
+                del _slots[key]
+                if slot.session:
+                    closing.append(slot.session)
+                    slot.session = None
+            finally:
+                slot.lock.release()
+    for session in closing:
+        try:
+            session.close()
+        except Exception as error:
+            log('PY_RESTART_CLOSE_FAILED', error)
+    return bool(closing)
 
 
 def _retire(keep):
@@ -525,6 +1035,7 @@ def main(arguments):
     serving = arguments[:1] == ['--serve']
     with open(arguments[1 if serving else 0], encoding='utf-8') as stream:
         request = json.load(stream)
+    use_clearance_relay(request.get('cloudflare'))
     cache = request['cache']
     try:
         os.makedirs(cache, exist_ok=True)
@@ -539,7 +1050,7 @@ def main(arguments):
                 if not re.fullmatch(r'[A-Za-z0-9-]{1,80}', str(command.get('id'))):
                     raise ValueError('Invalid request identifier')
                 try:
-                    response = session.call(command.get('params') or {})
+                    response = session.call(command.get('params') or {}, command.get('drives'))
                 except Exception as error:
                     response = envelope(error)
                 write_json(os.path.join(cache, 'responses', command['id'] + '.json'), response)

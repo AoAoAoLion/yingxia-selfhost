@@ -65,3 +65,19 @@ CREATE TABLE IF NOT EXISTS calendars (
   body TEXT NOT NULL,            -- JSON, as served
   PRIMARY KEY (kind, language)
 );
+
+-- Other sites' scores for a TMDB title from Trakt (src/ratings.ts), kept a day. key = tv:<id> | movie:<id>.
+CREATE TABLE IF NOT EXISTS trakt_ratings (
+  key TEXT PRIMARY KEY,
+  body TEXT NOT NULL,            -- JSON ratings, or null when Trakt has none worth showing
+  expires INTEGER NOT NULL
+);
+
+-- Douban titles' TMDB titles for Discover's Douban rows (src/douban-tmdb.ts). tmdb = JSON search result, or NULL when
+-- TMDB has none that fits. checked = unix seconds; a match is looked up again after 30 days, a miss after 3.
+CREATE TABLE IF NOT EXISTS douban_tmdb (
+  douban_id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  tmdb TEXT,
+  checked INTEGER NOT NULL
+);

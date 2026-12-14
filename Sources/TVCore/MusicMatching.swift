@@ -92,6 +92,13 @@ public enum MusicMatching {
 
     /// Why `a` and `b` are one recording, or nil when they may not be: title, version tags and an
     /// artist must agree, and then the durations, or the album when a duration is missing.
+    /// The same title, version and an artist in common, without a length or album to compare.
+    public static func sameSong(_ a: MusicTrack, _ b: MusicTrack) -> Bool {
+        guard baseTitle(a.title) == baseTitle(b.title), a.tags == b.tags else { return false }
+        let artists = Set(a.artists.map(normalize)).subtracting([""])
+        return !artists.isDisjoint(with: b.artists.map(normalize))
+    }
+
     public static func sameRecording(_ a: MusicTrack, _ b: MusicTrack) -> [String]? {
         guard baseTitle(a.title) == baseTitle(b.title), a.tags == b.tags else { return nil }
         let artists = Set(a.artists.map(normalize)).subtracting([""])
@@ -119,12 +126,14 @@ public enum MusicMatching {
                 if let index = merged.firstIndex(where: { Set($0.ids.keys).isDisjoint(with: platforms) && sameRecording($0, track) != nil }) {
                     let evidence = sameRecording(merged[index], track) ?? []
                     merged[index].ids.merge(track.ids) { old, _ in old }
+                    merged[index].qqSongID = merged[index].qqSongID ?? track.qqSongID
                     merged[index].duration = merged[index].duration ?? track.duration
                     merged[index].artwork = merged[index].artwork ?? track.artwork
                     merged[index].album = merged[index].album ?? track.album
                     merged[index].year = merged[index].year ?? track.year
                     merged[index].genre = merged[index].genre ?? track.genre
                     merged[index].language = merged[index].language ?? track.language
+                    if let albums = track.albumIDs { merged[index].albumIDs = (merged[index].albumIDs ?? [:]).merging(albums) { old, _ in old } }
                     merged[index].evidence = evidence
                 } else {
                     merged.append(track)

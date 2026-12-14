@@ -69,16 +69,26 @@ public enum TelegramSource {
         let endpoint = TelegramEndpoint.endpoint(of: site)
         if let address = params["play"] { return try await play(address, endpoint: endpoint, http: http) }
         if let ids = params["ids"], let id = Int(ids) {
-            return ["list": .array([.object(try details(try await post(channel: channel, id: id, endpoint: endpoint, http: http),
-                                                      channel: channel, endpoint: endpoint))])]
+            let post = try await post(channel: channel, id: id, endpoint: endpoint, http: http)
+            return ["list": .array([.object(try details(post, channel: channel, endpoint: endpoint, shares: await quarkShares(in: post)))])]
         }
         let page = max(1, Int(params["pg"] ?? "") ?? 1)
-        let posts = try await fetchPage(channel: channel, page: page, endpoint: endpoint, http: http)
-        if let query = params["wd"]?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
-            let found = posts.filter { $0.title.localizedCaseInsensitiveContains(query) || $0.text.localizedCaseInsensitiveContains(query) }
-            return ["list": .array(found.map { .object(videoFields($0)) }), "pagecount": .number(1)]
+        let query = params["wd"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searching = !(query?.isEmpty ?? true)
+        // Telegram searches the channel's own history with `?q=`. Filtering only the newest preview
+        // page finds today's handful of posts and misses everything older; the query goes into every
+        // page request so `pg` walks the matches rather than the channel's newest posts (#2556).
+        let posts = try await fetchPage(channel: channel, page: page, endpoint: endpoint, http: http,
+                                        query: searching ? query : nil)
+        // The empty check stays on the unfiltered page: a source that folds every promo post must not
+        // read as a channel whose preview exposes nothing. Off unless asked for, per source (#3308).
+        let shown = posts.isEmpty ? posts : TelegramPromoFilter.filtered(posts, channel: channel, site: site)
+        if searching {
+            // Telegram already matched the query. A second local title/text filter would drop the
+            // matches whose keyword sits in a link label or in the description instead (#2556).
+            return ["list": .array(shown.map { .object(videoFields($0)) }), "pagecount": .number(Double(posts.isEmpty ? page : 1000))]
         }
-        return try homeResponse(posts, page: page)
+        return try homeResponse(shown, page: page)
     }
 
     /// The home page for one page of posts: the Latest class and the posts. A first page with
@@ -98,11 +108,16 @@ public enum TelegramSource {
     }
 
     /// A direct media address plays as-is. A Telegram embed or comment page is read for the
-    /// video address it carries, so playback stays in the app; a page without one (an
-    /// external line, or a video too large for the public widget) goes to web detection.
+    /// video address it carries, so playback stays in the app; a Telegram page whose video
+    /// is too large for the public widget says so, and any other page without an address
+    /// (an external line) goes to web detection.
     private static func play(_ address: String, endpoint: TelegramEndpoint, http: HTTPClient) async throws -> [String: JSONValue] {
         let header: JSONValue = .object(["Referer": .string("https://t.me/"), "User-Agent": .string(HTTPClient.userAgent)])
         if CatalogClient.isDirectMedia(address) { return ["parse": .number(0), "url": .string(address), "header": header] }
+        // A Quark share is someone else's files: save the video into the signed-in drive and play that copy.
+        if let url = try? WebAddress.resolve(address), let share = QuarkShareLink(url: url) {
+            return try await playQuarkShare(share, header: header)
+        }
         // A Baidu share link is a cloud file behind a login and an extraction code. Save its first
         // video into the signed-in drive and play that copy — web detection can never find a video
         // in a share page, so this is what makes the line actually play (#2811).
@@ -116,9 +131,15 @@ public enum TelegramSource {
         if let url = try? WebAddress.resolve(address) {
             // Only Telegram's own pages go through the source's entry; an external "main line" is read directly,
             // so the entry never sees addresses that aren't Telegram's.
-            let page = TelegramEndpoint.split(url) != nil ? endpoint.address(url) : url
-            if let html = try? await fetch(page, http: http), let video = video(in: html) {
-                return ["parse": .number(0), "url": .string(video), "header": header]
+            let isTelegram = TelegramEndpoint.split(url) != nil
+            let page = isTelegram ? endpoint.address(url) : url
+            if let html = try? await fetch(page, http: http) {
+                if let video = video(in: html) {
+                    return ["parse": .number(0), "url": .string(video), "header": header]
+                }
+                // A video too large for the preview has no address for web detection to
+                // find either; say so instead of letting detection time out (#3669).
+                if isTelegram, withholdsVideo(html) { throw withheldVideoError }
             }
         }
         return ["parse": .number(1), "url": .string(address), "header": header]
@@ -132,14 +153,43 @@ public enum TelegramSource {
             throw TVError.unsupported(L10n.text("Sign in to Baidu Netdisk under Cloud Drive Accounts to play this line."))
         }
         let saved = try await BaiduFiles.shared.saveFirstVideo(from: share)
-        var address = URLComponents()
-        address.scheme = CloudFiles.scheme
-        address.host = "file"
-        address.queryItems = [URLQueryItem(name: "drive", value: "baidu"),
-                              URLQueryItem(name: "id", value: saved.path),
-                              URLQueryItem(name: "name", value: saved.name)]
-        guard let url = address.url else { throw TVError.invalidURL }
+        return try await cloudFile(drive: "baidu", id: saved.path, name: saved.name, header: header)
+    }
+
+    /// Save the Quark share's video into Cloud Files and point the line at the saved copy, as with Baidu's.
+    private static func playQuarkShare(_ share: QuarkShareLink, header: JSONValue) async throws -> [String: JSONValue] {
+        let accounts = (try? CloudDriveAccounts.load()) ?? CloudDriveAccounts()
+        guard !accounts.quarkCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TVError.unsupported(L10n.text("Sign in to %@ under Cloud Drive Accounts to play this line.", L10n.text("Quark")))
+        }
+        let saved = try await QuarkFiles.quark.saveSharedVideo(share)
+        return try await cloudFile(drive: "quark", id: saved.id, name: saved.name, header: header)
+    }
+
+    /// The play answer for a file saved into a Cloud Files drive. `tvbox-files://` addresses are the
+    /// drive's *file entries* — Cloud Files' own source turns them into a stream on its `play` request.
+    /// This source is not that source, so handing one straight to the player makes `WebAddress.resolve`
+    /// reject it as "not an HTTP address". Ask Cloud Files for the stream instead, exactly as its own
+    /// source does, and let `Catalog.resolveChoice` hand the registered stream to the player.
+    private static func cloudFile(drive: String, id: String, name: String, header: JSONValue) async throws -> [String: JSONValue] {
+        guard let kind = CloudFiles.drive(key: drive) else { throw TVError.invalidURL }
+        let url = try await CloudFiles.stream(kind, id: id, name: name)
         return ["parse": .number(0), "url": .string(url.absoluteString), "header": header]
+    }
+
+    /// The videos of each Quark share a post links to, read from the share's public page, so each video is an
+    /// episode of its own: a series is posted as one share of the whole season. A share that can't be read stays one
+    /// line, which plays its first video.
+    static func quarkShares(in post: Post) async -> [String: [QuarkFiles.SharedVideo]] {
+        let links = post.links.compactMap { link in URL(string: link.url).flatMap(QuarkShareLink.init).map { (link.url, $0) } }.prefix(4)
+        return await withTaskGroup(of: (String, [QuarkFiles.SharedVideo])?.self) { group in
+            for (address, share) in links {
+                group.addTask { (try? await QuarkFiles.quark.sharedVideos(share)).map { (address, $0.videos) } }
+            }
+            var shares: [String: [QuarkFiles.SharedVideo]] = [:]
+            for await found in group { if let found, !found.1.isEmpty { shares[found.0] = found.1 } }
+            return shares
+        }
     }
 
     /// Cloud-drive share links (`/s/…`) point to files behind a login, not to web videos. They have
@@ -148,7 +198,7 @@ public enum TelegramSource {
     /// under Cloud Files, where a saved copy of the file can be played.
     private static func isNetdiskShareLink(_ address: String) -> Bool {
         guard let url = URL(string: address), let host = url.host()?.lowercased() else { return false }
-        let hosts = ["pan.baidu.com", "yun.baidu.com", "www.aliyundrive.com", "aliyundrive.com",
+        let hosts = ["pan.baidu.com", "yun.baidu.com", "www.aliyundrive.com", "aliyundrive.com", "www.alipan.com", "alipan.com",
                      "pan.quark.cn", "drive.uc.cn", "www.123pan.com", "115.com"]
         guard hosts.contains(host) || host.hasSuffix(".pan.baidu.com") else { return false }
         return url.path.hasPrefix("/s/")
@@ -161,11 +211,13 @@ public enum TelegramSource {
 
     /// One page of the channel's posts, newest first. The preview page holds about twenty posts;
     /// older ones come from `?before=<oldest id>`, so page N walks from the newest page down to it.
-    private static func fetchPage(channel: String, page: Int, endpoint: TelegramEndpoint, http: HTTPClient) async throws -> [Post] {
+    /// A search keeps `q` on every page, so the cursor walks the matches instead of the whole channel.
+    private static func fetchPage(channel: String, page: Int, endpoint: TelegramEndpoint, http: HTTPClient,
+                                  query: String? = nil) async throws -> [Post] {
         var before: Int? = nil
         var shown: [Post] = []
         for _ in 1...page {
-            let html = try await fetch(previewURL(channel: channel, before: before, endpoint: endpoint), http: http)
+            let html = try await fetch(previewURL(channel: channel, before: before, endpoint: endpoint, query: query), http: http)
             shown = Array(posts(in: html, channel: channel).reversed())
             guard let oldest = shown.last?.id else { return [] }
             before = oldest
@@ -173,12 +225,14 @@ public enum TelegramSource {
         return shown
     }
 
-    /// The preview page, or the older posts before a post id.
-    static func previewURL(channel: String, before: Int?, endpoint: TelegramEndpoint = .direct) -> URL {
-        if let before {
-            return endpoint.address("s/\(channel)", query: [URLQueryItem(name: "before", value: String(before))])
-        }
-        return endpoint.address("s/\(channel)")
+    /// The preview page, older posts before a post id, or Telegram's own search of the channel.
+    static func previewURL(channel: String, before: Int?, endpoint: TelegramEndpoint = .direct,
+                           query: String? = nil) -> URL {
+        var items: [URLQueryItem] = []
+        if let query, !query.isEmpty { items.append(URLQueryItem(name: "q", value: query)) }
+        if let before { items.append(URLQueryItem(name: "before", value: String(before))) }
+        if items.isEmpty { return endpoint.address("s/\(channel)") }
+        return endpoint.address("s/\(channel)", query: items)
     }
 
     /// One post, from its embed page; the preview page is the fallback when the embed
@@ -205,28 +259,52 @@ public enum TelegramSource {
     static func videoFields(_ post: Post) -> [String: JSONValue] {
         var fields: [String: JSONValue] = ["vod_id": .string(String(post.id)), "vod_name": .string(post.title)]
         if let poster = post.poster { fields["vod_pic"] = .string(poster) }
-        if !post.date.isEmpty { fields["vod_remarks"] = .string(post.date) }
+        // A post whose only video is too large for the preview says so in the list, so it
+        // doesn't read as playable until opened (#3669); one with episode links may still play.
+        let withheld = post.videoWithheld && post.video == nil && post.links.isEmpty
+        let remark = [post.date, withheld ? L10n.text("Too large to play") : ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+        if !remark.isEmpty { fields["vod_remarks"] = .string(remark) }
         return fields
     }
 
+    /// Why a withheld video won't play, said the same way on open and on play (#3669).
+    private static var withheldVideoError: TVError {
+        .unsupported(L10n.text("Telegram's public web preview doesn't serve this video because it is too large, so Yingxia can't play it. Watch it in the Telegram app."))
+    }
+
     /// A post's details: its own video first, then its comment-thread episode ranges and
-    /// external lines, in the order the post writes them.
-    static func details(_ post: Post, channel: String, endpoint: TelegramEndpoint = .direct) throws -> [String: JSONValue] {
+    /// external lines, in the order the post writes them. A Quark share whose videos are in `shares` is a line group
+    /// of its own, one episode per video, and comes first when the post has no video of its own.
+    static func details(_ post: Post, channel: String, endpoint: TelegramEndpoint = .direct,
+                        shares: [String: [QuarkFiles.SharedVideo]] = [:]) throws -> [String: JSONValue] {
         var episodes: [(name: String, address: String)] = []
         var seen = Set<String>()
         func add(_ name: String, _ address: String) {
             guard seen.insert(address).inserted else { return }
             episodes.append((lineName(name.isEmpty ? L10n.text("Play") : name), address))
         }
+        var drives: [(name: String, episodes: [String])] = []
         if let video = post.video { add(L10n.text("Play"), video) }
-        for link in post.links { add(link.name, embedAddress(link.url, endpoint: endpoint)) }
-        guard !episodes.isEmpty else {
+        for link in post.links {
+            if let videos = shares[link.url], !videos.isEmpty, let share = URL(string: link.url).flatMap(QuarkShareLink.init),
+               seen.insert(link.url).inserted {
+                let name = drives.isEmpty ? L10n.text("Quark") : "\(L10n.text("Quark")) \(drives.count + 1)"
+                drives.append((name, videos.map { "\(lineName(($0.name as NSString).deletingPathExtension))$\(share.address(file: $0.fid))" }))
+                continue
+            }
+            add(link.name, embedAddress(link.url, endpoint: endpoint))
+        }
+        guard !episodes.isEmpty || !drives.isEmpty else {
+            if post.videoWithheld { throw withheldVideoError }
             throw TVError.unsupported(L10n.text("This Telegram post has no playable video."))
         }
+        let telegram = episodes.isEmpty ? [] : [(name: "Telegram", episodes: episodes.map { "\($0.name)$\($0.address)" })]
+        let groups = post.video != nil ? telegram + drives : drives + telegram
         var fields = videoFields(post)
         fields["vod_content"] = .string(post.text)
-        fields["vod_play_from"] = .string("Telegram")
-        fields["vod_play_url"] = .string(episodes.map { "\($0.name)$\($0.address)" }.joined(separator: "#"))
+        fields["vod_play_from"] = .string(groups.map(\.name).joined(separator: "$$$"))
+        fields["vod_play_url"] = .string(groups.map { $0.episodes.joined(separator: "#") }.joined(separator: "$$$"))
         return fields
     }
 
@@ -261,6 +339,15 @@ public enum TelegramSource {
         let date: String
         let video: String?
         let links: [Link]
+        /// The post's video is one the public preview won't serve ("Media is too big", #3669): only Telegram's
+        /// own apps can play it.
+        var videoWithheld = false
+    }
+
+    /// Whether a preview or embed page says the post's video is one the public preview
+    /// won't serve ("Media is too big", #3669).
+    static func withholdsVideo(_ html: String) -> Bool {
+        html.contains("message_video_player not_supported")
     }
 
     /// Every post a preview or embed page carries, in page order.
@@ -285,10 +372,49 @@ public enum TelegramSource {
             ?? first("<img[^>]+src=\"([^\"]+)\"", in: chunk)
         let textHTML = first("tgme_widget_message_text[^>]*>(.*?)</div>", in: chunk) ?? ""
         let text = HTMLText.plain(textHTML)
-        let title = text.split(separator: "\n").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+        let title = Self.title(in: text)
         let date = first("<time[^>]+datetime=\"([^\"]+)\"", in: chunk).map { String($0.prefix(10)) } ?? ""
+        // A share can sit in an inline keyboard button instead of the message text (#2556).
+        let keyboardHTML = groups("tgme_widget_message_inline_keyboard[^>]*>(.*?)</div>", in: chunk)
+            .map { $0[1] }.joined(separator: "\n")
+        // The extraction code is often written beside the link rather than in its query (#2556).
+        let plain = HTMLText.plain(chunk)
+        let password = first("提取码[:：]?\\s*([A-Za-z0-9]{4})", in: plain)
+            ?? first("密码[:：]?\\s*([A-Za-z0-9]{4})", in: plain)
         return Post(id: id, title: title.isEmpty ? L10n.text("Telegram post") : title, text: text, poster: poster,
-                    date: date, video: video(in: chunk), links: links(in: textHTML, channel: channel, postID: id))
+                    date: date, video: video(in: chunk),
+                    links: links(in: "\(textHTML)\n\(keyboardHTML)", channel: channel, postID: id, password: password),
+                    videoWithheld: withholdsVideo(chunk))
+    }
+
+    /// A share post's first line is often a date header or a bare hashtag, and the resource name
+    /// sits on an explicit 「名称：」 line further down. Prefer that, then the first meaningful
+    /// line cut at a description marker, so the list shows the title instead of the date (#2556).
+    static func title(in text: String) -> String {
+        let lines = text.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let meaningful = lines.filter { line in
+            if line.hasPrefix("#") { return false }
+            if line.range(of: "^\\d{4}-\\d{1,2}-\\d{1,2}", options: .regularExpression) != nil { return false }
+            if line.range(of: "^\\d{1,2}月\\d{1,2}日", options: .regularExpression) != nil { return false }
+            return true
+        }
+        for line in meaningful {
+            for marker in ["名称：", "名称:", "标题：", "标题:"] {
+                if let range = line.range(of: marker) {
+                    let value = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    if !value.isEmpty { return value }
+                }
+            }
+        }
+        guard var lead = meaningful.first else { return "" }
+        for marker in ["简介：", "简介:", "描述：", "描述:", "链接：", "链接:", "百度：", "百度:"] {
+            if let range = lead.range(of: marker) {
+                lead = String(lead[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        return lead
     }
 
     /// The direct video address a page carries, if any.
@@ -302,8 +428,8 @@ public enum TelegramSource {
     /// The episode links in a post's text: its comment-thread ranges, links to other posts
     /// of the channel, and external lines. Mentions, hashtags and the channel's own
     /// address stay out.
-    private static func links(in html: String, channel: String, postID: Int) -> [Link] {
-        groups("<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>", in: html).compactMap { match in
+    private static func links(in html: String, channel: String, postID: Int, password: String? = nil) -> [Link] {
+        var found = groups("<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>", in: html).compactMap { match -> Link? in
             let href = HTMLText.name(match[1])
             let name = HTMLText.name(match[2].replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
             guard let url = URL(string: href), let host = url.host()?.lowercased() else { return nil }
@@ -317,6 +443,20 @@ public enum TelegramSource {
             }
             return href.contains("?q=") ? nil : Link(name: name, url: href)
         }
+        // A code written beside a Baidu link belongs to the links that have no `pwd` of their own.
+        if let password, !password.isEmpty {
+            found = found.map { link in
+                guard var components = URLComponents(string: link.url),
+                      let host = components.host?.lowercased(),
+                      host == "pan.baidu.com" || host == "yun.baidu.com" || host.hasSuffix(".pan.baidu.com"),
+                      components.queryItems?.contains(where: { $0.name == "pwd" }) != true else { return link }
+                components.queryItems = (components.queryItems ?? []) + [URLQueryItem(name: "pwd", value: password)]
+                return components.url.map { Link(name: link.name, url: $0.absoluteString) } ?? link
+            }
+        }
+        // The same share is often posted twice in one message; keep the first appearance only.
+        var seen: Set<String> = []
+        return found.filter { seen.insert($0.url).inserted }
     }
 
     private static func first(_ pattern: String, in text: String) -> String? {

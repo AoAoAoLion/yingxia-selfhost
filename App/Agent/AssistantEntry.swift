@@ -10,14 +10,14 @@ extension View {
     /// The app's root: where the panel shows. iPhone: over everything, from the right edge. iPad: a trailing panel
     /// beside the page. Mac (on the window's split view): an inspector. Apple TV: a full-screen page.
     func assistantHost() -> some View { modifier(AssistantHost()) }
-    /// A section's root page: the button that opens the assistant (every page on the Mac; Watch Now and Discover elsewhere), and on iPhone and iPad the edge swipe.
+    /// A section's root page: the button that opens the assistant (every page on the Mac; Watch Now, Discover and Music elsewhere), and on iPhone and iPad the edge swipe.
     func assistantEntry(_ section: AppSection) -> some View { modifier(AssistantEntry(section: section)) }
 }
 
 private struct AssistantEntry: ViewModifier {
     let section: AppSection
     @Environment(AssistantController.self) private var assistant
-    @AppStorage(AgentSettings.enabledKey) private var enabled = false
+    @StoredSetting(AgentSettings.enabledKey) private var enabled = false
     #if os(macOS)
     private let isMac = true
     #else
@@ -80,8 +80,10 @@ extension View {
 }
 
 private struct AssistantPushedPage: ViewModifier {
-    @Environment(AssistantController.self) private var assistant
-    @AppStorage(AgentSettings.enabledKey) private var enabled = false
+    /// Optional: the Mac's player window carries the Store but not the assistant, and a page pushed in one of its sheets
+    /// (the subtitle search's Subtitle Sources) stopped the app with "No Observable object of type AssistantController" (#4539).
+    @Environment(AssistantController.self) private var assistant: AssistantController?
+    @StoredSetting(AgentSettings.enabledKey) private var enabled = false
     #if os(macOS)
     private let isMac = true
     #else
@@ -91,7 +93,7 @@ private struct AssistantPushedPage: ViewModifier {
         content
             .toolbar {
                 // On the Mac the open panel's own header has the close button instead.
-                if enabled && !(isMac && assistant.isOpen) {
+                if enabled, let assistant, !(isMac && assistant.isOpen) {
                     ToolbarItem(placement: .primaryAction) { AssistantToolbarButton() }
                 }
             }
@@ -105,6 +107,9 @@ extension View {
     fileprivate func assistantInspector(enabled: Bool, assistant: AssistantController) -> some View {
         inspector(isPresented: Binding(get: { enabled && assistant.isOpen }, set: { assistant.isOpen = $0 })) {
             AssistantPanel()
+                // Result cards are a wide horizontal strip. Without this, their ideal width becomes the inspector's
+                // minimum and AppKit loops on Update Constraints in Window when a search fills the panel.
+                .frame(minWidth: 0, maxWidth: .infinity)
                 .inspectorColumnWidth(min: 320, ideal: 380, max: 560)
         }
     }
@@ -115,7 +120,7 @@ extension View {
 /// Apple TV's round button at the top of Watch Now and Discover, as Discover's search button is.
 struct AssistantTVButton: View {
     @Environment(AssistantController.self) private var assistant
-    @AppStorage(AgentSettings.enabledKey) private var enabled = false
+    @StoredSetting(AgentSettings.enabledKey) private var enabled = false
     var body: some View {
         if enabled { button }
     }
@@ -134,12 +139,10 @@ struct AssistantTVButton: View {
 private struct AssistantHost: ViewModifier {
     @Environment(AssistantController.self) private var assistant
     @Environment(Store.self) private var store
-    @AppStorage(AgentSettings.enabledKey) private var enabled = false
+    @StoredSetting(AgentSettings.enabledKey) private var enabled = false
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var width: CGFloat = 0
-    /// The panel's own drag back to the right: decided on the first move, so a scroll isn't taken for it.
-    @State private var closing: Bool?
     #endif
 
     func body(content: Content) -> some View {
@@ -169,7 +172,7 @@ private struct AssistantHost: ViewModifier {
                         .allowsHitTesting(shown > 0.01)
                         .accessibilityHidden(!assistant.isOpen)
                         .opacity(shown > 0 ? 1 : 0)
-                        .simultaneousGesture(closeDrag(panelWidth))
+                        // Only ✕ and Escape close it; a swipe to the right does not.
                         .accessibilityAction(.escape) { assistant.setOpen(false) }
                 }
             }
@@ -204,24 +207,6 @@ private struct AssistantHost: ViewModifier {
     private var canPull: Bool {
         !assistant.isOpen && assistant.entryPages.contains(store.section) && store.playing == nil
             && store.catalogSearchSheets.isEmpty && !store.music.presentsPlayer
-    }
-
-    private func closeDrag(_ panelWidth: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 14, coordinateSpace: .global)
-            .onChanged { value in
-                guard assistant.isOpen else { return }
-                if closing == nil {
-                    closing = value.translation.width > 0 && abs(value.translation.width) > abs(value.translation.height) * 1.4
-                }
-                guard closing == true else { return }
-                assistant.pull = min(1, max(0, 1 - value.translation.width / max(panelWidth, 1)))
-            }
-            .onEnded { value in
-                defer { closing = nil }
-                guard closing == true else { return }
-                let pulled = value.translation.width / max(panelWidth, 1)
-                assistant.setOpen(!(value.velocity.width > 500 || (pulled > 0.4 && value.velocity.width > -300)))
-            }
     }
     #endif
 }

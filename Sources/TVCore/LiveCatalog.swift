@@ -103,6 +103,19 @@ public struct LiveArea: Identifiable, Hashable, Sendable {
     static var recommended: LiveArea { LiveArea(id: "", name: L10n.text("Recommended")) }
 }
 
+/// A first-level live category and the areas it contains.
+public struct LiveAreaGroup: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let areas: [LiveArea]
+    /// Whether the plugin supplied child categories for this group.
+    public let isHierarchical: Bool
+
+    public init(id: String, name: String, areas: [LiveArea], isHierarchical: Bool) {
+        self.id = id; self.name = name; self.areas = areas; self.isHierarchical = isHierarchical
+    }
+}
+
 /// A live room as the room lists show it.
 public struct LiveRoom: Identifiable, Hashable, Sendable {
     public let platform: LivePlatform
@@ -147,6 +160,15 @@ public enum LiveCatalog {
         return (reply["areas"]?.array ?? []).compactMap(\.object).compactMap { area in
             guard let id = area["id"]?.string, let name = area["name"]?.string, !name.isEmpty else { return nil }
             return LiveArea(id: id, name: name)
+        }
+    }
+
+    /// The platform's first-level categories and their child areas. Flat platforms expose one area per group.
+    public static func areaGroups(_ platform: LivePlatform) async throws -> [LiveAreaGroup] {
+        if let plugin = platform.plugin { return try await LivePluginCatalog.areaGroups(plugin) }
+        let found = try await areas(platform)
+        return found.map { area in
+            LiveAreaGroup(id: "area:" + area.id, name: area.name, areas: [area], isHierarchical: false)
         }
     }
 
@@ -222,6 +244,19 @@ public enum LiveCatalog {
         let name = channel.name.isEmpty ? (title ?? platform.name) : channel.name
         return (Channel(name: name, group: channel.group.isEmpty ? platform.name : channel.group, url: url, logo: channel.logo, headers: headers),
                 qualities, reply["current"]?.double.map { Int($0) })
+    }
+
+    /// Whether a room channel's platform has a stream for it now, asked as `resolve` asks (the platform's script or
+    /// plugin) but without opening the stream: no relay, decryptor or loader is set up. Returns when there is one;
+    /// throws what the platform threw otherwise (a plugin's off-air room is `LivePluginError` `NOT_LIVE`).
+    /// Any other channel returns at once.
+    public static func checkStream(_ channel: Channel) async throws {
+        guard let (platform, id) = room(channel.url) else { return }
+        if platform.plugin != nil { return try await LivePluginCatalog.checkStream(channel, platform: platform, room: id) }
+        let reply = try await platform.call(["play": id, "flag": ""])
+        guard reply["url"]?.string.flatMap({ try? WebAddress.resolve($0) }) != nil else {
+            throw TVError.unsupported(L10n.text("This live room has no stream this device can play."))
+        }
     }
 
     /// A playlist channel whose FLV address is a platform's stream, directly or through a relay, as the

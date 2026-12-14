@@ -11,6 +11,9 @@ struct PhoneTabs: Equatable {
     static let labelsKey = "phoneTabLabels"
     /// Whether the tab bar shrinks to the current tab while scrolling down (iOS 26). On unless switched off (#1098).
     static let collapsesKey = "phoneTabBarCollapses"
+    /// iPad (iOS 18+): whether the viewer last left the adaptable tab view as the top bar rather than the sidebar, so the
+    /// next launch opens the same way (#4117). Recorded by RootView whenever the app leaves the foreground.
+    static let ipadTopBarKey = "ipadStartsInTopBar"
     static let barSlots = 4
     /// iPhone Duo's inner display (regular both ways): its side tab bar has room for seven before More.
     static let wideBarSlots = 7
@@ -29,13 +32,18 @@ struct PhoneTabs: Equatable {
     static func slots(horizontal: UserInterfaceSizeClass?, vertical: UserInterfaceSizeClass?) -> Int {
         horizontal == .regular && vertical == .regular ? wideBarSlots : barSlots
     }
-    static let standard = PhoneTabs(bar: [.home, .discover, .live, .search], more: [.music, .manga, .novels, .sites, .files, .history, .favorites, .downloads, .messages, .settings])
+    static let standard = PhoneTabs(bar: [.home, .discover, .live, .search], more: [.music, .manga, .novels, .sites, .files, .history, .favorites, .downloads, .incognito, .messages, .settings, .rss])
     /// The iPad sidebar's order until the viewer arranges it. Messages is left out: only the phone lists it.
-    static let sidebarStandard: [AppSection] = [.home, .discover, .live, .music, .manga, .novels, .search, .sites, .files, .history, .favorites, .downloads, .settings]
+    /// RSS (#6035) comes after the sections there were before it, and shows only once a feed is added.
+    static let sidebarStandard: [AppSection] = [.home, .discover, .live, .music, .manga, .novels, .search, .sites, .files, .history, .favorites, .downloads, .incognito, .settings, .rss]
     var bar: [AppSection]
     var more: [AppSection]
+    /// The editor saved a bar with fewer sections than its screen had places for, so it keeps that many (#3488):
+    /// on an iPad on iOS 17 (seven places) a bar cut to four, five or six was filled back up to seven on Done.
+    /// Stored as a closing "More" in the bar's half, which `init(stored:)` of earlier versions skips.
+    var trimmed = false
 
-    init(bar: [AppSection], more: [AppSection]) { self.bar = bar; self.more = more }
+    init(bar: [AppSection], more: [AppSection], trimmed: Bool = false) { self.bar = bar; self.more = more; self.trimmed = trimmed }
 
     /// One list, as the iPad's sidebar has it: the bar takes as many as it can hold and More the rest, so a narrow
     /// Split View window's tab bar keeps the same order.
@@ -52,6 +60,7 @@ struct PhoneTabs: Equatable {
             $0.split(separator: ",").compactMap { AppSection(rawValue: String($0)) }.filter { $0 != .more }
         }
         guard halves.count == 2, !halves[0].isEmpty else { self = .standard; return }
+        let trimmed = stored.split(separator: "|").first?.split(separator: ",").last.map(String.init) == AppSection.more.rawValue
         var bar: [AppSection] = [], more: [AppSection] = []
         for section in halves[0] where !bar.contains(section) && bar.count < Self.wideBarSlots { bar.append(section) }
         // Add Discover once to an existing installation's visible tabs. Preserve their relative
@@ -61,18 +70,21 @@ struct PhoneTabs: Equatable {
         for section in halves[0] + halves[1] + Self.standard.more + Self.standard.bar where !bar.contains(section) && !more.contains(section) {
             more.append(section)
         }
-        self.init(bar: bar, more: more)
+        self.init(bar: bar, more: more, trimmed: trimmed)
     }
 
-    var stored: String { bar.map(\.rawValue).joined(separator: ",") + "|" + more.map(\.rawValue).joined(separator: ",") }
+    var stored: String {
+        (bar + (trimmed ? [.more] : [])).map(\.rawValue).joined(separator: ",") + "|" + more.map(\.rawValue).joined(separator: ",")
+    }
 
     /// For a bar with `slots` places and without the sections `hidden`: the sections keep their order, the bar
     /// takes the first and More the rest. A bar the viewer trimmed below four in the editor keeps that many
-    /// places (#449; a hidden one is still refilled from More). A full bar fills every place: opening iPhone Duo
-    /// moves the top of More into its wider side bar, and closing it moves them back.
+    /// places (#449; a hidden one is still refilled from More), and so does one trimmed on a wider bar (#3488).
+    /// A full bar fills every place: opening iPhone Duo moves the top of More into its wider side bar, and closing
+    /// it moves them back.
     func arranged(slots: Int, hiding hidden: [AppSection] = []) -> PhoneTabs {
         let all = (bar + more).filter { !hidden.contains($0) }
-        let places = bar.count < Self.barSlots ? min(bar.count, slots) : slots
+        let places = bar.count < Self.barSlots || trimmed ? min(bar.count, slots) : slots
         return PhoneTabs(bar: Array(all.prefix(places)), more: Array(all.dropFirst(places)))
     }
 }
@@ -87,6 +99,7 @@ extension AppSection {
         case .music, .nowPlaying: Color(red: 1.0, green: 0.34, blue: 0.56)
         case .manga: Color(red: 1.0, green: 0.58, blue: 0.0)
         case .novels: Color(red: 0.20, green: 0.70, blue: 0.48)
+        case .rss: Color(red: 0.95, green: 0.45, blue: 0.10)
         case .search: Color(red: 0.36, green: 0.60, blue: 1.0)
         case .sites: Color(red: 0.60, green: 0.46, blue: 1.0)
         case .history: Brand.amber
@@ -95,6 +108,31 @@ extension AppSection {
         case .messages: Color(red: 1.0, green: 0.60, blue: 0.20)
         case .files: Color(red: 0.25, green: 0.62, blue: 0.98)
         case .settings, .more: Color(white: 0.56)
+        case .incognito: Color(red: 0.42, green: 0.40, blue: 0.62)
+        }
+    }
+}
+
+extension AppSection {
+    /// The section's Kubai artwork on its More tile (Assets.xcassets/Kubai), in its `glyphTint`.
+    var kubai: String {
+        switch self {
+        case .home: "k-play-cyan"
+        case .discover: "k-compass-violet"
+        case .live: "k-radio-tower-coral"
+        case .music, .nowPlaying: "k-music-pink"
+        case .manga: "k-book-open-orange"
+        case .novels: "k-book-green"
+        case .rss: "k-rss-orange"
+        case .search: "k-search-blue"
+        case .sites: "k-grid-violet"
+        case .history: "k-history-amber"
+        case .favorites: "k-heart-rose"
+        case .downloads: "k-download-teal"
+        case .messages: "k-megaphone-orange"
+        case .files: "k-folder-blue"
+        case .settings, .more: "k-settings-gray"
+        case .incognito: "k-eye-off-violet"
         }
     }
 }
@@ -139,11 +177,20 @@ struct TabBarPreview: View {
 
 /// The phone's More tab: the sections that are not in the tab bar, as tiles. The tab bar editor is in Settings
 /// (`EditTabBarRow`): a miniature tab bar here sat right above the real one and was easy to tap by mistake (#326).
+enum MoreLayout: String, CaseIterable, Identifiable {
+    case tiles, list
+    var id: String { rawValue }
+    var title: String { self == .tiles ? L10n.text("Tiles") : L10n.text("List") }
+}
+
 struct MoreView: View {
     @Environment(Store.self) private var store
     @Environment(Updates.self) private var updates
     @Environment(Announcements.self) private var announcements
     @AppStorage(PhoneTabs.storageKey) private var storedTabs = ""
+    /// Tiles or one list of rows (#2849); remembered.
+    @AppStorage(Self.layoutKey) private var layout = MoreLayout.tiles
+    static let layoutKey = "more.layout"
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     private var slots: Int { PhoneTabs.slots(horizontal: horizontalSizeClass, vertical: verticalSizeClass) }
@@ -152,23 +199,102 @@ struct MoreView: View {
         let tabs = PhoneTabs(stored: storedTabs).arranged(slots: slots, hiding: store.hiddenSections)
         ScrollView {
             VStack(spacing: 12) {
-                // Pairs; an odd last tile spans the row instead of leaving a hole.
-                ForEach(Array(stride(from: 0, to: tabs.more.count, by: 2)), id: \.self) { start in
-                    HStack(spacing: 12) {
-                        let row = tabs.more[start..<min(start + 2, tabs.more.count)]
-                        ForEach(row) { section in
-                            MoreTile(section: section, count: count(section),
-                                     badge: badge(section), wide: row.count == 1)
+                if layout == .list {
+                    // One list of rows: name, state, chevron — for those who find the tiles' two columns hard to scan (#2849).
+                    LazyVStack(spacing: 2) {
+                        ForEach(tabs.more) { section in
+                            MoreRow(section: section, count: count(section), badge: badge(section))
                         }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 2)
+                } else {
+                    // Pairs; an odd last tile spans the row instead of leaving a hole.
+                    ForEach(Array(stride(from: 0, to: tabs.more.count, by: 2)), id: \.self) { start in
+                        HStack(spacing: 12) {
+                            let row = tabs.more[start..<min(start + 2, tabs.more.count)]
+                            ForEach(row) { section in
+                                MoreTile(section: section, count: count(section),
+                                         badge: badge(section), wide: row.count == 1)
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             .pageContainer()
         }
         .scrollIndicators(.hidden)
         .screenBackdrop()
+        // The floating music mini player pill overlapped the bottom wide tile (#3375): music pages
+        // clear the strip with this inset, MoreView did not. Note: on iOS 26.1+ the system
+        // tabViewBottomAccessory path makes the inset empty (the strip is drawn by the system,
+        // not the modifier), so this may not help a reporter on 26.1+.
+        .musicPlayerInset()
         .screenTitle(L10n.text("More"))
+        #if !os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Picker(L10n.text("Layout"), selection: $layout) {
+                        ForEach(MoreLayout.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label(L10n.text("Layout"), systemImage: layout == .tiles ? "list.bullet" : "square.grid.2x2")
+                }
+                .accessibilityIdentifier("more.layout")
+            }
+        }
+        #endif
+    }
+
+    /// The same section as a row: icon, name, state, chevron (#2849).
+    private struct MoreRow: View {
+        let section: AppSection
+        let count: Int?
+        let badge: Bool
+        var body: some View {
+            if section == .incognito {
+                // A switch, not a page (#3021): a tap anywhere on the row turns incognito on or off.
+                let on = Incognito.shared.isOn
+                Button { withAnimation(.smooth) { Incognito.shared.toggle() } } label: { row(on: on) }
+                    .buttonStyle(LiftButtonStyle())
+                    .accessibilityAddTraits(.isToggle)
+                    .accessibilityValue(L10n.text(on ? "On" : "Off"))
+                    .accessibilityIdentifier("more.incognito")
+            } else {
+                NavigationLink(value: section) { row(on: nil) }
+                    .buttonStyle(LiftButtonStyle())
+            }
+        }
+
+        private func row(on: Bool?) -> some View {
+            HStack(spacing: 12) {
+                if iconStyle == .kubai {
+                    GlyphTile(symbol: section.kubai, tint: section.glyphTint, size: 30)
+                } else {
+                    SectionGlyph(section: section, size: 26).frame(width: 30, height: 30)
+                }
+                Text(section.title).font(.body.weight(.medium)).lineLimit(1)
+                Spacer(minLength: 8)
+                if let on {
+                    Toggle("", isOn: .constant(on)).labelsHidden().settingsSwitch()
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                } else if badge {
+                    NewBadge()
+                } else if let count {
+                    Text(count, format: .number).font(.subheadline).monospacedDigit()
+                        .foregroundStyle(.secondary).lineLimit(1)
+                }
+                Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14).frame(height: 52)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background { RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.primary.opacity(0.06)) }
+            .contentShape(.rect(cornerRadius: 14))
+        }
+
+        @AppStorage(IconStyle.key) private var iconStyle = IconStyle.kubai
     }
 
     private func badge(_ section: AppSection) -> Bool {
@@ -184,10 +310,22 @@ struct MoreView: View {
         case .messages: announcements.all.count
         case .sites: store.subscription.map { store.orderedSites($0).count }
         case .history: store.visibleHistory.count
-        case .favorites: store.favorites.items.count
-        case .downloads: DownloadLibrary.shared.items.count
+        case .favorites: store.visibleFavorites.count
+        case .downloads:
+            // The Offline Cache page counts videos, songs and comic chapters together. The More tile used to
+            // show only videos, so a cache holding just one downloaded song read as 0 (#6195).
+            DownloadLibrary.shared.items.count + MusicDownloadLibrary.shared.items.count + Self.cachedComics
+        case .rss: FeedStore.shared.unreadCount > 0 ? FeedStore.shared.unreadCount : nil
         default: nil
         }
+    }
+
+    private static var cachedComics: Int {
+        #if os(tvOS)
+        0
+        #else
+        ComicDownloadLibrary.shared.items.count
+        #endif
     }
 }
 
@@ -198,44 +336,70 @@ private struct MoreTile: View {
     let badge: Bool
     /// Alone on its row; only then is there room for Settings' version.
     let wide: Bool
+    @AppStorage(IconStyle.key) private var iconStyle = IconStyle.kubai
     private var version: String? {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).map { L10n.text("Version %@", $0) }
     }
     var body: some View {
-        NavigationLink(value: section) {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .top, spacing: 8) {
-                    SectionGlyph(section: section, size: 38)
-                    Spacer(minLength: 0)
-                    if badge {
-                        NewBadge()
-                    } else if section == .settings, wide, let version {
-                        Text(version).font(.subheadline.weight(.medium)).monospacedDigit()
-                            .foregroundStyle(.secondary).lineLimit(1)
-                    } else if let count {
-                        Text(count, format: .number)
-                            .font(.system(size: 26, weight: .bold, design: .rounded))
-                            .monospacedDigit().lineLimit(1)
-                            .foregroundStyle(.primary)
-                            .contentTransition(.numericText())
-                    }
+        if section == .incognito {
+            // A switch, not a page (#3021): a tap anywhere on the tile turns incognito on or off.
+            let on = Incognito.shared.isOn
+            Button { withAnimation(.smooth) { Incognito.shared.toggle() } } label: { tile(switchedOn: on) }
+                .buttonStyle(LiftButtonStyle())
+                .accessibilityAddTraits(.isToggle)
+                .accessibilityValue(L10n.text(on ? "On" : "Off"))
+                .accessibilityIdentifier("more.incognito")
+        } else {
+            NavigationLink(value: section) { tile(switchedOn: nil) }
+                .buttonStyle(LiftButtonStyle())
+        }
+    }
+
+    private func tile(switchedOn: Bool?) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 8) {
+                // Kubai artwork, which moves while the tile is pressed (`GlyphTile`); with Icon Style › System Symbols
+                // the section's symbol on its colour, as before the artwork (#3698).
+                if iconStyle == .kubai {
+                    GlyphTile(symbol: section.kubai, tint: section.glyphTint, size: 42)
+                } else {
+                    SectionGlyph(section: section, size: 38).frame(width: 42, height: 42, alignment: .topLeading)
                 }
                 Spacer(minLength: 0)
-                Text(section.title)
-                    .font(.body.weight(.semibold)).foregroundStyle(.primary)
-                    .lineLimit(1).minimumScaleFactor(0.8)
+                if let switchedOn {
+                    // Shows the state; the tile is the button. The system's green, as every other switch on
+                    // iPhone and iPad: the neutral accent is near-white in Dark Mode, so this one read the same
+                    // on and off (#4109).
+                    Toggle("", isOn: .constant(switchedOn)).labelsHidden().settingsSwitch()
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                } else if badge {
+                    NewBadge()
+                } else if section == .settings, wide, let version {
+                    Text(version).font(.subheadline.weight(.medium)).monospacedDigit()
+                        .foregroundStyle(.secondary).lineLimit(1)
+                } else if let count {
+                    // Five figures don't fit beside the icon, and RSS unread counts reach them: "10K", not "10,0…".
+                    Text(count, format: count < 10_000 ? .number : .number.notation(.compactName))
+                        .font(.system(size: 26, weight: .bold, design: .rounded))
+                        .monospacedDigit().lineLimit(1)
+                        .foregroundStyle(.primary)
+                        .contentTransition(.numericText())
+                }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 104, maxHeight: .infinity, alignment: .leading)
-            .background {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .fill(LinearGradient(colors: [section.glyphTint.opacity(0.24), section.glyphTint.opacity(0.03)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-            }
-            .contentPanel(cornerRadius: 22)
-            .contentShape(.rect(cornerRadius: 22))
+            Spacer(minLength: 0)
+            Text(section.title)
+                .font(.body.weight(.semibold)).foregroundStyle(.primary)
+                .lineLimit(1).minimumScaleFactor(0.8)
         }
-        .buttonStyle(LiftButtonStyle())
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 104, maxHeight: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(LinearGradient(colors: [section.glyphTint.opacity(0.24), section.glyphTint.opacity(0.03)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+        }
+        .contentPanel(cornerRadius: 22)
+        .contentShape(.rect(cornerRadius: 22))
     }
 }
 
@@ -255,7 +419,7 @@ struct EditTabBarRow: View {
         // Pushed onto Settings' path like the rows around it, so it comes in from the side as they do (#355). Not
         // `navigationDestination(isPresented:)`: on a row of Settings' lazy Form that modifier isn't reliably seen,
         // and its page isn't on the path, so picking another sidebar section left it on top (see `Route`).
-        SettingsLinkRow(symbol: "arrow.up.arrow.down", title: L10n.text("Edit Tab Bar"),
+        SettingsLinkRow(symbol: "arrow.up.arrow.down", tint: .teal, title: L10n.text("Edit Tab Bar"),
                         subtitle: L10n.text("Choose your tabs and their order.")) { editor }
             #if DEBUG
             // `-qaEditTabs 1` opens the editor for screenshots once Settings is shown; once, since coming back to
@@ -271,7 +435,12 @@ struct EditTabBarRow: View {
     @ViewBuilder private var editor: some View {
         if PhoneTabs.inUse(horizontal: horizontalSizeClass) {
             TabBarEditor(tabs: PhoneTabs(stored: storedTabs).arranged(slots: slots, hiding: store.hiddenSections),
-                         slots: slots) { storedTabs = $0.stored }
+                         slots: slots) { tabs in
+                // A bar left shorter than this screen's places stays that short (#3488).
+                var tabs = tabs
+                tabs.trimmed = tabs.bar.count < slots
+                storedTabs = tabs.stored
+            }
         } else {
             TabBarEditor(sidebar: PhoneTabs.sidebar(stored: storedTabs, hiding: store.hiddenSections)) { storedTabs = $0.stored }
         }
@@ -311,7 +480,7 @@ private struct TabBarEditor: View {
     }
 
     private var footerText: String {
-        L10n.text(sidebar ? "Drag to reorder. The tab bar and the sidebar show sections in this order."
+        L10n.text(sidebar ? "Drag to reorder. The sidebar lists every section in this order, and the top bar the first ones that fit."
                   : slots > PhoneTabs.barSlots
                   ? "Drag to reorder. Up to seven sections fit in the tab bar here, and four when the phone is closed; the rest stay in More."
                   : "Drag to reorder. Up to four sections fit in the tab bar; the rest stay in More.")

@@ -20,14 +20,24 @@ public enum TMDBCatalog {
         public let poster: URL?
         public let backdrop: URL?
         public let rating: Double?
+        /// How many votes `rating` comes from. Absent in older caches.
+        public var votes: Int?
         public let genreIDs: [Int]
+        /// Other sites' scores (IMDb, Trakt, Rotten Tomatoes…), when the Worker has them. Absent in older caches.
+        public var ratings: ExternalRatings?
         public var key: String { "\(mediaType.rawValue):\(id)" }
+        /// As shown, in the app's script (`ContentText`): TMDB is asked for zh-TW, but a title with no
+        /// Traditional translation falls back to Simplified, and Discover showed it as it came.
+        public var displayName: String { ContentText.display(name) }
+        public var displayOverview: String { ContentText.display(overview) }
 
         public init(id: Int, mediaType: TMDBMatch.MediaType, name: String, originalName: String, year: Int?, overview: String,
-                    poster: URL?, backdrop: URL?, rating: Double?, genreIDs: [Int], date: String? = nil) {
+                    poster: URL?, backdrop: URL?, rating: Double?, genreIDs: [Int], date: String? = nil, ratings: ExternalRatings? = nil,
+                    votes: Int? = nil) {
             self.id = id; self.mediaType = mediaType; self.name = name; self.originalName = originalName
             self.year = year; self.overview = overview; self.poster = poster; self.backdrop = backdrop
-            self.rating = rating; self.genreIDs = genreIDs; self.date = date
+            self.rating = rating; self.genreIDs = genreIDs; self.date = date; self.ratings = ratings
+            self.votes = votes
         }
     }
 

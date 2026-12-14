@@ -10,7 +10,8 @@ import TVCore
     private(set) var lines: [String] = []
     /// The picture's size, to place the lines on the picture rather than on the whole view.
     private(set) var pictureSize: CGSize = .zero
-    private(set) var style = SubtitleStyle.load()
+    private(set) var style: SubtitleStyle
+    @ObservationIgnored let slot: SubtitleStyle.Slot
     /// How late the lines show (#599). 0 keeps AVPlayer's own timing.
     private(set) var delay = SubtitleDelay.load()
     /// What AVPlayer handed over, waiting for its turn while `delay` is on.
@@ -20,8 +21,24 @@ import TVCore
     /// A subtitle file the app shows itself (`ExternalSubtitles`, #576), at the player's clock: while there is one,
     /// what AVPlayer hands over is ignored (its own subtitles are off then).
     private(set) var document: SubtitleDocument?
+    /// A second independent renderer, advanced by the same player clock and drawn by every player surface.
+    @ObservationIgnored var secondary: SubtitleCues?
+    private(set) var secondaryTrackID: String?
+    @ObservationIgnored private var secondaryText: ((Int64) -> [String])?
+    /// The repackaged track drawn here (`showSecondaryTrack`), for its cues ahead and its styled renderer.
+    @ObservationIgnored private var secondaryTrack: SecondaryTrack?
+    /// The assistant translating what this renderer draws (`AssistantSubtitles`): a file, or a repackaged text track.
+    @ObservationIgnored private var translator: LiveSubtitleTranslator?
+    /// Translate with Assistant is on for this slot; it applies to whatever file or track is drawn here.
+    private(set) var translates: Bool
+    /// What the translation is doing, for the menu.
+    private(set) var translationState: LiveSubtitleTranslator.State?
+    /// The video's name, which the model is told.
+    @ObservationIgnored var videoTitle: () -> String? = { nil }
+    /// Whether what is drawn here can be translated: a file, or a repackaged text track whose cues are at hand.
+    var canTranslate: Bool { document != nil || (secondaryTrackID != nil && secondaryTrack?.window != nil) }
     @ObservationIgnored var timing = SubtitleTiming() {
-        didSet { if let lastAdvanced, document != nil { advance(to: lastAdvanced) } }
+        didSet { if let lastAdvanced, document != nil || secondaryTrackID != nil { advance(to: lastAdvanced) } }
     }
     /// Refreshes menu checkmarks when AVKit or automatic restoration changes the selected track.
     @ObservationIgnored var mediaSelectionChanged: () -> Void = {}
@@ -31,7 +48,7 @@ import TVCore
     /// repackaged Matroska file. While it shows, `lines` stays empty.
     @ObservationIgnored let styled = StyledSubtitles()
     /// Whether the player's clock must tick for the subtitles (`advance`): a file or styled subtitles show.
-    var needsClock: Bool { document != nil || styled.isActive }
+    var needsClock: Bool { document != nil || styled.isActive || secondaryTrackID != nil || secondary?.needsClock == true }
     /// Runs when `needsClock` may have changed without a file being chosen (an ASS track came or went).
     @ObservationIgnored var clockChanged: () -> Void = {}
     /// Whether the item's ASS tracks were looked for since it began to play.
@@ -47,7 +64,10 @@ import TVCore
     @ObservationIgnored private weak var item: AVPlayerItem?
     @ObservationIgnored private var sizeObservation: NSKeyValueObservation?
 
-    override init() {
+    init(slot: SubtitleStyle.Slot = .primary) {
+        self.slot = slot
+        style = SubtitleStyle.load(for: slot)
+        translates = AssistantSubtitles.isOn(slot)
         super.init()
         schedule.delay = delay
         NotificationCenter.default.addObserver(self, selector: #selector(styleChanged), name: SubtitleStyle.changed, object: nil)
@@ -69,6 +89,8 @@ import TVCore
         // A file belongs to an episode; the session shows it again on the next one's item, if it is the same episode.
         if let old = self.item { NotificationCenter.default.removeObserver(self, name: AVPlayerItem.mediaSelectionDidChangeNotification, object: old) }
         self.item = item
+        // An embedded secondary belongs to this item; a file can survive a recovery of the same episode.
+        if let secondary, secondary.secondaryTrackID != nil { secondary.show(nil, timing: secondary.timing, at: nil) }
         lines = []
         pictureSize = .zero
         lookedForStyled = false
@@ -87,21 +109,15 @@ import TVCore
     /// The picture's whole rect in a view `bounds` big: fitted inside it, or filling it and running past its edges
     /// (cropped), which styled subtitles need to land where their script places them.
     /// Stretched to the view's shape, the picture is the view.
-    func videoRect(in bounds: CGSize, fills: Bool, stretches: Bool = false) -> CGRect {
+    func videoRect(in bounds: CGSize, fills: Bool, stretches: Bool = false, aspectRatio: CGFloat? = nil) -> CGRect {
         let whole = CGRect(origin: .zero, size: bounds)
-        guard !stretches, pictureSize.width > 0, pictureSize.height > 0 else { return whole }
-        let fit = AVMakeRect(aspectRatio: pictureSize, insideRect: whole)
+        let proportions = aspectRatio.map { CGSize(width: $0, height: 1) } ?? pictureSize
+        guard !stretches, proportions.width > 0, proportions.height > 0 else { return whole }
+        let fit = AVMakeRect(aspectRatio: proportions, insideRect: whole)
         guard fills, fit.width > 0, fit.height > 0 else { return fit }
         let scale = max(bounds.width / fit.width, bounds.height / fit.height)
         let size = CGSize(width: fit.width * scale, height: fit.height * scale)
         return CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
-    }
-
-    /// Where the picture is in a view `bounds` big: fitted inside it, or the whole view when it fills (and is cropped).
-    func pictureRect(in bounds: CGSize, fills: Bool) -> CGRect {
-        let whole = CGRect(origin: .zero, size: bounds)
-        guard !fills, pictureSize.width > 0, pictureSize.height > 0 else { return whole }
-        return AVMakeRect(aspectRatio: pictureSize, insideRect: whole)
     }
 
     nonisolated func legibleOutput(_ output: AVPlayerItemLegibleOutput, didOutputAttributedStrings strings: [NSAttributedString],
@@ -127,13 +143,26 @@ import TVCore
     /// Shows the lines whose delay has passed, at the player's own clock: a paused video holds them, and so does
     /// one still buffering. Call it while `delay` is on; at 0 the lines go up as AVPlayer hands them over.
     func advance(to time: Double) {
+        secondary?.advance(to: time)
+        if secondaryTrackID != nil, time.isFinite {
+            lastAdvanced = time
+            let sourceTime = timing.source(at: time)
+            if styled.isActive {
+                styled.render(at: sourceTime)
+            } else {
+                let next = style.script.convert(SubtitleStyle.lines(translated(secondaryText?(sourceTime) ?? [], at: sourceTime)))
+                if next != lines { lines = next }
+            }
+            return
+        }
         if let document, time.isFinite {
             lastAdvanced = time
             if styled.isActive {
                 styled.render(at: timing.source(at: time))
                 return
             }
-            let next = style.script.convert(SubtitleStyle.lines(document.texts(at: timing.source(at: time))))
+            let sourceTime = timing.source(at: time)
+            let next = style.script.convert(SubtitleStyle.lines(translated(document.texts(at: sourceTime), at: sourceTime)))
             if next != lines { lines = next }
             return
         }
@@ -153,12 +182,106 @@ import TVCore
 
     /// Shows `document` (nil: back to the item's own subtitles) from `time` on.
     func show(_ document: SubtitleDocument?, timing: SubtitleTiming, at time: Double?) {
+        let hadTrack = secondaryTrackID != nil
+        secondaryTrackID = nil
+        secondaryText = nil
+        secondaryTrack = nil
         self.timing = timing
-        guard document != self.document else { return }
+        guard document != self.document || hadTrack else { return }
         self.document = document
         schedule.reset()
         lines = []
+        updateTranslator()
         showStyled(document, at: time)
+        clockChanged()
+        if let time { advance(to: time) }
+    }
+
+    /// Turns Translate on or off for this slot.
+    func setTranslates(_ on: Bool) {
+        guard on != translates else { return }
+        translates = on
+        AssistantSubtitles.set(on, for: slot)
+        restartTranslation()
+    }
+
+    /// Starts the translation again, by the engine now chosen (`SubtitleTranslationEngine`), or stops it.
+    func restartTranslation() {
+        updateTranslator()
+        // A styled file or track goes back to libass, or shows as plain lines while it is translated.
+        if let document {
+            showStyled(document, at: lastAdvanced)
+        } else if let secondaryTrack, secondaryTrackID != nil {
+            styled.show(translator == nil ? secondaryTrack.make?() : nil, track: secondaryTrack.name)
+        }
+        lines = []
+        clockChanged()
+        if let lastAdvanced { advance(to: lastAdvanced) }
+    }
+
+    /// A translator for what is drawn now, when Translate is on and the device or the assistant translates here.
+    private func updateTranslator() {
+        translator?.stop()
+        translator = nil
+        translationState = nil
+        guard translates, AssistantSubtitles.isAvailable else { return }
+        let cues: ((Int64, Int64) -> [SubtitleDocument.Cue])?
+        if let document { cues = { document.cues(from: $0, to: $1) } } else { cues = secondaryTrackID == nil ? nil : secondaryTrack?.window }
+        guard let cues, let translator = AssistantSubtitles.translator(title: videoTitle(), cues: cues) else { return }
+        translator.stateChanged = { [weak self, weak translator] in self?.translationState = translator?.state }
+        // A line translated while the picture is paused shows at once.
+        translator.linesChanged = { [weak self] in if let self, let time = self.lastAdvanced { self.advance(to: time) } }
+        self.translator = translator
+        Diagnostics.shared.record(.info, "subtitles", "ai translate on slot=\(slot == .secondary ? "secondary" : "primary") engine=\(translator.isOnDevice ? "device" : "assistant") target=\(translator.target)")
+    }
+
+    /// The lines through the assistant's translation when it is on, which also learns where playback is.
+    private func translated(_ lines: [String], at time: Int64) -> [String] {
+        guard let translator else { return lines }
+        translator.advance(to: time)
+        return translator.lines(lines)
+    }
+
+    /// A repackaged track the app can draw without changing AVPlayer's primary selection.
+    struct SecondaryTrack: Identifiable {
+        let name: String
+        let position: Int
+        var id: String { "\(position):\(name)" }
+        var title: String
+        fileprivate let make: (() -> (any StyledSubtitleSource)?)?
+        fileprivate let texts: ((Int64) -> [String])?
+        /// The cues between two times, which the assistant translates ahead of the playhead.
+        fileprivate var window: ((Int64, Int64) -> [SubtitleDocument.Cue])?
+    }
+
+    static func secondaryTracks(_ url: URL) -> [SecondaryTrack] {
+        let textTracks = Remux.textSubtitles(url)
+        let styled = styledTracks(url).map { track in
+            let fallback = textTracks.first { $0.position == track.position }
+            return SecondaryTrack(name: track.name, position: track.position, title: track.name, make: track.make,
+                                  texts: fallback.map { text in { text.texts(at: $0) } },
+                                  window: fallback.map { text in { text.cues(from: $0, to: $1) } })
+        }
+        let positions = Set(styled.map(\.position))
+        let text = textTracks.filter { !positions.contains($0.position) }.map { track in
+            SecondaryTrack(name: track.name, position: track.position, title: track.name, make: nil, texts: { track.texts(at: $0) },
+                           window: { track.cues(from: $0, to: $1) })
+        }
+        return (styled + text).sorted { $0.position < $1.position }
+    }
+
+    func showSecondaryTrack(_ track: SecondaryTrack, timing: SubtitleTiming, at time: Double?) {
+        document = nil
+        secondaryTrackID = track.id
+        secondaryText = track.texts
+        secondaryTrack = track
+        schedule.reset()
+        lines = []
+        self.timing = timing
+        updateTranslator()
+        // Translated, an ASS track shows as plain lines: libass would draw the words as they were.
+        styled.show(translator == nil ? track.make?() : nil, track: track.name)
+        clockChanged()
         if let time { advance(to: time) }
     }
 
@@ -166,14 +289,14 @@ import TVCore
     /// The script is read off the main thread: a karaoke-heavy one runs to megabytes.
     private func showStyled(_ document: SubtitleDocument?, at time: Double?) {
         styled.show(nil)
-        guard let document, let script = document.styledScript, ASSRenderer.isAvailable else {
+        guard let document, let script = document.styledScript, ASSRenderer.isAvailable, translator == nil else {
             // A file put away: the item's own ASS track, if one is on, is drawn again.
             if document == nil { lookForStyledTrack() }
             return
         }
         Task { [weak self] in
             let renderer = await Task.detached(priority: .userInitiated) { ASSRenderer(script: script) }.value
-            guard let self, self.document == document else { return }
+            guard let self, self.document == document, self.translator == nil else { return }
             guard let renderer else {
                 Diagnostics.shared.record(.warning, "subtitles", "libass refused file=\(document.format.rawValue)")
                 if let time = self.lastAdvanced ?? time { self.advance(to: time) }
@@ -240,11 +363,11 @@ import TVCore
 
     @objc private func styleChanged() {
         let previous = style
-        style = SubtitleStyle.load()
+        style = SubtitleStyle.load(for: slot)
         // A file's lines can be worked out again from where the player is, so a new script (#2725) applies to the line
         // on screen at once. AVPlayer's own lines are converted as they arrive and the schedule keeps them converted,
         // so those change with the next cue instead of being converted a second time.
-        if style.script != previous.script, document != nil, let lastAdvanced { advance(to: lastAdvanced) }
+        if style.script != previous.script, document != nil || secondaryTrackID != nil, let lastAdvanced { advance(to: lastAdvanced) }
     }
 
     @objc private func delayChanged() {
@@ -284,21 +407,54 @@ struct SubtitleOverlay: View {
     var fills = false
     /// The picture is stretched to the view's shape.
     var stretches = false
+    /// iPhone and iPad (#4187): the subtitles keep the size they have at Fit and go on the part of the picture on
+    /// screen, so Fill, Stretch or a zoom (`zoom`, over Fit) never crops them or makes them grow.
+    var keepsFitSize = false
+    var zoom: PictureZoom? = nil
+    var aspectRatio: CGFloat? = nil
+    /// Keep the two reading bands apart, including when the main subtitles are placed at the top.
+    static func secondaryStyle(for primary: SubtitleStyle) -> SubtitleStyle {
+        SubtitleStyle.defaultStyle(for: .secondary, primary: primary)
+    }
+
     var body: some View {
         GeometryReader { proxy in
+            let bounds = CGRect(origin: .zero, size: proxy.size)
+            let fit = cues.videoRect(in: proxy.size, fills: false, aspectRatio: aspectRatio)
+            let video = cues.videoRect(in: proxy.size, fills: fills, stretches: stretches, aspectRatio: aspectRatio)
+            let shown = keepsFitSize ? shownRect(in: bounds, fit: fit, video: video) : nil
+            let textPicture = !keepsFitSize && (fills || stretches) ? bounds : fit
             if !cues.native, cues.styled.isActive {
-                let picture = cues.videoRect(in: proxy.size, fills: fills, stretches: stretches)
-                StyledSubtitleCanvas(styled: cues.styled, picture: picture, visible: CGRect(origin: .zero, size: proxy.size),
-                                     style: cues.style, video: cues.pictureSize)
+                StyledSubtitleCanvas(styled: cues.styled, picture: keepsFitSize ? fit : video, visible: bounds,
+                                     style: cues.style, video: cues.pictureSize, shown: shown)
             }
             if !cues.native, !cues.lines.isEmpty {
-                let picture = cues.pictureRect(in: proxy.size, fills: fills || stretches)
-                let style = cues.style.clamped
-                SubtitleLines(lines: cues.lines, style: style, letters: max(12, picture.height * style.size / 100))
-                    .subtitlePlacement(style, in: picture)
+                let style = cues.style.effectiveTextStyle
+                SubtitleLines(lines: cues.lines, style: style, letters: max(12, textPicture.height * style.size / 100))
+                    .subtitlePlacement(style, in: shown ?? textPicture, width: textPicture.width * style.width)
+            }
+            if !cues.native, let secondary = cues.secondary {
+                let style = secondary.style.clamped
+                if secondary.styled.isActive {
+                    StyledSubtitleCanvas(styled: secondary.styled, picture: textPicture, visible: bounds,
+                                         style: style, video: cues.pictureSize, anchorsToStyle: true, shown: shown)
+                }
+                if !secondary.lines.isEmpty {
+                    let textStyle = style.effectiveTextStyle
+                    SubtitleLines(lines: secondary.lines, style: textStyle, letters: max(12, textPicture.height * textStyle.size / 100))
+                        .subtitlePlacement(style, in: shown ?? textPicture, width: textPicture.width * style.width)
+                }
             }
         }
         .allowsHitTesting(false)
+    }
+
+    /// The part of the picture on screen (#4187): its filled, stretched or zoomed rect within the view. At Fit it is
+    /// the fitted picture, so nothing moves.
+    private func shownRect(in bounds: CGRect, fit: CGRect, video: CGRect) -> CGRect {
+        let picture = zoom.map { $0.rect(of: fit, in: bounds.size) } ?? video
+        let shown = picture.intersection(bounds)
+        return shown.isNull || shown.isEmpty ? fit : shown
     }
 }
 
@@ -311,59 +467,94 @@ struct SubtitleLines: View {
     var oneLine = false
 
     var body: some View {
+        let style = self.style.effectiveTextStyle
+        let backdrop = style.backgroundRGBA
         VStack(spacing: letters * 0.15) {
             ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                 Text(line)
                     .font(font)
-                    .foregroundStyle(swatch)
-                    .subtitleEdge(style.edge, letters: letters)
-                    .padding(.horizontal, style.backdrop == .none ? 0 : letters * 0.3)
-                    .padding(.vertical, style.backdrop == .none ? 0 : letters * 0.06)
-                    .background(Color.black.opacity(style.backdrop.opacity), in: RoundedRectangle(cornerRadius: letters * 0.12, style: .continuous))
+                    .foregroundStyle(Color(subtitleRGBA: style.foregroundRGBA))
+                    .subtitleEdge(style, letters: letters)
+                    .padding(.horizontal, backdrop.alpha == 0 ? 0 : letters * 0.3)
+                    .padding(.vertical, backdrop.alpha == 0 ? 0 : letters * 0.06)
+                    .background(Color(subtitleRGBA: backdrop), in: RoundedRectangle(cornerRadius: letters * 0.12, style: .continuous))
             }
         }
         .multilineTextAlignment(.center)
         .lineLimit(oneLine ? 1 : nil)
         .minimumScaleFactor(oneLine ? 0.5 : 1)
         .fixedSize(horizontal: false, vertical: true)
+        .subtitleDynamicRange(style)
+        .opacity(style.opacity)
     }
 
     private var font: Font {
+        let style = self.style.effectiveTextStyle
         var font = style.font.map { Font.custom($0, fixedSize: letters) } ?? .system(size: letters)
         if style.bold { font = font.bold() }
         if style.italic { font = font.italic() }
         return font
     }
 
-    private var swatch: Color {
-        let (red, green, blue) = style.color.rgb
-        return Color(red: red, green: green, blue: blue)
+}
+
+private extension Color {
+    init(subtitleRGBA rgba: SubtitleStyle.RGBA) {
+        let rgba = rgba.clamped
+        self.init(.sRGB, red: rgba.red, green: rgba.green, blue: rgba.blue, opacity: rgba.alpha)
     }
 }
 
 extension View {
+    /// Multiplication happens inside an extended-linear floating-point drawing group, preserving RGB above 1.
+    /// The compositor maps those EDR values to the current display headroom; SDR displays remain SDR.
+    @ViewBuilder func subtitleDynamicRange(_ style: SubtitleStyle) -> some View {
+        if style.hdrEnabled {
+            let gain = style.clamped.hdrBrightness
+            colorMultiply(Color(.sRGBLinear, red: gain, green: gain, blue: gain))
+                .drawingGroup(opaque: false, colorMode: .extendedLinear)
+                .allowedDynamicRange(.high)
+        } else { self }
+    }
+
     /// Places a subtitle on `picture` (a rect in the parent's space) where `style` says: its lines in a box
     /// `style.width` of the picture wide centred on `x`, and the point `y` of the way through its height `y` of the
     /// way down the picture.
-    func subtitlePlacement(_ style: SubtitleStyle, in picture: CGRect) -> some View {
-        frame(width: picture.width * style.width)
+    func subtitlePlacement(_ style: SubtitleStyle, in picture: CGRect, width: CGFloat? = nil) -> some View {
+        // `width`: the lines' own width when it comes from another rect than the one they are placed on (#4187).
+        frame(width: min(picture.width, width ?? picture.width * style.width))
             .alignmentGuide(.leading) { d in d.width / 2 - picture.minX - picture.width * style.x }
             .alignmentGuide(.top) { d in d.height * style.y - picture.minY - picture.height * style.y }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     /// The subtitle edge styles, near enough to how AVPlayer's renderer draws them.
-    @ViewBuilder func subtitleEdge(_ edge: SubtitleStyle.Edge, letters: CGFloat) -> some View {
+    @ViewBuilder func subtitleEdge(_ style: SubtitleStyle, letters: CGFloat) -> some View {
         let step = max(1, letters * 0.04)
-        switch edge {
+        let shadowColor = Color(subtitleRGBA: style.shadowColor).opacity(0.85)
+        let outlineColor = Color(subtitleRGBA: style.outlineColor)
+        switch style.edge {
         case .none: self
-        case .shadow: shadow(color: .black.opacity(0.85), radius: step, x: step * 0.6, y: step * 0.6)
-        case .outline:
-            shadow(color: .black, radius: 0, x: step, y: 0).shadow(color: .black, radius: 0, x: -step, y: 0)
-                .shadow(color: .black, radius: 0, x: 0, y: step).shadow(color: .black, radius: 0, x: 0, y: -step)
-        case .raised: shadow(color: .black.opacity(0.85), radius: 0, x: step, y: step)
-        case .depressed: shadow(color: .black.opacity(0.85), radius: 0, x: -step, y: -step)
+        case .shadow: subtitleDropShadow(color: shadowColor, radius: style.shadowRadius, step: step)
+        case .outline: subtitleOutline(color: outlineColor, width: step * style.outlineWidth)
+        case .outlineAndShadow:
+            subtitleOutline(color: outlineColor, width: step * style.outlineWidth)
+                .subtitleDropShadow(color: shadowColor, radius: style.shadowRadius, step: step)
+        case .raised: shadow(color: shadowColor, radius: 0, x: step, y: step)
+        case .depressed: shadow(color: shadowColor, radius: 0, x: -step, y: -step)
         }
+    }
+
+    @ViewBuilder private func subtitleOutline(color: Color, width: CGFloat) -> some View {
+        if width > 0 {
+            shadow(color: color, radius: 0, x: width, y: 0).shadow(color: color, radius: 0, x: -width, y: 0)
+                .shadow(color: color, radius: 0, x: 0, y: width).shadow(color: color, radius: 0, x: 0, y: -width)
+        } else { self }
+    }
+
+    @ViewBuilder private func subtitleDropShadow(color: Color, radius: Double, step: CGFloat) -> some View {
+        if radius > 0 { shadow(color: color, radius: step * radius, x: step * 0.6, y: step * 0.6) }
+        else { self }
     }
 }
 
@@ -377,15 +568,23 @@ extension View {
         let descriptions: [TrackLabel.Option]
         init(group: AVMediaSelectionGroup, options: [AVMediaSelectionOption], details: [String: TrackDetail]) {
             self.group = group; self.options = options
+            var shown: [TrackLabel.Option] = []
             descriptions = options.map { option in
                 let title = AVMetadataItem.metadataItems(from: option.commonMetadata, filteredByIdentifier: .commonIdentifierTitle).first?.stringValue
                 let detail = title.flatMap { details[$0] }
                 // A file that wasn't repackaged has no details: its audio codec comes from the option itself (#2204).
                 let format = detail?.format ?? (detail == nil ? TrackLabel.format(subTypes: option.mediaSubTypes.map(\.uint32Value)) : nil)
-                return TrackLabel.Option(displayName: option.displayName, language: option.extendedLanguageTag ?? option.locale?.identifier,
-                                         title: detail?.title.isEmpty == false ? detail?.title : title, format: format, rendition: title)
+                let description = TrackLabel.Option(displayName: option.displayName, language: option.extendedLanguageTag ?? option.locale?.identifier,
+                                                    title: detail?.title.isEmpty == false ? detail?.title : title, format: format, rendition: title)
+                // A repackaged track without a title of its own is NAMEd after its language or format ("AAC 2.0 (2)"):
+                // that isn't a title, and showing it as one printed the format twice, "AAC 2.0 (2) · AAC 2.0" (#3095).
+                // The description keeps it, so a remembered pick still matches.
+                var label = description
+                if detail?.title.isEmpty == true { label.title = nil }
+                shown.append(label)
+                return description
             }
-            names = Dictionary(zip(options, TrackLabel.names(descriptions))) { first, _ in first }
+            names = Dictionary(zip(options, TrackLabel.names(shown))) { first, _ in first }
         }
         func name(_ option: AVMediaSelectionOption) -> String { names[option] ?? option.displayName }
     }
@@ -441,7 +640,18 @@ struct EmbeddedSubtitlePicker: View {
     let session: PlaybackSession
 
     var body: some View {
-        if let group = session.mediaTracks.legible, !group.options.isEmpty {
+        if let mpv = session.mpv, !mpv.subtitleTracks.isEmpty {
+            // The mpv engine's own tracks (`MPVPlayback`); it draws them itself.
+            let tracks = mpv.subtitleTracks, names = MPVTrack.names(tracks)
+            Picker(L10n.text("Subtitles"), selection: Binding(
+                get: { session.externalSubtitles.selected == nil ? mpv.selectedSubtitle : nil },
+                set: { session.chooseMPVSubtitle($0) }
+            )) {
+                Text(L10n.text("Off")).tag(Int?.none)
+                ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in Text(names[index]).tag(Optional(track.id)) }
+            }
+            .pickerStyle(.inline)
+        } else if let group = session.mediaTracks.legible, !group.options.isEmpty {
             Picker(L10n.text("Subtitles"), selection: Binding(
                 get: { session.externalSubtitles.selected == nil ? session.mediaTracks.selected(in: group) : nil },
                 set: { session.chooseSubtitle($0, in: group.group) }

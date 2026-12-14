@@ -128,12 +128,13 @@ import Testing
     await #expect(throws: AgentToolError.self) {
         try await AgentToolKit.withTimeout(0.2, "Slow") {
             // Work that doesn't stop when cancelled, as a plugin call may not.
-            let end = ContinuousClock.now + .seconds(2)
+            let end = ContinuousClock.now + .seconds(20)
             while ContinuousClock.now < end { _ = try? await Task.sleep(for: .milliseconds(50)) }
             return 1
         }
     }
-    #expect(ContinuousClock.now - start < .seconds(1.5))
+    // Far short of the work's own 20 seconds: with 2 and 1.5 allowed, a busy Mac now and then took 1.8.
+    #expect(ContinuousClock.now - start < .seconds(10))
     #expect(try await AgentToolKit.withTimeout(2) { 7 } == 7)
     await #expect(throws: CancellationError.self) { try await AgentToolKit.withTimeout(2) { () -> Int in throw CancellationError() } }
 }
@@ -143,14 +144,19 @@ import Testing
 @Test func agentSettingsCatalogCoversSettingsPages() throws {
     let root = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let catalog = try String(contentsOf: root.appending(path: "App/Agent/Tools/SettingsCatalog.swift"), encoding: .utf8)
-    let pages = ["App/SettingsView.swift", "App/DanmakuSettingsView.swift", "App/SubtitleSourcesView.swift"]
+    // The Settings pages and their subpages in files of their own, so a subpage's keys can't slip past.
+    let pages = ["App/SettingsView.swift", "App/DanmakuSettingsView.swift", "App/SubtitleSourcesView.swift",
+                 "App/DotPatterns.swift", "App/PlaybackTagStyleView.swift"]
     // Not values the assistant sets: pages' own state, servers and addresses, and choices made in the player's menus.
     let leftAlone: Set<String> = ["DanmakuService.preferredSourceKey", "DanmakuService.serverKey", "DanmakuService.serversKey",
                                   "PlaybackSpeed.key", "ColorThemes.key", "ColorThemes.customKey",
                                   // The assistant's own switches: it must never turn itself off or stop asking first.
-                                  "AgentSettings.enabledKey", "AgentSettings.asksKey", "AgentSettings.chatGPTSignInKey"]
+                                  "AgentSettings.enabledKey", "AgentSettings.asksKey", "AgentSettings.chatGPTSignInKey",
+                                  // Each loading pattern's tuning numbers, saved as one JSON string; and the
+                                  // badge pack's address, an address like the servers above.
+                                  "DotTuning.key", "BadgePack.addressKey"]
     #expect(!catalog.contains("AgentSettings.") && !catalog.contains("\"assistant."), "The assistant can't change its own settings")
-    let storage = try NSRegularExpression(pattern: #"@AppStorage\(([A-Za-z."_]+)"#)
+    let storage = try NSRegularExpression(pattern: #"@(?:AppStorage|StoredSetting)\(([A-Za-z."_]+)"#)
     var missing: [String] = []
     for page in pages {
         let text = try String(contentsOf: root.appending(path: page), encoding: .utf8)

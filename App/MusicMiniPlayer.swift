@@ -11,20 +11,31 @@ struct MusicArtwork: View {
     var cornerRadius: CGFloat?
     /// The next song's cover fades in over this one, as in Music, rather than cutting to it.
     var fades = false
+    @Environment(\.displayScale) private var displayScale
     var body: some View {
+        // Covers arrive 300 pixels on a side, which is soft once drawn large: ask the CDN for the
+        // side this view actually shows (#3184, #3173), and decode it that large. Covers without a
+        // fixed size are the Now Playing poster, about 1200 pixels on a phone; the URL is the same in
+        // both its states, so the cover keeps its image while it moves.
+        let side = Self.side(size.map { $0 * displayScale })
+        let shown = MusicCovers.upscaled(url, side: Int(size.map { $0 * displayScale } ?? CGFloat(side))) ?? url
         Color.clear
             .aspectRatio(1, contentMode: .fit)
             .overlay {
                 if fades {
-                    PosterImage(url: url, symbol: symbol).id(url).transition(.opacity)
+                    PosterImage(url: shown, symbol: symbol, pixels: side).id(shown).transition(.opacity)
                 } else {
-                    PosterImage(url: url, symbol: symbol)
+                    PosterImage(url: shown, symbol: symbol, pixels: side)
                 }
             }
-            .animation(fades ? .easeInOut(duration: 0.35) : nil, value: url)
+            .animation(fades ? .easeInOut(duration: 0.35) : nil, value: shown)
             .frame(width: size, height: size)
             .posterClip(RoundedRectangle(cornerRadius: cornerRadius ?? size.map { max(4, $0 * 0.12) } ?? 12, style: .continuous))
     }
+
+    /// The side a cover `pixels` across is decoded at: posters' 720, or 1200 for one drawn larger. Two steps, so a
+    /// cover that grows with its window isn't decoded again at every size.
+    static func side(_ pixels: CGFloat?) -> Int { (pixels ?? 1200) <= 720 ? 720 : 1200 }
 }
 
 #if os(iOS)
@@ -127,10 +138,26 @@ struct MusicMiniPlayer: View {
 /// there is no way to hide the slot, so pages show the strip themselves (`musicPlayerInset`).
 extension View {
     @ViewBuilder func musicAccessory(enabled: Bool) -> some View {
+        modifier(MusicAccessoryModifier(enabled: enabled))
+    }
+}
+
+/// Make the accessory content follow the app's resolved color scheme (#5883), captured where
+/// this modifier is applied rather than read inside the system-hosted accessory.
+private struct MusicAccessoryModifier: ViewModifier {
+    let enabled: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
         if #available(iOS 26.1, *) {
-            tabViewBottomAccessory(isEnabled: enabled) { MusicAccessoryContent() }
+            content.tabViewBottomAccessory(isEnabled: enabled) {
+                MusicAccessoryContent()
+                    .environment(\.colorScheme, colorScheme)
+                    .foregroundStyle(.primary)
+            }
         } else {
-            self
+            content
         }
     }
 }
@@ -146,6 +173,11 @@ enum MusicAccessory {
 @available(iOS 26.1, *)
 private struct MusicAccessoryContent: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
-    var body: some View { MusicMiniPlayer(inline: placement == .inline) }
+    var body: some View {
+        MusicMiniPlayer(inline: placement == .inline)
+            #if DEBUG
+            .onChange(of: placement == .inline, initial: true) { _, inline in QAFrameGaps.note(inline ? "placement inline" : "placement expanded") }
+            #endif
+    }
 }
 #endif

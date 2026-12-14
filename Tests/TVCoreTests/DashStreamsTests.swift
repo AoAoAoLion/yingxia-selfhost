@@ -3,6 +3,28 @@ import Testing
 @testable import TVCore
 
 struct DashStreamsTests {
+    /// Resolving the next episode ahead every few minutes of a long video must not drop the playback a player
+    /// still reads (#4802): AVPlayer then failed mid-video with "This playback has expired".
+    @Test func aPlayedStreamOutlivesLaterResolutions() throws {
+        let store = PlaylistStore()
+        func add() -> URL {
+            let token = PlaylistStore.token()
+            store.add(["master.m3u8": "#EXTM3U"], token: token)
+            return URL(string: "\(DashStreams.scheme)://\(token)/master.m3u8")!
+        }
+        let playing = add()
+        store.keep(playing)
+        let later = (0..<12).map { _ in add() }
+        #expect(store.playlist(playing) == "#EXTM3U")
+        // Only the four newest of the others stay.
+        #expect(later.filter { store.playlist($0) != nil } == Array(later.suffix(4)))
+        // Once players moved on to newer playbacks, the old one goes the usual way.
+        for url in later.suffix(3) { store.keep(url) }
+        _ = (0..<5).map { _ in add() }
+        #expect(store.playlist(playing) == nil)
+        #expect(later.suffix(3).allSatisfy { store.playlist($0) != nil })
+    }
+
     @Test func recommendedSourcesRequireAnExplicitSubscription() throws {
         let data = Data(#"{"spider":"./x.jar","sites":[{"key":"a","name":"A","type":1,"api":"https://example.com/api"}],"lives":[{"name":"TV","url":"https://example.com/tv.m3u"}]}"#.utf8)
         let subscription = try Subscription.parse(data, origin: URL(string: "https://example.com/sub.json")!)
@@ -51,6 +73,10 @@ struct DashStreamsTests {
         #expect(CatalogClient.bilibiliProxyID("http://127.0.0.1:9978/proxy?do=bili&aid=1&cid=2&ep=3") == "1_2_3")
         #expect(CatalogClient.bilibiliProxyID("http://127.0.0.1:9978/proxy?do=bili&aid=1&cid=2") == "1_2")
         #expect(CatalogClient.bilibiliProxyID("http://127.0.0.1:9978/proxy?do=other&aid=1&cid=2") == nil)
+        // #4101: the film and TV Bili spider's play result, as it answers on the device.
+        #expect(CatalogClient.bilibiliProxyID("http://127.0.0.1:9978/proxy?do=biliys&type=mpd&media=1&aid=1455924625&bvid=BV15i421v7FQ&cid=1602741036&qn=32") == "1455924625_1602741036")
+        #expect(CatalogClient.bilibiliProxyID("http://127.0.0.1:-1/proxy?do=biliys&aid=1&cid=2") == "1_2")
+        #expect(CatalogClient.bilibiliProxyID("http://127.0.0.1:9978/proxy?do=biliys&bvid=BV15i421v7FQ&cid=2") == nil)
         #expect(DanmakuSource.bilibiliCID("https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=12345") == "12345")
         #expect(DanmakuSource.bilibiliCID("https://example.com/dm?oid=12345") == nil)
     }

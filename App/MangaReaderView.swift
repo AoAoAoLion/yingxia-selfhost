@@ -21,15 +21,37 @@ import TVCore
     var target: Position?
     private(set) var failure: String?
     private(set) var loadingNext = false
+    /// Chapters `open` is fetching now. While one is on screen, a slow or failed open used to show nothing at all:
+    /// Next Chapter seemed to do nothing while a site made requests wait, or after it refused (#1726).
+    private var openings = 0
+    var opening: Bool { openings > 0 }
+    /// The chapter and page the last failed `open` was for, which Try Again opens.
+    private var failedOpen: (chapter: Int, page: Int)?
     var mode: MangaReaderMode { didSet { MangaStore.shared.setMode(mode, for: comic) } }
-    /// Page shapes (width / height) once known, so the column doesn't jump as pages load.
+    var autoAdvance = false
+    /// Page shapes (width / height) as shown once known, margins trimmed, so the column doesn't jump as pages load.
     var aspects: [String: CGFloat] = [:]
+    /// The pages' own shapes, before trimming: what pairing and splitting spreads go by.
+    var shapes: [String: CGFloat] = [:]
     /// The width the paged reader decodes pages for, in pixels; its next pages are decoded ahead at it.
     @ObservationIgnored var pagedWidth: CGFloat = 0
+    /// The paged reader shows spreads as two halves now (a portrait view, and the setting on): the halves are decoded ahead.
+    @ObservationIgnored var pagedSplit = false
+    /// The target was the chapter's last page, reached going back: a split last page opens on its second half.
+    @ObservationIgnored var targetFromEnd = false
     /// Pages decoded for the paged reader, the latest last: a page turned to shows at once rather than its placeholder
     /// for a moment, which flashed on every turn (#1280). A few pages, and at most `decodedBytes`.
-    @ObservationIgnored private var decoded: [(key: String, image: CGImage)] = []
-    private static let decodedBytes = 160 << 20, decodedCount = 8
+    @ObservationIgnored private var decoded: [(key: String, chapter: Int, page: Int, image: CGImage)] = []
+    private static let decodedBytes = 160 << 20, decodedCount = 10
+    /// Prefetch tasks by the page and decode they are for: turning keeps the ones still around and cancels
+    /// the rest, so pages left behind don't keep downloading and decoding ahead of the ones now around.
+    @ObservationIgnored private var prefetchTasks: [String: Task<Void, Never>] = [:]
+    /// Keys of those tasks that have finished, so one whose page was evicted since can be run again
+    /// rather than kept for a decode that is no longer there.
+    @ObservationIgnored private var prefetchDone: Set<String> = []
+    /// Pages already rerun from a given page on screen, so a byte cap that cannot hold both
+    /// neighbours cannot set them evicting and rerunning each other.
+    @ObservationIgnored private var prefetchRerun: Set<String> = []
     private var saved = Date.distantPast
     private var released = Date.distantPast
 
@@ -50,15 +72,34 @@ import TVCore
     /// Opens `chapter` alone, at `page` (negative counts from the end).
     func open(_ chapter: Int, page: Int = 0) async {
         failure = nil
+        failedOpen = nil
+        openings += 1
+        defer { openings -= 1 }
         do {
             let pages = try await fetch(chapter)
             loaded = [Chapter(index: chapter, pages: pages)]
             let start = page < 0 ? max(0, pages.count + page) : min(page, max(0, pages.count - 1))
             position = Position(chapter: chapter, page: start)
+            targetFromEnd = page < 0
             target = position
             save(force: true)
             prefetch()
-        } catch { failure = error.mangaMessage }
+        } catch {
+            failure = error.mangaMessage
+            failedOpen = (chapter, page)
+        }
+    }
+
+    /// Opens again the chapter that failed to open.
+    func retryOpen() async {
+        let at = failedOpen ?? (position.chapter, position.page)
+        await open(at.chapter, page: at.page)
+    }
+
+    /// Back to the chapter on screen after a chapter failed to open.
+    func dismissFailure() {
+        failure = nil
+        failedOpen = nil
     }
 
     /// Appends the next chapter, for reading on without a break.
@@ -93,7 +134,16 @@ import TVCore
     }
 
     private func fetch(_ chapter: Int) async throws -> [String] {
-        try await MangaRuntime.shared.pages(comic.sourceKey, comic: comic.id, chapter: chapters.indices.contains(chapter) ? chapters[chapter].id : nil)
+        #if DEBUG
+        if comic.sourceKey == MangaQA.localSource {
+            if MangaQA.failingChapter == chapter {
+                try await Task.sleep(for: .seconds(3))
+                throw URLError(.timedOut)
+            }
+            return MangaQA.localPages()
+        }
+        #endif
+        return try await MangaRuntime.shared.pages(comic.sourceKey, comic: comic.id, chapter: chapters.indices.contains(chapter) ? chapters[chapter].id : nil)
     }
 
     func seen(_ position: Position) {
@@ -105,23 +155,85 @@ import TVCore
         prefetch()
     }
 
-    /// Downloads the next pages before the viewer gets there.
+    /// Downloads the pages around the viewer before they get there.
     func prefetch() {
         let pages = currentPages, chapter = position.chapter
-        let ahead = pages.dropFirst(position.page + 1).prefix(mode.paged ? 4 : 6)
-        let source = comic.sourceKey, comicID = comic.id, chapterID = chapters.indices.contains(chapter) ? chapters[chapter].id : nil
-        // The paged reader's next pages are decoded too, so turning to them shows them at once (#1280).
-        let width = mode.paged ? pagedWidth : 0
-        for (offset, url) in ahead.enumerated() {
-            Task(priority: .utility) {
-                guard let data = try? await MangaImages.shared.data(source: source, url: url, kind: .page, comic: comicID, chapter: chapterID),
-                      width > 0, offset < 3, decodedPage(url, width: width) == nil else { return }
-                guard let image = await Task.detached(priority: .utility, operation: { MangaImages.bitmap(data, width: width) }).value else { return }
-                aspects[url] = CGFloat(image.width) / CGFloat(max(image.height, 1))
-                keepDecoded(image, url: url, width: width)
+        // Nearest first, so the pages a turn either way lands on are fetched before the ones further off.
+        let chosen = MangaStore.shared.prefetchAhead, ahead = chosen == 0 ? (mode.paged ? 4 : 6) : chosen
+        let offsets = mode.paged ? [1, -1, 2, -2].filter { $0 <= ahead } + Array(stride(from: 3, through: ahead, by: 1)) : Array(1...ahead)
+        let around: [(offset: Int, url: String)] = offsets.compactMap { offset in
+            let index = position.page + offset
+            return pages.indices.contains(index) ? (offset, pages[index]) : nil
+        }
+        // The paged reader's pages around it are decoded too, so turning to them shows them at once (#1280), both halves of a
+        // spread it splits.
+        let width = mode.paged ? pagedWidth : 0, split = mode.paged && pagedSplit, trim = MangaStore.shared.trimsMargins
+        var next: [String: Task<Void, Never>] = [:]
+        // Done marks only matter for tasks still in the table, rerun marks only for this page.
+        prefetchDone = Set(prefetchDone.filter { prefetchTasks[$0] != nil })
+        prefetchRerun = Set(prefetchRerun.filter { $0.hasPrefix("\(chapter)\n\(position.page)\n") })
+        for (offset, url) in around {
+            // Three pages ahead and two behind are decoded; the fourth ahead is only downloaded and
+            // measured. Split halves can take the window past keepDecoded's ten images, whose caps
+            // then evict the farthest pages first.
+            let decodes = mode.paged && offset <= 3
+            let pageIndex = position.page + offset
+            // The offset only matters as whether this page is decoded ahead, not merely downloaded.
+            let taskKey = "\(chapter)\n\(url)\n\(width)\n\(split)\n\(trim)\n\(decodes)"
+            if let existing = prefetchTasks[taskKey] {
+                // A finished task is only worth keeping while its page is still decoded: evicted since,
+                // a neighbour is run again once, so turning to it does not flash. A task that has not
+                // finished is still on its way to decoding it, so it is always kept, and a page further
+                // off that the byte cap evicted is left to decode when turned to.
+                let parts: [MangaPiece.Part] = split && MangaSpreads.isSpread(aspect: shapes[url].map(Double.init)) ? [.left, .right] : [.whole]
+                let rerunKey = "\(chapter)\n\(position.page)\n\(taskKey)"
+                if !prefetchDone.contains(taskKey) || !decodes || width == 0 || abs(offset) != 1
+                    || shapes[url] == nil || prefetchRerun.contains(rerunKey)
+                    || parts.allSatisfy({ decodedPage(url, width: width, part: $0, trim: trim) != nil }) {
+                    next[taskKey] = existing
+                    continue
+                }
+                prefetchRerun.insert(rerunKey)
+                existing.cancel()
+            }
+            prefetchDone.remove(taskKey)
+            next[taskKey] = Task(priority: mode.paged ? .medium : .utility) {
+                defer { if !Task.isCancelled { prefetchDone.insert(taskKey) } }
+                guard let data = try? await pageData(url, chapter: chapter), !Task.isCancelled else {
+                    // A failed prefetch leaves the table, so the next turn can try it again.
+                    if !Task.isCancelled { prefetchTasks[taskKey] = nil }
+                    return
+                }
+                let shape = await Task.detached(priority: width > 0 ? .medium : .utility) { MangaPageRender.aspect(data) }.value
+                if let shape, shapes[url] == nil { shapes[url] = CGFloat(shape) }
+                guard width > 0, decodes, !Task.isCancelled else { return }
+                let parts: [MangaPiece.Part] = split && MangaSpreads.isSpread(aspect: shape) ? [.left, .right] : [.whole]
+                for part in parts where decodedPage(url, width: width, part: part, trim: trim) == nil {
+                    guard !Task.isCancelled else { return }
+                    let key = renderKey(url)
+                    guard let page = await MangaDecodeGate.shared.decode(foreground: false, operation: {
+                        MangaPageRender.page(data, width: width, part: part, trim: trim, key: key)
+                    }), !Task.isCancelled else { return }
+                    shown(page, url: url, part: part)
+                    keepDecoded(page.image, url: url, chapter: chapter, page: pageIndex, width: width, part: part, trim: trim)
+                    guard !Task.isCancelled else { return }
+                    // Upscaled ahead too (Upscale Pages), so a page turned to is already sharp.
+                    if let better = await MangaPageEnhancer.shared.enhance(page.image, width: width), !Task.isCancelled {
+                        keepDecoded(better, url: url, chapter: chapter, page: pageIndex, width: width, part: part, trim: trim)
+                    }
+                }
             }
         }
+        for (key, task) in prefetchTasks where next[key] == nil { task.cancel() }
+        prefetchTasks = next
         if position.page >= pages.count - 3, !mode.paged { Task { await loadNext() } }
+    }
+
+    /// Stops prefetching when the reader goes away. A decode already running can't be stopped, but it keeps
+    /// its gate slot until it finishes and its result is dropped.
+    func cancelPrefetch() {
+        prefetchTasks.values.forEach { $0.cancel() }
+        prefetchTasks = [:]
     }
 
     func save(force: Bool) {
@@ -135,29 +247,164 @@ import TVCore
     /// The chapter is finished: the reader reached its end, in the vertical reader's end break or past the paged
     /// reader's last page.
     func markChapterRead(_ chapter: Int) {
-        guard let id = chapterID(chapter) else { return }
+        // Reading in incognito marks nothing (#3021); a chapter marked by hand on the comic's page still is.
+        guard Incognito.remembers, let id = chapterID(chapter) else { return }
         MangaStore.shared.markChapterRead(id: id, of: comic)
     }
 
     func chapterID(_ chapter: Int) -> String? { chapters.indices.contains(chapter) ? chapters[chapter].id : nil }
 
-    func decodedPage(_ url: String, width: CGFloat) -> CGImage? {
-        let key = Self.decodedKey(url, width)
+    /// A page's bytes, as its source asks for them.
+    func pageData(_ url: String, chapter: Int) async throws -> Data {
+        #if DEBUG
+        if comic.sourceKey == MangaQA.localSource { return try Data(contentsOf: URL(fileURLWithPath: url)) }
+        #endif
+        return try await MangaImages.shared.data(source: comic.sourceKey, url: url, kind: .page, comic: comic.id, chapter: chapterID(chapter))
+    }
+
+    /// What a page's margins are kept under (see `MangaPageRender`).
+    func renderKey(_ url: String) -> String { comic.sourceKey + "\n" + url }
+
+    /// Notes the shapes a rendered page tells: the page's own, and as shown when it shows whole.
+    func shown(_ page: MangaPageRender.Page, url: String, part: MangaPiece.Part) {
+        let shape = CGFloat(page.pageAspect)
+        if shapes[url] != shape { shapes[url] = shape }
+        guard part == .whole else { return }
+        let aspect = CGFloat(page.image.width) / CGFloat(max(page.image.height, 1))
+        if aspects[url] != aspect { aspects[url] = aspect }
+    }
+
+    func decodedPage(_ url: String, width: CGFloat, part: MangaPiece.Part, trim: Bool) -> CGImage? {
+        let key = Self.decodedKey(url, width, part, trim)
         return decoded.last { $0.key == key }?.image
     }
 
-    func keepDecoded(_ image: CGImage, url: String, width: CGFloat) {
-        let key = Self.decodedKey(url, width)
+    func keepDecoded(_ image: CGImage, url: String, chapter: Int, page: Int, width: CGFloat, part: MangaPiece.Part, trim: Bool) {
+        let key = Self.decodedKey(url, width, part, trim)
         decoded.removeAll { $0.key == key }
-        decoded.append((key, image))
+        decoded.append((key, chapter, page, image))
         var bytes = decoded.reduce(0) { $0 + $1.image.bytesPerRow * $1.image.height }
         while decoded.count > 1, decoded.count > Self.decodedCount || bytes > Self.decodedBytes {
-            bytes -= decoded[0].image.bytesPerRow * decoded[0].image.height
-            decoded.removeFirst()
+            // Farthest from the page on screen goes first, the oldest of those: prefetching both ways,
+            // the nearest pages were decoded first and would otherwise be evicted first. A page that
+            // can't be shown again (another chapter, width, trim or upscaling, or whole before it
+            // turned out to be a spread the reader splits) is farthest of all.
+            func distance(_ entry: (key: String, chapter: Int, page: Int, image: CGImage)) -> Int {
+                let fields = entry.key.split(separator: "|", maxSplits: 4)
+                guard entry.chapter == position.chapter, fields.count == 5,
+                      String(fields[0]) == "\(Int(mode.paged ? pagedWidth : 0))",
+                      String(fields[2]) == "\(MangaStore.shared.trimsMargins)",
+                      String(fields[3]) == "\(MangaPageUpscaling.current.rawValue)",
+                      !(mode.paged && pagedSplit && String(fields[1]) == MangaPiece.Part.whole.rawValue
+                        && MangaSpreads.isSpread(aspect: shapes[String(fields[4])].map(Double.init)))
+                else { return .max }
+                return abs(entry.page - position.page)
+            }
+            var victim = decoded.startIndex
+            for index in decoded.indices.dropFirst() where distance(decoded[index]) > distance(decoded[victim]) {
+                victim = index
+            }
+            bytes -= decoded[victim].image.bytesPerRow * decoded[victim].image.height
+            decoded.remove(at: victim)
         }
     }
 
-    private static func decodedKey(_ url: String, _ width: CGFloat) -> String { "\(Int(width))|\(url)" }
+    /// Pages upscaled with one choice aren't the ones another wants (Upscale Pages).
+    private static func decodedKey(_ url: String, _ width: CGFloat, _ part: MangaPiece.Part, _ trim: Bool) -> String {
+        "\(Int(width))|\(part.rawValue)|\(trim)|\(MangaPageUpscaling.current.rawValue)|\(url)"
+    }
+}
+
+/// Bitmap decodes for manga pages and the detail hero, at most two at once (#5086). Prefetching takes only
+/// one of the two places, so a page on screen never waits behind two pages nobody has reached; foreground
+/// decodes also go before queued prefetches. Cancelling while queued removes the decode before it starts.
+/// A decode already running is synchronous ImageIO work and can't be stopped, so it keeps its place until
+/// it finishes even if its waiter has gone.
+actor MangaDecodeGate {
+    static let shared = MangaDecodeGate()
+
+    private struct Waiter {
+        let id: UUID
+        let foreground: Bool
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+    private var running = 0
+    private var runningPrefetch = 0
+    private var waiters: [Waiter] = []
+
+    nonisolated func decode<T: Sendable>(foreground: Bool, operation: @escaping @Sendable () -> T?) async -> T? {
+        guard await acquire(foreground: foreground) else { return nil }
+        guard !Task.isCancelled else {
+            await release(foreground: foreground)
+            return nil
+        }
+        let result = await Task.detached(priority: foreground ? .userInitiated : .medium) { operation() }.value
+        await release(foreground: foreground)
+        return result
+    }
+
+    private func acquire(foreground: Bool) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if canRun(foreground: foreground) {
+                    running += 1
+                    if !foreground { runningPrefetch += 1 }
+                    continuation.resume(returning: true)
+                } else {
+                    waiters.append(Waiter(id: id, foreground: foreground, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+    }
+
+    private func canRun(foreground: Bool) -> Bool {
+        running < 2 && (foreground || (runningPrefetch == 0 && !waiters.contains { $0.foreground }))
+    }
+
+    private func cancel(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume(returning: false)
+        promote()
+    }
+
+    private func release(foreground: Bool) {
+        running -= 1
+        if !foreground { runningPrefetch -= 1 }
+        promote()
+    }
+
+    private func promote() {
+        while running < 2 {
+            let index = waiters.firstIndex { $0.foreground }
+                ?? (runningPrefetch == 0 ? waiters.firstIndex { !$0.foreground } : nil)
+            guard let index else { return }
+            let waiter = waiters.remove(at: index)
+            running += 1
+            if !waiter.foreground { runningPrefetch += 1 }
+            waiter.continuation.resume(returning: true)
+        }
+    }
+}
+
+/// Brightness and warmth of the page pictures (Page Adjustments): a colour multiply to dim and warm or cool, a lift to
+/// brighten. Only the picture is tinted, never the reader's controls, and nothing is added at the defaults.
+struct MangaPageTint: ViewModifier {
+    @State private var store = MangaStore.shared
+    func body(content: Content) -> some View {
+        let brightness = store.pageBrightness, warmth = min(1, max(-1, store.pageWarmth))
+        if abs(brightness - 1) < 0.001, abs(warmth) < 0.001 {
+            content
+        } else {
+            // Warm takes blue down, cool takes red down; a multiply can only darken, so brighter is a lift.
+            let dim = min(1, brightness), lift = max(0, brightness - 1) * 0.3
+            let red = dim * (1 - 0.18 * max(0, -warmth)), green = dim * (1 - 0.05 * abs(warmth)), blue = dim * (1 - 0.25 * max(0, warmth))
+            content.colorMultiply(Color(red: red, green: green, blue: blue)).brightness(lift)
+        }
+    }
 }
 
 /// Reads a comic full screen: vertical scroll (webtoons) or one page at a time in either direction.
@@ -165,6 +412,8 @@ struct MangaReaderView: View {
     @State private var model: MangaReaderModel
     @State private var chrome = true
     @State private var showsChapters = false
+    /// A chapter has been opening for over a second while another is on screen.
+    @State private var slowOpen = false
     @Environment(\.dismiss) private var dismiss
     #if os(macOS)
     @Environment(Store.self) private var store
@@ -180,7 +429,23 @@ struct MangaReaderView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if !model.loaded.isEmpty {
-                pages
+                // Covered while a chapter that didn't open says so; on Apple TV the remote reaches its buttons.
+                pages.disabled(model.failure != nil)
+                // Opening another chapter while one is on screen: a slow open shows it's on its way (with the wait a site
+                // asked for), and a failed one says why, rather than the reader doing nothing (#1726).
+                if let failure = model.failure {
+                    Color.black.ignoresSafeArea()
+                    ErrorState(title: L10n.text("Unable to Load"), message: failure, details: "",
+                               retry: { Task { await model.retryOpen() } },
+                               goBack: { model.dismissFailure() }, backTitle: L10n.text("Cancel"))
+                        .padding().environment(\.colorScheme, .dark)
+                } else if slowOpen, model.opening {
+                    Color.black.ignoresSafeArea()
+                    VStack(spacing: 16) {
+                        ProgressView().tint(.white).appControlSize(.large)
+                        MangaWaitNote().padding(.horizontal, 32)
+                    }
+                }
             } else if let failure = model.failure {
                 ErrorState(title: L10n.text("Unable to Load"), message: failure, details: "",
                            retry: { Task { await model.open(model.position.chapter, page: model.position.page) } },
@@ -192,9 +457,19 @@ struct MangaReaderView: View {
                     MangaWaitNote().padding(.horizontal, 32)
                 }
             }
+            #if !os(tvOS)
+            // Upscale Pages' model: its download, a failure with Try Again, and a moment's word once it's here.
+            MangaUpscaleModelBanner()
+                .padding(.bottom, chrome ? 112 : 24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .animation(.smooth(duration: 0.2), value: chrome)
+            #endif
             MangaReaderChrome(model: model, visible: chrome, showsChapters: $showsChapters, close: close)
         }
         .environment(\.colorScheme, .dark)
+        #if DEBUG && os(iOS)
+        .modifier(MangaQASideways())
+        #endif
         #if os(iOS)
         .statusBarHidden(!chrome)
         .persistentSystemOverlays(chrome ? .automatic : .hidden)
@@ -202,10 +477,13 @@ struct MangaReaderView: View {
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
         #endif
         #if os(macOS)
-        .toolbar(.hidden, for: .windowToolbar)
+        // Now Playing 的音量與關閉是掛在視窗標題列的附件上，toolbar 被藏掉時附件也跟著看不到。
+        // 音樂蓋住視窗時保留 toolbar，不必先按 esc 關掉閱讀器才看得到那組控制項。
+        .toolbar(store.music.presentsPlayer ? .automatic : .hidden, for: .windowToolbar)
         .navigationBarBackButtonHidden()
         .onAppear { store.hidesSidebar = true }
-        .onDisappear { store.hidesSidebar = false }
+        .onDisappear { store.hidesSidebar = false; store.readerChromeVisible = true }
+        .onChange(of: chrome, initial: true) { _, shown in store.readerChromeVisible = shown }
         #endif
         #if os(tvOS)
         .onExitCommand { if chrome { close() } else { withAnimation { chrome = true } } }
@@ -221,7 +499,12 @@ struct MangaReaderView: View {
             #endif
             withAnimation(.smooth) { chrome = false }
         }
-        .onDisappear { model.save(force: true) }
+        .task(id: model.opening) {
+            guard model.opening else { slowOpen = false; return }
+            try? await Task.sleep(for: .seconds(1))
+            if !Task.isCancelled { slowOpen = model.opening }
+        }
+        .onDisappear { model.cancelPrefetch(); model.save(force: true) }
         .environment(\.mangaToggleChrome, MangaChromeToggle { withAnimation(.smooth(duration: 0.2)) { chrome.toggle() } })
     }
 
@@ -253,27 +536,42 @@ struct MangaPageImage: View {
     let pixelWidth: CGFloat
     /// A page of the paged reader: it fills the screen, and is kept decoded for turning back to it.
     var fitsScreen = false
+    /// The half of a spread split for a portrait screen, or the whole page.
+    var part: MangaPiece.Part = .whole
     /// Where in its frame the page sits: facing pages meet in the middle.
     var alignment: Alignment = .center
     @State private var image: CGImage?
+    /// Upscale Pages: a change shows the page again with the new choice.
+    @StoredSetting(MangaPageUpscaling.key) private var upscaling = MangaPageUpscaling.off.rawValue
 
-    init(model: MangaReaderModel, chapter: Int, index: Int, url: String, pixelWidth: CGFloat, fitsScreen: Bool = false, alignment: Alignment = .center) {
+    init(model: MangaReaderModel, chapter: Int, index: Int, url: String, pixelWidth: CGFloat, part: MangaPiece.Part = .whole,
+         fitsScreen: Bool = false, alignment: Alignment = .center) {
         self.model = model; self.chapter = chapter; self.index = index; self.url = url; self.pixelWidth = pixelWidth
-        self.fitsScreen = fitsScreen; self.alignment = alignment
+        self.part = part; self.fitsScreen = fitsScreen; self.alignment = alignment
         // A page decoded ahead shows at once: a new page used to flash its placeholder first (#1280).
-        _image = State(initialValue: fitsScreen ? model.decodedPage(url, width: pixelWidth) : nil)
+        _image = State(initialValue: fitsScreen ? model.decodedPage(url, width: pixelWidth, part: part, trim: MangaStore.shared.trimsMargins) : nil)
+    }
+    private var trim: Bool { MangaStore.shared.trimsMargins }
+    /// The placeholder's shape: the page's as last shown, or half of it for half a spread.
+    private var placeholderAspect: CGFloat {
+        part == .whole ? model.aspects[url] ?? 0.7 : model.shapes[url].map { $0 / 2 } ?? 0.7
     }
     @State private var failure: String?
     @State private var attempt = 0
+    private var upscaleModelsReady: Bool {
+        guard let upscaler = MangaPageUpscaling(rawValue: upscaling)?.upscaler else { return false }
+        return AIUpscaleModels.shared.state(of: upscaler.models(for: .pages)) == .ready
+    }
 
     var body: some View {
         Group {
             if let image {
                 Image(decorative: image, scale: 1).resizable().interpolation(.high)
                     .aspectRatio(CGFloat(image.width) / CGFloat(max(image.height, 1)), contentMode: .fit)
+                    .modifier(MangaPageTint())
             } else {
                 Color.white.opacity(0.04)
-                    .aspectRatio(model.aspects[url] ?? 0.7, contentMode: .fit)
+                    .aspectRatio(placeholderAspect, contentMode: .fit)
                     .overlay {
                         VStack(spacing: 12) {
                             Text("\(index + 1)").font(.system(size: 34, weight: .bold, design: .rounded)).foregroundStyle(.white.opacity(0.25))
@@ -286,22 +584,41 @@ struct MangaPageImage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: fitsScreen ? .infinity : nil, alignment: alignment)
-        .task(id: "\(url)#\(attempt)#\(Int(pixelWidth))") { await load() }
+        // Once Upscale Pages' model is here (after a Try Again, say), the page goes through it.
+        .task(id: "\(url)#\(attempt)#\(Int(pixelWidth))#\(part.rawValue)#\(trim)#\(upscaling)#\(upscaleModelsReady)") { await load() }
+    }
+
+    /// A page smaller than it shows, upscaled with the reader's choice (Upscale Pages): shown as it is first, then sharp.
+    private func upscale(_ shown: CGImage, width: CGFloat, part: MangaPiece.Part, trim: Bool) async {
+        guard let better = await MangaPageEnhancer.shared.enhance(shown, width: width), !Task.isCancelled else { return }
+        if fitsScreen { model.keepDecoded(better, url: url, chapter: chapter, page: index, width: width, part: part, trim: trim) }
+        image = better
     }
 
     private func load() async {
         guard pixelWidth > 0 else { return }
-        if fitsScreen, let decoded = model.decodedPage(url, width: pixelWidth) { image = decoded; return }
+        let width = pixelWidth, part = part, trim = trim, key = model.renderKey(url)
+        if fitsScreen, let decoded = model.decodedPage(url, width: width, part: part, trim: trim) {
+            image = decoded
+            // Turned to while it was still being upscaled ahead: it waits for that run (`enhance` shares it).
+            await upscale(decoded, width: width, part: part, trim: trim)
+            return
+        }
         do {
-            let data = try await MangaImages.shared.data(source: model.comic.sourceKey, url: url, kind: .page, comic: model.comic.id, chapter: model.chapterID(chapter))
-            let width = pixelWidth
-            let decoded = await Task.detached(priority: .userInitiated) { MangaImages.bitmap(data, width: width) }.value
+            let data = try await model.pageData(url, chapter: chapter)
+            let page = await MangaDecodeGate.shared.decode(foreground: true) {
+                MangaPageRender.page(data, width: width, part: part, trim: trim, key: key)
+            }
             guard !Task.isCancelled else { return }
-            if let decoded {
-                model.aspects[url] = CGFloat(decoded.width) / CGFloat(max(decoded.height, 1))
-                if fitsScreen { model.keepDecoded(decoded, url: url, width: pixelWidth) }
-                image = decoded
-            } else { failure = L10n.text("This page could not be shown.") }
+            if let page {
+                model.shown(page, url: url, part: part)
+                if fitsScreen { model.keepDecoded(page.image, url: url, chapter: chapter, page: index, width: width, part: part, trim: trim) }
+                image = page.image
+                await upscale(page.image, width: width, part: part, trim: trim)
+            } else {
+                failure = L10n.text("This page could not be shown.")
+                MangaImageFailures.shared.decodeFailed(source: model.comic.sourceKey, url: url)
+            }
         } catch is CancellationError {
         } catch {
             if !Task.isCancelled { failure = error.mangaMessage }
@@ -323,6 +640,7 @@ private struct MangaPagePlace: View {
 /// Pages one under another, read on into the next chapter; pinch or double-tap to zoom.
 struct MangaVerticalReader: View {
     let model: MangaReaderModel
+    @State private var store = MangaStore.shared
     @State private var zoom: CGFloat = 1
     @State private var pinch: CGFloat = 1
     #if os(iOS)
@@ -342,7 +660,7 @@ struct MangaVerticalReader: View {
             MangaPinchZoom(controller: zoomer) {
                 column(proxy.size, top: top)
                     .onTapGesture(count: 2, coordinateSpace: .local) { zoomer.toggle(at: $0) }
-                    .onTapGesture { toggleChrome?() }
+                    .onTapGesture(coordinateSpace: .global) { tapped($0, in: proxy) }
                     .environment(\.colorScheme, .dark)
             }
             #else
@@ -351,12 +669,39 @@ struct MangaVerticalReader: View {
                 .simultaneousGesture(MagnifyGesture()
                     .onChanged { value in pinch = value.magnification }
                     .onEnded { value in zoom = min(4, max(1, zoom * value.magnification)); pinch = 1 })
-                .onTapGesture(count: 2) { withAnimation(.smooth) { zoom = zoom > 1 ? 1 : 2 } }
-                .onTapGesture { toggleChrome?() }
+                .onTapGesture(count: 2) { withAnimation(.smooth) { zoom = zoom > 1 ? 1 : MangaStore.shared.doubleTapZoom(builtIn: 2) } }
+                .onTapGesture(coordinateSpace: .global) { tapped($0, in: proxy) }
                 #endif
             #endif
         }
         .ignoresSafeArea()
+        }
+    }
+
+    /// A tap in the vertical reader's top third goes up a page, the bottom third down a page, and the middle
+    /// shows the controls (#4097). The paged reader already turns on side taps; the vertical one only scrolled.
+    private func tapped(_ point: CGPoint, in proxy: GeometryProxy) {
+        // Judged in global coordinates: .local on the scrolling column reports where in the content the tap
+        // fell, so once the reader had scrolled a screen every tap landed in the bottom third and turned
+        // down a page wherever it fell (#4886). The double-tap above keeps .local; zoom wants content points.
+        let down = (point.y - proxy.frame(in: .global).minY) / max(proxy.size.height, 1)
+        if down < 1 / 3 { turn(-1) }
+        else if down > 2 / 3 { turn(1) }
+        else { toggleChrome?() }
+    }
+
+    /// Scrolls one page up (`-1`) or down (`1`), using the same target the slider and chapter jumps use so the
+    /// position is saved and prefetching follows. At a chapter's edge, opens the chapter beside it.
+    private func turn(_ direction: Int) {
+        let pages = model.currentPages
+        guard !pages.isEmpty else { return }
+        let next = model.position.page + direction
+        if next < 0 {
+            if model.hasPrevious { Task { await model.open(model.position.chapter - 1, page: -1) } }
+        } else if next >= pages.count {
+            if model.hasNext { Task { await model.open(model.position.chapter + 1) } }
+        } else {
+            model.target = .init(chapter: model.position.chapter, page: next)
         }
     }
 
@@ -407,7 +752,36 @@ struct MangaVerticalReader: View {
                 }
                 #endif
             }
+            .task(id: "\(model.autoAdvance)-\(store.autoAdvancePagesPerMinute)") {
+                guard model.autoAdvance else { return }
+                while !Task.isCancelled, model.autoAdvance {
+                    var next = nextPage(after: model.position)
+                    if next == nil {
+                        await model.loadNext()
+                        next = nextPage(after: model.position)
+                    }
+                    if let next {
+                        let duration = 60 / store.autoAdvancePagesPerMinute
+                        withAnimation(.linear(duration: duration)) { reader.scrollTo(next, anchor: .top) }
+                        do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+                    } else if !model.loadingNext {
+                        model.autoAdvance = false
+                        return
+                    } else {
+                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    }
+                }
+            }
         }
+    }
+
+    private func nextPage(after position: MangaReaderModel.Position) -> MangaReaderModel.Position? {
+        guard let chapter = model.loaded.first(where: { $0.index == position.chapter }) else { return nil }
+        if position.page + 1 < chapter.pages.count {
+            return .init(chapter: position.chapter, page: position.page + 1)
+        }
+        return model.loaded.first(where: { $0.index > position.chapter && !$0.pages.isEmpty })
+            .map { .init(chapter: $0.index, page: 0) }
     }
 }
 
@@ -433,78 +807,103 @@ private struct MangaChapterEnd: View {
 
 // MARK: - Paged
 
-/// One page at a time, or two side by side in a landscape view (#1437, #1216). Taps on the sides turn pages (the leading
-/// side goes back, mirrored for right-to-left), the middle shows the controls; the remote's arrows and the keyboard's turn
-/// them too.
+/// One page at a time, or two side by side in a landscape view (#1437, #1216); on a portrait screen a double-page spread
+/// shows as its two halves in turn. Taps on the sides turn pages (the leading side goes back, mirrored for right-to-left),
+/// the middle shows the controls; the remote's arrows and the keyboard's turn them too.
 struct MangaPagedReader: View {
     let model: MangaReaderModel
+    @State private var store = MangaStore.shared
     @Environment(\.displayScale) private var scale
     @Environment(\.mangaToggleChrome) private var toggleChrome
-    /// The first page of what is on screen; the chapter's page count for its end.
-    @State private var page = 0
+    /// The piece turned to, a piece past the last page for the chapter's end; the screen showing it is on screen. Kept as
+    /// it is when the layout changes (the device turns, a page turns out to be a spread), so the screen that shows it
+    /// then is the one with that page: the page opened stays on screen, rather than the first of a pair it was put in
+    /// before the pages' shapes were known.
+    @State private var piece: MangaPiece
     #if os(tvOS)
     @FocusState private var focused: Bool
     #endif
 
     init(model: MangaReaderModel) {
         self.model = model
-        _page = State(initialValue: model.position.page)
+        _piece = State(initialValue: MangaPiece(model.position.page))
     }
 
     private var rtl: Bool { model.mode == .rightToLeft }
     private var count: Int { model.currentPages.count }
+    private var end: MangaPiece { MangaPiece(count) }
+    private var splits: Bool { MangaStore.shared.splitsSpreads }
+    private var coverAlone: Bool { MangaStore.shared.coverAlone }
 
-    /// What shows at a time, in reading order: facing pages in a landscape view, else each page alone.
-    private func spreads(twoUp: Bool) -> [[Int]] {
+    /// What shows at a time, in reading order: facing pages in a landscape view, else each page alone, a spread as its
+    /// two halves when splitting.
+    private func screens(twoUp: Bool, split: Bool) -> [[MangaPiece]] {
         let pages = model.currentPages
-        guard twoUp else { return pages.indices.map { [$0] } }
-        return MangaSpreads.spreads(count: pages.count) { MangaSpreads.isWide(aspect: model.aspects[pages[$0]].map(Double.init)) }
+        return MangaSpreads.screens(count: pages.count, twoUp: twoUp, split: split, rightToLeft: rtl, coverAlone: coverAlone) {
+            model.shapes[pages[$0]].map(Double.init)
+        }
     }
 
-    /// The first page of the spread holding `page`; the end stays the end.
-    private func start(_ page: Int, _ spreads: [[Int]]) -> Int {
-        page < count ? spreads.first { $0.contains(page) }?.first ?? page : count
+    /// The first piece of the screen showing `piece`; the end stays the end.
+    private func start(_ piece: MangaPiece, _ screens: [[MangaPiece]], last: Bool = false) -> MangaPiece {
+        guard piece.page < count else { return end }
+        return MangaSpreads.screen(showing: piece, in: screens, last: last).map { screens[$0][0] } ?? piece
+    }
+
+    /// Where `piece`'s screen is in `screens`; `screens.count` at the end.
+    private func index(_ piece: MangaPiece, _ screens: [[MangaPiece]]) -> Int {
+        piece.page < count ? MangaSpreads.screen(showing: piece, in: screens) ?? 0 : screens.count
     }
 
     var body: some View {
         GeometryReader { proxy in
-            let twoUp = MangaSpreads.fitsTwo(width: proxy.size.width, height: proxy.size.height)
-            let spreads = spreads(twoUp: twoUp)
+            // Two pages in a landscape view unless the viewer turned them off (#3844); one at a time there, a spread fits
+            // whole, so only a portrait view splits it.
+            let landscape = MangaSpreads.fitsTwo(width: proxy.size.width, height: proxy.size.height)
+            let twoUp = MangaStore.shared.pagesSideBySide && landscape, split = splits && !landscape
+            let screens = screens(twoUp: twoUp, split: split)
             // Decoded for zooming in: as wide as the screen's longer side, or half of it for each of two pages.
             let pixelWidth = min(max(proxy.size.width / (twoUp ? 2 : 1), proxy.size.height) * scale, 3000)
+            let at = index(piece, screens)
             Group {
                 #if os(iOS)
-                TabView(selection: $page) {
-                    ForEach(spreads, id: \.self) { spread in
+                // Only a turn changes `piece`: the TabView sets its selection again as it is built.
+                TabView(selection: Binding(get: { start(piece, screens) }, set: { if $0 != start(piece, screens) { piece = $0 } })) {
+                    ForEach(screens, id: \.self) { screen in
                         // The page takes its own taps: a SwiftUI overlay over it would swallow the pinch.
-                        MangaZoomablePage(tapped: { tapped($0, spreads) }) { spreadView(spread, pixelWidth: pixelWidth) }
-                            .tag(spread[0])
+                        MangaZoomablePage(tapped: { tapped($0, screens) }) { screenView(screen, pixelWidth: pixelWidth) }
+                            .tag(screen[0])
                     }
                     MangaPagedEnd(model: model)
-                        .overlay { tapZones(proxy.size, spreads).environment(\.layoutDirection, .leftToRight) }
-                        .tag(count)
+                        .overlay { tapZones(proxy.size, screens).environment(\.layoutDirection, .leftToRight) }
+                        .tag(end)
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .environment(\.layoutDirection, rtl ? .rightToLeft : .leftToRight)
+                // A paged TabView whose pages change under it goes back to its first page. Built again for the new
+                // pages instead, it opens on the one it is given: as pages turn out to be spreads, the reader stays put.
+                // Kept instead (#6420 tried), it reloads the page on screen with a half-second crossfade that dims it.
+                // The rebuild costs no blank frame now that a page lays out with its cell (MangaPageScrollView).
+                .id(screens)
                 #else
                 ZStack {
-                    if page < count, let spread = spreads.first(where: { $0.contains(page) }) {
-                        spreadView(spread, pixelWidth: pixelWidth)
-                            .id("\(model.position.chapter)-\(spread)")
+                    if at < screens.count {
+                        screenView(screens[at], pixelWidth: pixelWidth)
+                            .id("\(model.position.chapter)-\(screens[at].map { "\($0.page)\($0.part)" })")
                             .transition(.opacity)
                     } else { MangaPagedEnd(model: model) }
                     // The next pages decode out of sight, so turning shows them at once.
-                    if let next = spreads.first(where: { $0[0] > page }) {
-                        spreadView(next, pixelWidth: pixelWidth)
+                    if at + 1 < screens.count {
+                        screenView(screens[at + 1], pixelWidth: pixelWidth)
                             .opacity(0).allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
                 #if os(macOS)
-                .overlay { tapZones(proxy.size, spreads) }
+                .overlay { tapZones(proxy.size, screens) }
                 .focusable().focusEffectDisabled()
-                .onKeyPress(.leftArrow) { turn(rtl ? 1 : -1, spreads); return .handled }
-                .onKeyPress(.rightArrow) { turn(rtl ? -1 : 1, spreads); return .handled }
-                .onKeyPress(.space) { turn(1, spreads); return .handled }
+                .onKeyPress(.leftArrow) { turn(rtl ? 1 : -1, screens); return .handled }
+                .onKeyPress(.rightArrow) { turn(rtl ? -1 : 1, screens); return .handled }
+                .onKeyPress(.space) { turn(1, screens); return .handled }
                 #else
                 .focusable().focused($focused)
                 .onAppear { focused = true }
@@ -512,8 +911,8 @@ struct MangaPagedReader: View {
                     // Left is the previous page and Right the next in every reading mode, as on any TV list: pages fade
                     // here rather than slide, and a remote's Left going forward in right-to-left comics read as backwards.
                     switch direction {
-                    case .left: turn(-1, spreads)
-                    case .right: turn(1, spreads)
+                    case .left: turn(-1, screens)
+                    case .right: turn(1, screens)
                     case .down: Task { if model.hasNext { await model.open(model.position.chapter + 1) } }
                     case .up: Task { if model.hasPrevious { await model.open(model.position.chapter - 1) } }
                     default: break
@@ -526,61 +925,89 @@ struct MangaPagedReader: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .onChange(of: pixelWidth, initial: true) { _, width in model.pagedWidth = width }
-            // A turn of the device pairs pages differently, or a page turned out to be a spread itself: the page on screen
-            // stays, in the spread that now holds it.
-            .onChange(of: spreads, initial: true) { _, spreads in
-                let first = start(page, spreads)
-                if first != page { page = first }
+            .onChange(of: split, initial: true) { _, split in model.pagedSplit = split }
+            .task(id: "\(model.autoAdvance)-\(store.autoAdvancePagesPerMinute)-\(model.position.chapter)-\(screens.count)") {
+                guard model.autoAdvance else { return }
+                while !Task.isCancelled, model.autoAdvance {
+                    let duration = 60 / store.autoAdvancePagesPerMinute
+                    do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+                    guard model.autoAdvance else { return }
+                    if piece.page >= count, !model.hasNext {
+                        model.autoAdvance = false
+                        return
+                    }
+                    let atLastPage = index(piece, screens) + 1 == screens.count
+                    turn(1, screens)
+                    if atLastPage, !model.hasNext {
+                        model.autoAdvance = false
+                        return
+                    }
+                }
             }
+            #if DEBUG
+            // `-qaMangaTurn <n>`: turns n screens on once the pages are in, `back<n>` back, for screenshots.
+            .task {
+                let value = UserDefaults.standard.string(forKey: "qaMangaTurn") ?? ""
+                let back = value.hasPrefix("back"), turns = Int(value.dropFirst(back ? 4 : 0)) ?? 0
+                guard turns > 0 else { return }
+                try? await Task.sleep(for: .seconds(4))
+                for _ in 0..<turns {
+                    turn(back ? -1 : 1, self.screens(twoUp: twoUp, split: split))
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+            #endif
             .onChange(of: model.target) { _, target in
                 guard let target else { return }
-                page = start(target.page, spreads)
+                // Back from the next chapter, a split last page opens on its second half.
+                piece = model.targetFromEnd ? start(MangaPiece(target.page), screens, last: true) : MangaPiece(target.page)
+                model.targetFromEnd = false
                 model.target = nil
             }
         }
         .ignoresSafeArea()
-        .onChange(of: page) { _, value in
-            if value < count { model.seen(.init(chapter: model.position.chapter, page: value)) }
+        .onChange(of: piece) { _, value in
+            // Both halves of a split page are that page: progress keeps the page, so any layout finds it again.
+            if value.page < count { model.seen(.init(chapter: model.position.chapter, page: value.page)) }
             else { model.markChapterRead(model.position.chapter); if model.hasNext { Task { await model.open(model.position.chapter + 1) } } }
         }
     }
 
-    /// One page filling the screen, or two facing pages meeting in the middle: in a right-to-left comic the first is on
-    /// the right. Laid out left to right whatever the reading direction, which the pages' order already says.
-    @ViewBuilder private func spreadView(_ spread: [Int], pixelWidth: CGFloat) -> some View {
+    /// One page or half a spread filling the screen, or two facing pages meeting in the middle: in a right-to-left comic
+    /// the first is on the right. Laid out left to right whatever the reading direction, which the pages' order already says.
+    @ViewBuilder private func screenView(_ screen: [MangaPiece], pixelWidth: CGFloat) -> some View {
         let pages = model.currentPages, chapter = model.position.chapter
-        if spread.count == 2, spread.allSatisfy({ $0 < pages.count }) {
-            let shown = rtl ? [spread[1], spread[0]] : spread
+        if screen.count == 2, screen.allSatisfy({ $0.page < pages.count }) {
+            let shown = rtl ? [screen[1].page, screen[0].page] : screen.map(\.page)
             HStack(spacing: 0) {
                 MangaPageImage(model: model, chapter: chapter, index: shown[0], url: pages[shown[0]], pixelWidth: pixelWidth, fitsScreen: true, alignment: .trailing)
                 MangaPageImage(model: model, chapter: chapter, index: shown[1], url: pages[shown[1]], pixelWidth: pixelWidth, fitsScreen: true, alignment: .leading)
             }
             .environment(\.layoutDirection, .leftToRight)
-        } else if let index = spread.first, index < pages.count {
-            MangaPageImage(model: model, chapter: chapter, index: index, url: pages[index], pixelWidth: pixelWidth, fitsScreen: true)
+        } else if let first = screen.first, first.page < pages.count {
+            MangaPageImage(model: model, chapter: chapter, index: first.page, url: pages[first.page], pixelWidth: pixelWidth, part: first.part, fitsScreen: true)
         }
     }
 
-    private func turn(_ step: Int, _ spreads: [[Int]]) {
-        let at = page < count ? spreads.firstIndex { $0.contains(page) } ?? 0 : spreads.count
-        let next = at + step
+    private func turn(_ step: Int, _ screens: [[MangaPiece]]) {
+        let next = index(piece, screens) + step
         if next < 0 {
             if model.hasPrevious { Task { await model.open(model.position.chapter - 1, page: -1) } }
             return
         }
-        guard next <= spreads.count else { return }
-        withAnimation(.smooth(duration: 0.18)) { page = next < spreads.count ? spreads[next][0] : count }
+        guard next <= screens.count else { return }
+        withAnimation(.smooth(duration: 0.18)) { piece = next < screens.count ? screens[next][0] : end }
     }
 
     #if !os(tvOS)
     /// A tap `across` the screen (0 left, 1 right): a third on each side turns the page; the middle shows the controls.
-    private func tapped(_ across: CGFloat, _ spreads: [[Int]]) {
-        if across < 0.3 { turn(rtl ? 1 : -1, spreads) } else if across > 0.7 { turn(rtl ? -1 : 1, spreads) } else { toggleChrome?() }
+    private func tapped(_ across: CGFloat, _ screens: [[MangaPiece]]) {
+        if across < 0.3 { turn(rtl ? 1 : -1, screens) } else if across > 0.7 { turn(rtl ? -1 : 1, screens) } else { toggleChrome?() }
     }
 
-    private func tapZones(_ size: CGSize, _ spreads: [[Int]]) -> some View {
+    private func tapZones(_ size: CGSize, _ screens: [[MangaPiece]]) -> some View {
         Color.clear.contentShape(Rectangle())
-            .onTapGesture(coordinateSpace: .local) { point in tapped(point.x / max(size.width, 1), spreads) }
+            .onTapGesture(coordinateSpace: .local) { point in tapped(point.x / max(size.width, 1), screens) }
     }
     #endif
 }
@@ -593,7 +1020,7 @@ private struct MangaPagedEnd: View {
             if model.hasNext {
                 Text(L10n.text("End of %@", model.title(model.position.chapter))).font(.footnote).foregroundStyle(.white.opacity(0.5))
                 Text(L10n.text("Next: %@", model.title(model.position.chapter + 1))).font(.title3.weight(.semibold))
-                ProgressView().tint(.white)
+                if model.opening { ProgressView().tint(.white) }
             } else {
                 Image(systemName: "checkmark.circle").font(.largeTitle).foregroundStyle(.white.opacity(0.6))
                 Text(model.single ? L10n.text("The End") : L10n.text("You're all caught up")).font(.title3.weight(.semibold))
@@ -614,7 +1041,7 @@ struct MangaZoomablePage<Content: View>: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(UIHostingController(rootView: content)) }
 
     func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
+        let scroll = MangaPageScrollView()
         scroll.minimumZoomScale = 1
         scroll.maximumZoomScale = 4
         scroll.bouncesZoom = true
@@ -627,6 +1054,7 @@ struct MangaZoomablePage<Content: View>: UIViewRepresentable {
         host.view.backgroundColor = .clear
         host.view.translatesAutoresizingMaskIntoConstraints = true
         scroll.addSubview(host.view)
+        scroll.page = host.view
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
@@ -642,9 +1070,7 @@ struct MangaZoomablePage<Content: View>: UIViewRepresentable {
     func updateUIView(_ scroll: UIScrollView, context: Context) {
         context.coordinator.host.rootView = content
         context.coordinator.tapped = tapped
-        DispatchQueue.main.async {
-            if scroll.zoomScale == 1 { context.coordinator.host.view.frame = scroll.bounds; scroll.contentSize = scroll.bounds.size }
-        }
+        scroll.setNeedsLayout()
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
@@ -660,10 +1086,27 @@ struct MangaZoomablePage<Content: View>: UIViewRepresentable {
             guard let scroll = gesture.view as? UIScrollView else { return }
             if scroll.zoomScale > 1 { scroll.setZoomScale(1, animated: true); return }
             let point = gesture.location(in: host.view)
-            let size = CGSize(width: scroll.bounds.width / 2.5, height: scroll.bounds.height / 2.5)
+            let factor = MangaStore.shared.doubleTapZoom(builtIn: 2.5)
+            let size = CGSize(width: scroll.bounds.width / factor, height: scroll.bounds.height / factor)
             scroll.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height), animated: true)
         }
     }
+}
+
+/// A paged reader page's scroll view: unzoomed, the page fills it in the same layout pass the cell gets its size in, so
+/// a page turned to is drawn in its first frame rather than one run loop later (a blank frame on every turn, #6367).
+final class MangaPageScrollView: UIScrollView {
+    weak var page: UIView?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let page, zoomScale == 1, !isZooming, page.frame != bounds.size.rect else { return }
+        page.frame = bounds.size.rect
+        contentSize = bounds.size
+    }
+}
+
+private extension CGSize {
+    var rect: CGRect { CGRect(origin: .zero, size: self) }
 }
 
 /// Lets SwiftUI taps reach the vertical reader's zoom.
@@ -826,7 +1269,8 @@ final class MangaZoomView: UIView, UIGestureRecognizerDelegate {
     func toggleZoom(at point: CGPoint) {
         if scale > 1.01 { zoom(to: 1, offset: .zero); return }
         let location = centred(point)
-        zoom(to: 2.5, offset: anchored(location, at: location, scale: 2.5))
+        let factor = MangaStore.shared.doubleTapZoom(builtIn: 2.5)
+        zoom(to: factor, offset: anchored(location, at: location, scale: factor))
     }
 
     private func zoom(to newScale: CGFloat, offset newOffset: CGPoint) {
@@ -860,6 +1304,9 @@ private struct MangaReaderChrome: View {
     let visible: Bool
     @Binding var showsChapters: Bool
     let close: () -> Void
+    #if !os(tvOS)
+    @State private var adjustingPage = false
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
@@ -868,11 +1315,11 @@ private struct MangaReaderChrome: View {
             bottom
         }
         .opacity(visible ? 1 : 0)
-        .allowsHitTesting(visible)
+        // 淡出時不關 hit testing：opacity 0 本來就不接收觸控，但在 iOS 17 上把整塊視圖設為不接收觸控
+        // 會關掉從其中按鈕開啟的選單，所以首次點右上方 icon 看似沒反應（播放器 #1449 的同一個問題）。
         .animation(.smooth(duration: 0.2), value: visible)
         #if os(macOS)
-        .ignoresSafeArea(.container, edges: .top)
-        .background { ReaderHidesWindowButtons() }
+        .modifier(ReaderBarsInTitleBar())
         #endif
     }
 
@@ -894,6 +1341,8 @@ private struct MangaReaderChrome: View {
             .layoutPriority(-1)
             Spacer(minLength: 0)
             #if !os(tvOS)
+            MangaReaderSpeedControl()
+                .buttonStyle(.plain).glassSurface(MangaReaderChrome.glass, in: Circle())
             Menu {
                 Picker(L10n.text("Reading Mode"), selection: Binding(get: { model.mode }, set: { mode in
                     let position = model.position
@@ -902,9 +1351,35 @@ private struct MangaReaderChrome: View {
                 })) {
                     ForEach(MangaReaderMode.allCases) { Label($0.title, systemImage: $0.symbol).tag($0) }
                 }
-            } label: { Image(systemName: model.mode.symbol).font(.headline).frame(width: 36, height: 36) }
+                Section {
+                    Toggle(L10n.text(model.mode.paged ? "Auto Turn Pages" : "Auto Scroll"),
+                           systemImage: model.autoAdvance ? "pause.fill" : "play.fill",
+                           isOn: Binding(get: { model.autoAdvance }, set: { model.autoAdvance = $0 }))
+                }
+                Section { MangaPageOptions(model: model) { adjustingPage = true } }
+                if !model.single { Section { MangaBookmarkToggle(model: model) } }
+                if MangaPageUpscaling.available {
+                    Menu { MangaPageUpscalingPicker().pickerStyle(.inline) } label: {
+                        Label(L10n.text("Upscale Pages"), systemImage: "wand.and.sparkles")
+                    }
+                }
+            // A fixed glyph opens the menu, not the mode's own arrow: the compact arrows read as download or eject, so viewers
+            // never found the switch (#3844). The menu holds the page layout switches too, and rectangle.split.2x1 and
+            // book.pages are two of them, so it wears the settings sliders. The current mode is the menu's checkmark;
+            // VoiceOver reads it as the button's value.
+            } label: { Image(systemName: "slider.horizontal.3").font(.headline).frame(width: 36, height: 36) }
             .menuStyle(.button).buttonStyle(.plain).glassSurface(MangaReaderChrome.glass, in: Circle())
             .accessibilityLabel(L10n.text("Reading Mode"))
+            .accessibilityValue(Text(model.mode.title))
+            .sheet(isPresented: $adjustingPage) { MangaPageAdjustments() }
+            #if DEBUG
+            // QA: -qaMangaAdjust 1 opens Page Adjustments once the reader is up.
+            .task {
+                guard UserDefaults.standard.bool(forKey: "qaMangaAdjust") else { return }
+                try? await Task.sleep(for: .seconds(1.5))
+                adjustingPage = true
+            }
+            #endif
             if !model.single {
                 Button { showsChapters = true } label: { Image(systemName: "list.bullet").font(.headline).frame(width: 36, height: 36) }
                     .buttonStyle(.plain).glassSurface(MangaReaderChrome.glass, in: Circle())
@@ -914,7 +1389,7 @@ private struct MangaReaderChrome: View {
         }
         #if os(macOS)
         // Up in the title bar, lined up with the bottom bar. Under the 52 pt title bar the top bar sat much further
-        // from the top edge than the bottom bar sits from the bottom.
+        // from the top edge than the bottom bar sits from the bottom. In full screen it stays below (`ReaderBarsInTitleBar`).
         .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 10)
         #else
         .padding(.horizontal, 16).padding(.vertical, 10)
@@ -923,13 +1398,19 @@ private struct MangaReaderChrome: View {
     }
 
     #if os(tvOS)
-    /// Apple TV has no slider and the remote turns the pages, so the bar only says where you are: a short track and the
-    /// page count in one pill, centred, like the TV app's scrubber.
+    /// The remote turns pages; the bar also has compact controls for automatic reading and its speed.
     private var bottom: some View {
         let count = max(model.currentPages.count, 1)
         let page = min(model.position.page + 1, count)
         let track: CGFloat = 420
         return HStack(spacing: 24) {
+            Button { model.autoAdvance.toggle() } label: {
+                Image(systemName: model.autoAdvance ? "pause.fill" : "play.fill")
+                    .font(.system(size: 24, weight: .semibold)).frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.text(model.autoAdvance ? "Pause Automatic Reading" : "Start Automatic Reading"))
+            MangaReaderSpeedControl()
             // Fills from the left in every reading mode, as progress bars do on the TV: filled from the right for
             // right-to-left comics, page 1 was a tick at the far end and read as the last page. The empty track stays dark
             // so it doesn't pass for filled over a white page.
@@ -943,8 +1424,7 @@ private struct MangaReaderChrome: View {
         .glassSurface(MangaReaderChrome.glass, in: Capsule())
         .frame(maxWidth: .infinity)
         .padding(.bottom, 40)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(page) / \(count)")
+        .accessibilityElement(children: .contain)
     }
     #else
     private var bottom: some View {
@@ -978,6 +1458,164 @@ private struct MangaReaderChrome: View {
     #endif
 }
 
+#if !os(tvOS)
+/// The readers' auto-advance speed, under the speedometer button: a small popover on an iPhone too, where a plain
+/// popover became a whole-screen sheet around one slider.
+struct ReadingSpeedPanel: View {
+    @Binding var pagesPerMinute: Double
+    let range: ClosedRange<Double>
+
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(L10n.text("Reading Speed")).font(.subheadline.weight(.semibold))
+                Spacer(minLength: 12)
+                Text(L10n.text("%lld pages per minute", Int64(pagesPerMinute)))
+                    .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            }
+            HStack(spacing: 12) {
+                Image(systemName: "tortoise.fill").foregroundStyle(.secondary)
+                Slider(value: $pagesPerMinute, in: range, step: 1)
+                    .accessibilityLabel(L10n.text("Reading Speed"))
+                Image(systemName: "hare.fill").foregroundStyle(.secondary)
+            }
+            .font(.footnote)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 16)
+        .frame(width: 300)
+        .animation(.snappy(duration: 0.2), value: pagesPerMinute)
+        .presentationCompactAdaptation(.popover)
+    }
+}
+#endif
+
+private struct MangaReaderSpeedControl: View {
+    @State private var store = MangaStore.shared
+    @State private var showsSpeed = false
+
+    var body: some View {
+        #if os(tvOS)
+        HStack(spacing: 8) {
+            Button { store.autoAdvancePagesPerMinute = max(2, store.autoAdvancePagesPerMinute - 1) } label: {
+                Image(systemName: "minus").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(L10n.text("Decrease Reading Speed"))
+            Text(L10n.text("%lld pages per minute", Int64(store.autoAdvancePagesPerMinute)))
+                .font(.system(size: 18, weight: .semibold, design: .rounded).monospacedDigit())
+                .fixedSize()
+            Button { store.autoAdvancePagesPerMinute = min(20, store.autoAdvancePagesPerMinute + 1) } label: {
+                Image(systemName: "plus").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel(L10n.text("Increase Reading Speed"))
+        }
+        #else
+        Button { showsSpeed = true } label: {
+            Image(systemName: "speedometer").font(.headline).frame(width: 36, height: 36)
+        }
+        .popover(isPresented: $showsSpeed, arrowEdge: .top) {
+            ReadingSpeedPanel(pagesPerMinute: $store.autoAdvancePagesPerMinute, range: 2...20)
+        }
+        .accessibilityLabel(L10n.text("Reading Speed"))
+        .accessibilityValue(L10n.text("%lld pages per minute", Int64(store.autoAdvancePagesPerMinute)))
+        #endif
+    }
+}
+
+/// How the reader lays pages out: the reading mode menu's switches.
+private struct MangaPageOptions: View {
+    let model: MangaReaderModel
+    /// Opens Page Adjustments.
+    let adjust: () -> Void
+    @State private var store = MangaStore.shared
+    var body: some View {
+        // Paged reading only: the vertical column keeps a spread whole across its width.
+        Toggle(L10n.text("Split Wide Pages"), systemImage: "rectangle.split.2x1", isOn: $store.splitsSpreads)
+            .disabled(!model.mode.paged)
+        // Facing pages in a landscape view (#3844), and whether the first page stands alone so the printed spreads pair.
+        Toggle(L10n.text("Two Pages in Landscape"), systemImage: "book.pages", isOn: $store.pagesSideBySide)
+            .disabled(!model.mode.paged)
+        Toggle(L10n.text("First Page Alone"), systemImage: "rectangle.portrait", isOn: $store.coverAlone)
+            .disabled(!model.mode.paged || !store.pagesSideBySide)
+        Toggle(L10n.text("Trim Margins"), systemImage: "crop", isOn: Binding(get: { store.trimsMargins }, set: { trim in
+            // Trimmed pages are shorter in the vertical column: stay on the same page.
+            let position = model.position
+            store.trimsMargins = trim
+            if !model.mode.paged { model.target = position }
+        }))
+        Button(L10n.text("Page Adjustments"), systemImage: "sun.max") { adjust() }
+    }
+}
+
+#if !os(tvOS)
+/// Page Adjustments: the pictures' brightness and warmth, the double-tap zoom and how many pages load ahead. A half
+/// sheet, so the page shows the change above it; Reset puts back what the reader does by default.
+private struct MangaPageAdjustments: View {
+    @State private var store = MangaStore.shared
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(L10n.text("Page Color")) {
+                    LabeledContent(L10n.text("Brightness")) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sun.min").foregroundStyle(.secondary)
+                            Slider(value: $store.pageBrightness, in: 0.5...2, step: 0.05)
+                            Image(systemName: "sun.max").foregroundStyle(.secondary)
+                        }
+                    }
+                    LabeledContent(L10n.text("Warmth")) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "snowflake").foregroundStyle(.secondary)
+                            Slider(value: $store.pageWarmth, in: -1...1, step: 0.05)
+                            Image(systemName: "flame").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section(L10n.text("Page Performance")) {
+                    LabeledContent(L10n.text("Double-Tap Zoom")) {
+                        HStack(spacing: 8) {
+                            Slider(value: $store.pageZoomFactor, in: 1.5...4, step: 0.1)
+                            Text(String(format: "%.1f\u{00D7}", store.pageZoomFactor)).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    Stepper(value: $store.prefetchAhead, in: 0...12) {
+                        LabeledContent(L10n.text("Preload Pages"),
+                                       value: store.prefetchAhead == 0 ? L10n.text("Automatic") : "\(store.prefetchAhead)")
+                    }
+                }
+                Section {
+                    Button(L10n.text("Reset")) { store.resetPageAdjustments() }
+                }
+            }
+            .navigationTitle(L10n.text("Page Adjustments"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() } } }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        #else
+        .frame(minWidth: 380, minHeight: 380)
+        #endif
+    }
+}
+#endif
+
+/// Bookmark Chapter (#3721): keeps the chapter being read on the comic's page, to come back to.
+private struct MangaBookmarkToggle: View {
+    let model: MangaReaderModel
+    @State private var store = MangaStore.shared
+    var body: some View {
+        let chapter = model.position.chapter
+        Toggle(L10n.text("Bookmark Chapter"), systemImage: "bookmark", isOn: Binding(
+            get: { store.isBookmarked(model.chapterID(chapter), of: model.comic) },
+            set: { _ in if model.chapters.indices.contains(chapter) { store.toggleBookmark(model.chapters[chapter], at: chapter, of: model.comic) } }))
+    }
+}
+
 /// The comic's chapters, the one being read marked and finished ones dimmed with a checkmark; picking one opens it.
 private struct MangaChapterPicker: View {
     let model: MangaReaderModel
@@ -998,6 +1636,8 @@ private struct MangaChapterPicker: View {
                             else if read { Image(systemName: "checkmark").font(.caption2).foregroundStyle(.secondary) }
                         }
                     }
+                    // The same long-press menu as on the comic's page (#3917).
+                    .contextMenu { menu(chapter, at: index, read: read) }
                     .id(index)
                 }
                 .onAppear { reader.scrollTo(model.position.chapter, anchor: .center) }
@@ -1013,25 +1653,75 @@ private struct MangaChapterPicker: View {
         #endif
         .presentationDetents([.medium, .large])
     }
+
+    /// Mark as Read or Unread, Mark as Read Up to Here and Bookmark Chapter, as the comic page's chapter menu has them.
+    @ViewBuilder private func menu(_ chapter: MangaChapter, at index: Int, read: Bool) -> some View {
+        Button(read ? L10n.text("Mark as Unread") : L10n.text("Mark as Read"),
+               systemImage: read ? "xmark.circle" : "checkmark.circle") {
+            store.toggleChapterRead(chapter, of: model.comic)
+        }
+        if index > 0 {
+            Button(L10n.text("Mark as Read Up to Here"), systemImage: "text.badge.checkmark") {
+                withAnimation(.smooth) { store.markChaptersRead(upTo: chapter, in: model.chapters, chapters: model.chapters, of: model.comic) }
+            }
+        }
+        let bookmarked = store.isBookmarked(chapter.id, of: model.comic)
+        Button(bookmarked ? L10n.text("Remove Bookmark") : L10n.text("Bookmark Chapter"), systemImage: bookmarked ? "bookmark.slash" : "bookmark") {
+            store.toggleBookmark(chapter, at: index, of: model.comic)
+        }
+    }
 }
 
 #if os(macOS)
-/// Hides the window's close, minimise and zoom buttons while a reader's controls are up, so its top bar can sit in the
-/// title bar lined up with the bottom bar: with the toolbar hidden, macOS fades them in when the pointer comes near, over
-/// the bar's close button. The reader's own close button, Esc and Command-W still close it; the buttons come back with it.
-/// Used by the manga and novel readers.
-struct ReaderHidesWindowButtons: NSViewRepresentable {
+/// Puts a reader's controls up in the window's title bar, lined up with the bottom bar, and hides the window's close,
+/// minimise and zoom buttons while they are up: with the toolbar hidden, macOS fades those in when the pointer comes near,
+/// over the bar's close button. The reader's own close button, Esc and Command-W still close it; the buttons come back
+/// with it. Not in full screen: there the strip at the top of the screen belongs to the menu bar and the title bar that
+/// drop down, a click on it never reaches the reader, and its close button did nothing (#5530). So in full screen the
+/// controls keep to the safe area, below that strip. Used by the manga and novel readers.
+struct ReaderBarsInTitleBar: ViewModifier {
+    @State private var fullScreen = false
+
+    func body(content: Content) -> some View {
+        content
+            .ignoresSafeArea(.container, edges: fullScreen ? [] : .top)
+            .background { ReaderWindowProbe(fullScreen: $fullScreen) }
+    }
+}
+
+private struct ReaderWindowProbe: NSViewRepresentable {
+    @Binding var fullScreen: Bool
+
     func makeNSView(context: Context) -> Probe { Probe() }
-    func updateNSView(_ probe: Probe, context: Context) {}
+    func updateNSView(_ probe: Probe, context: Context) {
+        probe.changed = { [binding = $fullScreen] value in if binding.wrappedValue != value { binding.wrappedValue = value } }
+    }
 
     final class Probe: NSView {
         private static let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        var changed: ((Bool) -> Void)?
+        private var watchers: [NSObjectProtocol] = []
+
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             super.viewWillMove(toWindow: newWindow)
             show(true, in: window)
             show(false, in: newWindow)
+            watchers.forEach(NotificationCenter.default.removeObserver)
+            watchers = []
+            guard let newWindow else { return }
+            // As the change starts, so the bar moves with the window and is never left under the strip.
+            for (name, value) in [(NSWindow.willEnterFullScreenNotification, true), (NSWindow.willExitFullScreenNotification, false)] {
+                watchers.append(NotificationCenter.default.addObserver(forName: name, object: newWindow, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.changed?(value) }
+                })
+            }
+            let now = newWindow.styleMask.contains(.fullScreen)
+            // After this pass: the view is being put in its window while SwiftUI updates.
+            DispatchQueue.main.async { [weak self] in self?.changed?(now) }
         }
+
         private func show(_ shown: Bool, in window: NSWindow?) {
             for kind in Self.kinds { window?.standardWindowButton(kind)?.isHidden = !shown }
         }

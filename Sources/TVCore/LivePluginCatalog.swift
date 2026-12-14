@@ -9,27 +9,82 @@ public enum LivePluginCatalog {
     static let homeArea = "\u{1}home"
 
     static func areas(_ plugin: String) async throws -> [LiveArea] {
-        var areas: [LiveArea] = []
-        if await LivePluginRuntime.shared.has(plugin, "getHomeFeed") { areas.append(LiveArea(id: homeArea, name: L10n.text("Recommended"))) }
+        let hasHome = await LivePluginRuntime.shared.has(plugin, "getHomeFeed")
         let reply = try await LivePluginRuntime.shared.call(plugin, "getCategories")
-        for group in reply.array ?? reply.object?["categories"]?.array ?? [] {
-            guard let group = group.object else { continue }
+        return parseAreas(reply, includesHome: hasHome)
+    }
+
+    /// The original flat category API, retained for existing callers.
+    static func parseAreas(_ reply: JSONValue, includesHome: Bool = false) -> [LiveArea] {
+        var areas: [LiveArea] = []
+        if includesHome { areas.append(LiveArea(id: homeArea, name: L10n.text("Recommended"))) }
+        for value in reply.array ?? reply.object?["categories"]?.array ?? [] {
+            guard let group = value.object else { continue }
             let parent = text(group["id"])
-            let subs = group["subList"]?.array ?? group["children"]?.array ?? []
-            if subs.isEmpty {
-                if let area = area(group, parent: "") { areas.append(area) }
+            let children = group["subList"]?.array ?? group["children"]?.array ?? []
+            if children.isEmpty {
+                if let leaf = area(group, parent: "") { areas.append(leaf) }
             } else {
-                // "全部" alone, or beside siblings, says nothing without its group's name.
                 let groupTitle = text(group["title"]).isEmpty ? text(group["name"]) : text(group["title"])
-                areas += subs.compactMap { $0.object.flatMap { area($0, parent: parent) } }.map { sub in
-                    let all = ["全部", "all", "全部直播"].contains(sub.name.lowercased())
-                    guard !groupTitle.isEmpty, subs.count == 1 || all else { return sub }
-                    return LiveArea(id: sub.id, name: subs.count == 1 ? groupTitle : groupTitle + " · " + sub.name)
+                areas += children.compactMap { $0.object.flatMap { area($0, parent: parent) } }.map { child in
+                    let isAll = ["全部", "all", "全部直播"].contains(child.name.lowercased())
+                    guard !groupTitle.isEmpty, children.count == 1 || isAll else { return child }
+                    return LiveArea(id: child.id, name: children.count == 1 ? groupTitle : groupTitle + " · " + child.name)
                 }
             }
         }
         var seen = Set<String>()
         return areas.filter { seen.insert($0.id).inserted }
+    }
+
+    static func areaGroups(_ plugin: String) async throws -> [LiveAreaGroup] {
+        let hasHome = await LivePluginRuntime.shared.has(plugin, "getHomeFeed")
+        let reply = try await LivePluginRuntime.shared.call(plugin, "getCategories")
+        return parseAreaGroups(reply, includesHome: hasHome)
+    }
+
+    /// Parse parent and child categories without flattening the hierarchy.
+    static func parseAreaGroups(_ reply: JSONValue, includesHome: Bool = false) -> [LiveAreaGroup] {
+        var result: [LiveAreaGroup] = []
+        if includesHome {
+            result.append(LiveAreaGroup(id: "home", name: L10n.text("Recommended"),
+                                        areas: [LiveArea(id: homeArea, name: L10n.text("Recommended"))], isHierarchical: false))
+        }
+        var seenAreas = Set<String>()
+        var groupIndices: [String: Int] = [:]
+        for value in reply.array ?? reply.object?["categories"]?.array ?? [] {
+            guard let group = value.object else { continue }
+            let parentID = text(group["id"])
+            let title = text(group["title"]).isEmpty ? text(group["name"]) : text(group["title"])
+            let children = group["subList"]?.array ?? group["children"]?.array ?? []
+            if children.isEmpty {
+                guard let leaf = area(group, parent: ""), seenAreas.insert(leaf.id).inserted else { continue }
+                let key = "flat:" + leaf.id
+                groupIndices[key] = result.count
+                result.append(LiveAreaGroup(id: key, name: leaf.name, areas: [leaf], isHierarchical: false))
+                continue
+            }
+
+            var childAreas: [LiveArea] = []
+            for child in children {
+                guard let object = child.object, let parsed = area(object, parent: parentID),
+                      seenAreas.insert(parsed.id).inserted else { continue }
+                childAreas.append(parsed)
+            }
+            guard !childAreas.isEmpty else { continue }
+            let identity = !parentID.isEmpty ? parentID : (!title.isEmpty ? title : childAreas.map(\.id).joined(separator: ","))
+            let key = "parent:" + identity
+            if let index = groupIndices[key] {
+                let previous = result[index]
+                result[index] = LiveAreaGroup(id: key, name: previous.name,
+                                              areas: previous.areas + childAreas, isHierarchical: true)
+            } else {
+                groupIndices[key] = result.count
+                result.append(LiveAreaGroup(id: key, name: title.isEmpty ? childAreas[0].name : title,
+                                            areas: childAreas, isHierarchical: true))
+            }
+        }
+        return result
     }
 
     private static func area(_ json: [String: JSONValue], parent: String) -> LiveArea? {
@@ -135,11 +190,7 @@ public enum LivePluginCatalog {
     /// The room's stream (the quality its address asks for, else the first, which plugins list best first).
     static func resolve(_ channel: Channel, platform: LivePlatform, room: String) async throws -> (channel: Channel, qualities: [StreamQuality], current: Int?) {
         guard let plugin = platform.plugin else { return (channel, [], nil) }
-        let query = URLComponents(url: channel.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        let user = query.first { $0.name == "u" }?.value ?? ""
-        let asked = query.first { $0.name == "q" }?.value.flatMap(Int.init)
-        var payload: [String: JSONValue] = ["roomId": .string(room)]
-        if !user.isEmpty { payload["userId"] = .string(user) }
+        let (payload, user, asked) = playbackRequest(channel, room: room)
         let reply = try await LivePluginRuntime.shared.call(plugin, "getPlayback", payload, timeout: 40)
         let options = options(reply)
         guard var chosen = options.first(where: { $0.id == asked && ($0.url != nil || $0.refreshes) }) ?? options.first(where: { $0.url != nil }) else {
@@ -177,6 +228,23 @@ public enum LivePluginCatalog {
         let name = channel.name.isEmpty ? platform.name : channel.name
         return (Channel(name: name, group: channel.group.isEmpty ? platform.name : channel.group, url: address, logo: channel.logo,
                         headers: chosen.flv || chosen.key != nil ? [:] : chosen.headers), qualities, chosen.id)
+    }
+
+    /// `getPlayback`'s payload for a room channel, with the user and quality its address carries.
+    private static func playbackRequest(_ channel: Channel, room: String) -> (payload: [String: JSONValue], user: String, asked: Int?) {
+        let query = URLComponents(url: channel.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let user = query.first { $0.name == "u" }?.value ?? ""
+        var payload: [String: JSONValue] = ["roomId": .string(room)]
+        if !user.isEmpty { payload["userId"] = .string(user) }
+        return (payload, user, query.first { $0.name == "q" }?.value.flatMap(Int.init))
+    }
+
+    /// Whether the plugin has a stream for the room now (`LiveCatalog.checkStream`): its `getPlayback`, without
+    /// opening any line. Throws what the plugin threw, or when it listed nothing playable.
+    static func checkStream(_ channel: Channel, platform: LivePlatform, room: String) async throws {
+        guard let plugin = platform.plugin else { return }
+        let reply = try await LivePluginRuntime.shared.call(plugin, "getPlayback", playbackRequest(channel, room: room).payload, timeout: 40)
+        guard !options(reply).isEmpty else { throw TVError.unsupported(L10n.text("This live room has no stream this device can play.")) }
     }
 
     /// One quality of one line from `getPlayback`, as the quality menu lists it.

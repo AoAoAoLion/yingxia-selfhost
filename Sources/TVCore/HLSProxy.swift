@@ -64,12 +64,34 @@ public actor HLSProxy {
         /// The stream's own start (the Mac plays every HLS stream through the proxy): up to 45 s in all, a second
         /// request for the first playlist after 10 s.
         case opening
+        /// iOS and tvOS use the proxy for ad filtering when the address actually serves HLS. A failed first request
+        /// returns to the native path within AVPlayer's usual opening window.
+        case adFiltering
         /// A retry after AVPlayer already gave up on the stream (it waited up to 20 s): up to 30 s in all, a second
         /// request after 8 s, and any failure of the first playlist is thrown, so the player reports the first
         /// failure and moves on to the next line.
         case retry
-        var budget: Duration { self == .opening ? .seconds(45) : .seconds(30) }
-        var hedge: Duration { self == .opening ? .seconds(10) : .seconds(8) }
+        /// Identify a replay response without delaying normal HLS playback or fetching its renditions.
+        case probe
+        /// A selected rendition timed out on the initial proxy. Warm up renditions with the original opening budget.
+        case retryRenditions
+        var budget: Duration {
+            switch self {
+            case .opening, .retryRenditions: .seconds(45)
+            case .adFiltering: .seconds(3)
+            case .probe: .seconds(18)
+            case .retry: .seconds(30)
+            }
+        }
+        var hedge: Duration {
+            switch self {
+            case .opening, .retryRenditions: .seconds(10)
+            case .adFiltering: .seconds(1)
+            case .probe: .seconds(6)
+            case .retry: .seconds(8)
+            }
+        }
+        var prefetchesRenditions: Bool { self == .retry || self == .retryRenditions }
     }
 
     public nonisolated let stats = Stats()
@@ -85,8 +107,11 @@ public actor HLSProxy {
     private var keys: [URL: String] = [:]
     private var base: URL?
     private var startup: CheckedContinuation<Void, Error>?
-    /// Playlists fetched before AVPlayer asked for them, each served once while fresh.
+    /// Startup responses and renewed playlists, each served once while fresh.
     private var prefetched: [String: (reply: Upstream, at: Date)] = [:]
+    private var opening: (deadline: ContinuousClock.Instant, patience: Patience)?
+    private var requestedPlaylists: Set<String> = []
+    private var openingRequests: [String: Task<Upstream, Error>] = [:]
     /// A fresh address of the stream, and the headers it is asked with, for a live playlist whose reload was refused.
     public typealias Renew = @Sendable () async -> (url: URL, headers: [String: String])?
     private var renew: Renew?
@@ -102,8 +127,15 @@ public actor HLSProxy {
     private var renewalFailed = false
     private var lastRenewal: ContinuousClock.Instant?
     private var cooldown = LiveHLSRenewal.cooldown
+    /// The names each live media playlist listed when AVPlayer last read it, by the playlist's key (#3783).
+    private var listed: [String: Set<String>] = [:]
+    /// Names that went out of every live playlist's window, oldest first. A live stream adds a name for each segment,
+    /// for hours: past `retiredLimit` of these, the oldest are forgotten. AVPlayer never asks again for a segment its
+    /// live playlist stopped listing that long ago; a VOD playlist's names are kept for as long as the stream plays.
+    private var retired: [String] = []
+    static let retiredLimit = 512
     static let playlistLimit = 16 << 20
-    /// How much of a segment is looked at before it is passed on: enough to find a picture put before it.
+    /// How far to look for MPEG-TS when a segment starts with an image.
     static let headLimit = 64 << 10
     #if DEBUG
     private var qaDropped = false
@@ -118,20 +150,26 @@ public actor HLSProxy {
     /// Renewals are at least `LiveHLSRenewal.cooldown` apart and at most `LiveHLSRenewal.limit`; nothing is polled.
     public func renewsLive(with renew: Renew?, cooldown: Duration = LiveHLSRenewal.cooldown) { self.renew = renew; self.cooldown = cooldown }
 
-    /// The loopback address of `url`'s playlist, once that playlist (and a master playlist's variants) is in: AVPlayer's
-    /// own wait for it starts only then.
+    /// The loopback address of `url`'s playlist once its first response is in. Normal startup lets AVPlayer select
+    /// its own renditions. Recovery warms them up before giving AVPlayer a stream it already timed out on.
     public func start(url: URL, patience: Patience = .opening) async throws -> URL {
-        try await bind()
+        do { try await bind() }
+        catch { stop(); throw error }
         let address = register(url, kind: .playlist)
         root = address.lastPathComponent
         let clock = ContinuousClock()
         let deadline = clock.now + patience.budget
+        opening = (deadline, patience)
         let started = clock.now
         do {
             let first = try await firstPlaylist(url, until: deadline, hedge: patience.hedge)
             guard (200..<300).contains(first.status) || patience == .opening else { throw Failure.status(first.status) }
+            if patience == .adFiltering, !Self.startsPlaylist(first.data), HLSSanitizer.text(first.data) == nil {
+                throw Failure.notPlaylist("non-HLS response")
+            }
+            if patience.prefetchesRenditions { await prefetchVariants(of: first, until: deadline) }
+            try Task.checkCancellation()
             prefetched[address.lastPathComponent] = (first, .now)
-            await prefetchVariants(of: first, until: deadline)
             let seconds = (clock.now - started).components.seconds
             if seconds > 15 { repaired("slow-playlist", host: url.host(), detail: "seconds=\(seconds)") }
         } catch {
@@ -140,7 +178,7 @@ public actor HLSProxy {
             if case .status(let code)? = error as? Failure { status = code }
             stats.failed(url.host(), status: status, message: error.localizedDescription, code: (error as? URLError)?.code.rawValue)
             // A stream that isn't a playlist plays without the proxy; a retry reports the stream's first failure.
-            if patience == .retry || error is Failure { stop(); throw error }
+            if patience != .opening || error is Failure { stop(); throw error }
             // AVPlayer hears of it at once, rather than after another wait for the same server.
             prefetched[address.lastPathComponent] = (Upstream(status: Self.gatewayStatus(for: error), data: Data(), url: url,
                                                               failure: error.localizedDescription, code: (error as? URLError)?.code.rawValue), .now)
@@ -199,7 +237,10 @@ public actor HLSProxy {
     }
     public func stop() {
         listener?.cancel(); listener = nil; routes.removeAll(); keys.removeAll(); prefetched.removeAll()
+        opening = nil; requestedPlaylists.removeAll()
+        openingRequests.values.forEach { $0.cancel() }; openingRequests.removeAll()
         windows.removeAll(); renewedKeys.removeAll(); renewing?.cancel(); renewing = nil; renew = nil
+        listed.removeAll(); retired.removeAll()
         startup?.resume(throwing: CancellationError()); startup = nil
     }
 
@@ -317,7 +358,7 @@ public actor HLSProxy {
 
     /// A playlist, whole: at most 16 MB, and given up on as soon as its first kilobyte is a stream instead of text.
     private func download(_ url: URL, timeout: TimeInterval) async throws -> Upstream {
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: HostRedirects.shared.rewrite(url), timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
         let (stream, reply) = try await URLSession.shared.bytes(for: request)
@@ -351,7 +392,7 @@ public actor HLSProxy {
         while true {
             attempt += 1
             do {
-                var request = URLRequest(url: url, timeoutInterval: 20)
+                var request = URLRequest(url: HostRedirects.shared.rewrite(url), timeoutInterval: 20)
                 headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
                 if let range { request.setValue(range, forHTTPHeaderField: "Range") }
                 let (stream, reply) = try await URLSession.shared.bytes(for: request)
@@ -368,8 +409,7 @@ public actor HLSProxy {
         }
     }
 
-    /// A master playlist's variants and renditions are what AVPlayer asks for next; fetched now, while it waits for
-    /// nothing, a slow server holds up only the start, and never past `deadline`.
+    /// On recovery, warm up the master playlist's first renditions before AVPlayer starts its own timeout.
     private func prefetchVariants(of master: Upstream, until deadline: ContinuousClock.Instant) async {
         guard (200..<300).contains(master.status), let text = HLSSanitizer.text(master.data) else { return }
         let playlist = HLSSanitizer.sanitize(text).text
@@ -421,16 +461,54 @@ public actor HLSProxy {
         let head = fields[0] == "HEAD"
         let range = text.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range: bytes=") }
             .map { String($0.drop { $0 != "=" }.dropFirst()) }
-        if let early = prefetched.removeValue(forKey: key), Date().timeIntervalSince(early.at) < 20 {
+        guard key.hasSuffix(".m3u8") else { await relay(connection, url: url, range: range, head: head); return }
+        if let early = prefetched[key], Date().timeIntervalSince(early.at) < 20 {
+            if !head { prefetched[key] = nil }
+            requestedPlaylists.insert(key)
             respond(connection, reply: early.reply, url: url, range: range, head: head, key: key); return
         }
-        guard key.hasSuffix(".m3u8") else { await relay(connection, url: url, range: range, head: head); return }
+        prefetched[key] = nil
         do {
-            var reply = try await fetchPlaylist(url)
+            var reply = try await requestedPlaylist(url, key: key, head: head)
+            guard routes[key] != nil else { connection.cancel(); return }
             if refused(reply, key: key), let renewed = await renewed(key) { reply = renewed }
             respond(connection, reply: reply, url: routes[key] ?? url, range: range, head: head, key: key)
         }
         catch { fail(connection, url: url, error) }
+    }
+
+    /// A selected rendition's first HEAD and GET share the startup download. A HEAD alone leaves the reply
+    /// available for the first GET, while a live playlist's later reloads use the ordinary request policy.
+    private func requestedPlaylist(_ url: URL, key: String, head: Bool) async throws -> Upstream {
+        if let pending = openingRequests[key] {
+            let reply = try await pending.value
+            if !head { prefetched[key] = nil }
+            return reply
+        }
+        guard requestedPlaylists.insert(key).inserted else {
+            return try await fetchPlaylist(url)
+        }
+        let task = Task {
+            defer { openingRequests[key] = nil }
+            let reply: Upstream
+            if let opening {
+                // On mobile AVPlayer's own wait starts after the root was fetched. A slow root must not take
+                // time away from the rendition AVPlayer chooses next.
+                let deadline = opening.patience == .adFiltering ? ContinuousClock.now + opening.patience.budget : opening.deadline
+                if opening.patience == .adFiltering || deadline - .now > .seconds(2) {
+                    reply = try await firstPlaylist(url, until: deadline, hedge: opening.patience.hedge)
+                } else {
+                    reply = try await fetchPlaylist(url)
+                }
+            } else {
+                reply = try await fetchPlaylist(url)
+            }
+            try Task.checkCancellation()
+            if head { prefetched[key] = (reply, .now) }
+            return reply
+        }
+        openingRequests[key] = task
+        return try await task.value
     }
 
     // MARK: Live renewal
@@ -554,7 +632,9 @@ public actor HLSProxy {
         if let playlistText = servedText(reply, quiet: false) {
             mime = "application/vnd.apple.mpegurl"
             if let key, renew != nil { noteWindow(key, playlistText, origin: reply.url) }
-            data = Data(rewrite(playlistText, origin: reply.url).utf8)
+            let rewritten = rewrite(playlistText, origin: reply.url)
+            data = Data(rewritten.text.utf8)
+            if let key { note(rewritten.names, listedBy: key, live: !rewritten.master && !playlistText.contains("#EXT-X-ENDLIST")) }
         } else {
             let cleaned = MediaPayload.transportStream(data)
             if cleaned.count != data.count { mime = "video/mp2t"; repaired("image-header", host: url.host(), detail: "bytes=\(data.count - cleaned.count)") }
@@ -583,8 +663,7 @@ public actor HLSProxy {
         return text
     }
 
-    /// A segment, passed on as it comes. Its first 64 KB are looked at first: a picture before the MPEG-TS is dropped
-    /// (and the length told AVPlayer shortened by as much), and a playlist under a segment's name is served as one.
+    /// A segment, passed on as it comes. Only an image prefix needs the full inspection window.
     private func relay(_ connection: NWConnection, url: URL, range: String?, head: Bool) async {
         // A segment's byte range (`#EXT-X-BYTERANGE`) is asked of the server: not the whole file each time.
         let forwarded = range == nil || range == "0-" ? nil : range.map { "bytes=" + $0 }
@@ -601,9 +680,11 @@ public actor HLSProxy {
         var first = Data()
         var ended = false
         do {
-            while first.count < Self.headLimit {
+            var prefixLimit = 1024
+            while first.count < prefixLimit {
                 guard let byte = try await iterator.next() else { ended = true; break }
                 first.append(byte)
+                if first.count == 12, MediaPayload.imagePrefixLimit(first) != nil { prefixLimit = Self.headLimit }
             }
         } catch { stream.task.cancel(); fail(connection, url: url, error); return }
         stats.received(first.count, from: host)
@@ -701,21 +782,45 @@ public actor HLSProxy {
         connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
     }
 
-    /// The playlist with every http(s) address in it pointing here.
-    private func rewrite(_ text: String, origin: URL) -> String {
+    /// The playlist with every http(s) address in it pointing here, and the names it gave them.
+    private func rewrite(_ text: String, origin: URL) -> (text: String, names: Set<String>, master: Bool) {
         let master = text.contains("#EXT-X-STREAM-INF")
-        return text.components(separatedBy: "\n").map { line in
+        var names = Set<String>(), lines: [String] = []
+        for line in text.components(separatedBy: "\n") {
             let value = line.trimmingCharacters(in: .whitespaces)
-            if value.isEmpty { return line }
+            if value.isEmpty { lines.append(line); continue }
             if !value.hasPrefix("#") {
-                guard let url = Self.web(value, origin: origin) else { return line }
-                return register(url, kind: master ? .playlist : .segment).absoluteString
+                guard let url = Self.web(value, origin: origin) else { lines.append(line); continue }
+                let address = register(url, kind: master ? .playlist : .segment)
+                names.insert(address.lastPathComponent); lines.append(address.absoluteString); continue
             }
-            guard let address = HLSSanitizer.attribute("URI", in: value), let url = Self.web(address, origin: origin) else { return line }
+            guard let address = HLSSanitizer.attribute("URI", in: value), let url = Self.web(address, origin: origin) else { lines.append(line); continue }
             let kind: Kind = value.hasPrefix("#EXT-X-MEDIA:") || value.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") ? .playlist : .segment
-            return value.replacingOccurrences(of: "URI=\"\(address)\"", with: "URI=\"\(register(url, kind: kind).absoluteString)\"")
-        }.joined(separator: "\n")
+            let local = register(url, kind: kind)
+            names.insert(local.lastPathComponent)
+            lines.append(value.replacingOccurrences(of: "URI=\"\(address)\"", with: "URI=\"\(local.absoluteString)\""))
+        }
+        return (lines.joined(separator: "\n"), names, master)
     }
+
+    /// Notes the names live media playlist `playlist` lists now. Those its window moved past, and no other playlist
+    /// lists, are retired; past `retiredLimit` retired names, the oldest are forgotten (#3783). Playlists' own names
+    /// are never forgotten.
+    private func note(_ names: Set<String>, listedBy playlist: String, live: Bool) {
+        guard live else { listed[playlist] = nil; return }
+        let gone = (listed[playlist] ?? []).subtracting(names)
+        listed[playlist] = names
+        func stillListed(_ name: String) -> Bool { listed.values.contains { $0.contains(name) } }
+        retired.append(contentsOf: gone.filter { !$0.hasSuffix(".m3u8") && !stillListed($0) }.sorted())
+        guard retired.count > Self.retiredLimit else { return }
+        let forgotten = Set(retired.prefix(retired.count - Self.retiredLimit)).filter { !stillListed($0) }
+        retired.removeFirst(retired.count - Self.retiredLimit)
+        guard !forgotten.isEmpty else { return }
+        for name in forgotten { routes[name] = nil; prefetched[name] = nil }
+        keys = keys.filter { !forgotten.contains($0.value) }
+    }
+    /// How many addresses the proxy knows by name, for tests.
+    var routeCount: Int { routes.count }
 
     /// An address of the playlist that this proxy fetches: http or https. A `data:` key or an `skd:` one stays as it is.
     private static func web(_ address: String, origin: URL) -> URL? {
@@ -760,7 +865,7 @@ public actor HLSProxy {
     /// What a body that should be text is, when its first bytes are a stream instead: nil for text.
     static func binary(_ data: Data) -> String? {
         let bytes = [UInt8](data.prefix(1024))
-        if bytes.count >= 377, bytes[0] == 0x47, bytes[188] == 0x47, bytes[376] == 0x47 { return "mpeg-ts" }
+        if PlaybackRescue.transportStream(bytes) { return "mpeg-ts" }
         if bytes.starts(with: Array("FLV".utf8)) { return "flv" }
         if bytes.count >= 8, Array(bytes[4..<8]) == Array("ftyp".utf8) { return "mp4" }
         if bytes.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return "matroska" }
@@ -776,13 +881,25 @@ public actor HLSProxy {
     /// that didn't come in 20 s (-12884), one AVPlayer can't read (-1002, -12642, -12645, -16170, -12646, -15517,
     /// -15519), a master playlist too slow before its long download timer (-16839), or an HTTP 400 for an address
     /// AVPlayer sent with a space or a Chinese character in it (-16845).
-    public static func recovers(_ error: Error?) -> Bool {
+    public static func recovers(_ error: Error?, onDemandPlaylist: Bool = false) -> Bool {
         let codes: Set<Int> = [-12884, -1002, -12642, -12645, -16170, -12646, -15517, -15519, -16839]
         var current = error as NSError?
         while let error = current {
             if ["CoreMediaErrorDomain", NSOSStatusErrorDomain].contains(error.domain), codes.contains(error.code) { return true }
+            // On a tvOS VOD startup failure (-12718), try fetching the playlist and resolving its
+            // redirects and segment addresses through the proxy before AVPlayer opens it again.
+            if onDemandPlaylist, error.domain == "CoreMediaErrorDomain", error.code == -12718 { return true }
             if error.domain == "CoreMediaErrorDomain", error.code == -16845, error.localizedDescription.contains("HTTP 400") { return true }
             if error.domain == NSURLErrorDomain, error.code == NSURLErrorUnsupportedURL { return true }
+            current = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    public static func playlistTimedOut(_ error: Error?) -> Bool {
+        var current = error as NSError?
+        while let error = current {
+            if ["CoreMediaErrorDomain", NSOSStatusErrorDomain].contains(error.domain), [-12884, -16839].contains(error.code) { return true }
             current = error.userInfo[NSUnderlyingErrorKey] as? NSError
         }
         return false

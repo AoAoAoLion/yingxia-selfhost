@@ -66,7 +66,9 @@ private func code(_ text: String) -> UInt32 { text.utf8.reduce(0) { $0 << 8 | UI
     info.videoCodec = code("hvc1"); info.dolbyVisionProfile = 8; info.bitrate = 25_200_000
     #expect(info.badges == ["HW", "DV P8", "H265", "4K", "24FPS", "25Mbps"])
     #expect(info.video == "Dolby Vision 8 (HEVC) · 3840×1600 · 23.98 fps")
-    // Profile 7 served as its HDR10 base.
+    // Profile 7 served as 8.1, or as its HDR10 base when converted.
+    info.droppedDolbyVisionProfile = 7
+    #expect(info.badges == ["HW", "DV P7→P8.1", "H265", "4K", "24FPS", "25Mbps"])
     info.dolbyVisionProfile = nil; info.droppedDolbyVisionProfile = 7; info.bitrate = 2_460_000
     #expect(info.badges == ["HW", "DV P7→HDR10", "H265", "4K", "24FPS", "2.5Mbps"])
     info.droppedDolbyVisionProfile = nil; info.bitrate = 850_000
@@ -96,4 +98,83 @@ private func code(_ text: String) -> UInt32 { text.utf8.reduce(0) { $0 << 8 | UI
     #expect(PlaybackInfo.dolbyVisionProfile(config: Data([1, 0, 0x0A, 0x35, 0x10])) == 5)
     #expect(PlaybackInfo.dolbyVisionProfile(config: Data([1, 0, 0x0E, 0x35, 0x10])) == 7)
     #expect(PlaybackInfo.dolbyVisionProfile(config: Data([1, 0])) == nil)
+}
+
+@Test func enhancementAndFileSizeTags() {
+    var info = PlaybackInfo()
+    info.videoCodec = code("avc1"); info.hardwareDecoding = true; info.width = 1280; info.height = 720; info.frameRate = 23.976
+    #expect(info.badges == ["HW", "H264", "720P", "24FPS"])
+    // Upscaled (#3646): the upscaler follows the picture's own size; Smooth Motion keeps its rate tag.
+    info.upscaler = "Anime4K"; info.smoothedFrameRate = 60
+    #expect(info.badges == ["HW", "H264", "720P", "Anime4K", "24→60FPS"])
+    info.upscaler = "SR"; info.smoothedFrameRate = nil; info.convertedToHDR = true
+    #expect(info.badges == ["HW", "SDR→HDR", "H264", "720P", "SR", "24FPS"])
+    // A real HDR range is the picture's own; conversion never runs on one.
+    info.transferFunction = "SMPTE_ST_2084_PQ"
+    #expect(info.badges[1] == "HDR10")
+    info.transferFunction = nil; info.convertedToHDR = false; info.upscaler = nil
+    // The file's size last (#3636), in decimal units.
+    #expect(info.file(language: "en") == nil)
+    info.fileSize = 12_345_678_901
+    #expect(info.badges.last == "12.3GB")
+    #expect(info.file(language: "en") == "File Size 12.3 GB")
+    #expect(info.file(language: "zh-Hans") == "文件大小 12.3 GB")
+    info.fileSize = 850_400_000
+    #expect(info.badges.last == "850MB")
+    info.fileSize = 123_456_000_000
+    #expect(info.badges.last == "123GB")
+    info.fileSize = 0
+    #expect(info.badges.last == "24FPS" && info.file() == nil)
+    #expect(PlaybackInfo().isEmpty)
+    var sized = PlaybackInfo(); sized.fileSize = 2_000_000_000
+    #expect(!sized.isEmpty)
+}
+
+/// #3935: each tag knows what it tells, so a style can hide some, and the style round-trips through user defaults.
+@Test func tagStyleHidesKindsAndIsSaved() throws {
+    var info = PlaybackInfo()
+    info.videoCodec = code("hvc1"); info.width = 3840; info.height = 2160; info.frameRate = 24; info.hardwareDecoding = true
+    info.transferFunction = "SMPTE_ST_2084_PQ"; info.bitrate = 25_000_000; info.fileSize = 12_300_000_000
+    #expect(info.tags.map(\.kind) == [.decoding, .range, .codec, .resolution, .frameRate, .bitrate, .fileSize])
+    #expect(info.badges == info.tags.map(\.text))
+    let style = PlaybackTagStyle(look: .colors, size: .large, hidden: [.bitrate, .fileSize])
+    #expect(style.shown(info.tags).map(\.text) == ["HW", "HDR10", "H265", "4K", "24FPS"])
+    #expect(PlaybackTagStyle.text(style.hidden) == "bitrate,fileSize")
+    #expect(PlaybackTagStyle.hidden("fileSize, nonsense,decoding") == [.fileSize, .decoding])
+
+    let defaults = try #require(UserDefaults(suiteName: "tag-style-\(UUID().uuidString)"))
+    #expect(PlaybackTagStyle.load(defaults) == PlaybackTagStyle())
+    defaults.set("colors", forKey: PlaybackTagStyle.lookKey); defaults.set("large", forKey: PlaybackTagStyle.sizeKey)
+    defaults.set("bitrate,fileSize", forKey: PlaybackTagStyle.hiddenKey)
+    #expect(PlaybackTagStyle.load(defaults) == style)
+    defaults.set("sparkly", forKey: PlaybackTagStyle.lookKey)
+    #expect(PlaybackTagStyle.load(defaults).look == .badges)
+
+    // #6001: badges are a look of their own. No saved look keeps what the viewer saw before: the default pack's
+    // badges, or the plain tags when the address was cleared. A picked look stands without deleting the address.
+    #expect(PlaybackTagStyle.look(stored: nil, badgeAddress: nil) == .badges)
+    #expect(PlaybackTagStyle.look(stored: nil, badgeAddress: "") == .plain)
+    #expect(PlaybackTagStyle.look(stored: "capsules", badgeAddress: BadgePack.defaultAddress) == .capsules)
+    #expect(PlaybackTagStyle.look(stored: "plain", badgeAddress: BadgePack.defaultAddress) == .plain)
+    #expect(PlaybackTagStyle.look(stored: "badges", badgeAddress: "") == .badges)
+}
+
+/// A stream that declares no frame rate is measured, and the measure wanders (#6130): the tag settles on the standard
+/// rate it is near and keeps it, instead of going 60FPS, 59FPS and gone, which made a badge pack's 60FPS badge blink.
+@Test func aMeasuredFrameRateHoldsSteady() {
+    var held: Double?
+    var shown: [String] = []
+    for reading in [0, 59.2, 58.1, 0, 61.4, 47.0, 60.0] as [Double] {
+        held = PlaybackInfo.steadyFrameRate(measured: reading, held: held)
+        var info = PlaybackInfo()
+        info.frameRate = held
+        shown.append(info.tags.first { $0.kind == .frameRate }?.text ?? "-")
+    }
+    #expect(shown == ["-", "60FPS", "60FPS", "60FPS", "60FPS", "60FPS", "60FPS"])
+    // 23.976 and 25 are told apart; a rate no video is made at stands as read until a standard one comes.
+    #expect(PlaybackInfo.steadyFrameRate(measured: 23.9, held: nil) == 23.976)
+    #expect(PlaybackInfo.steadyFrameRate(measured: 25.3, held: nil) == 25)
+    #expect(PlaybackInfo.steadyFrameRate(measured: 15, held: nil) == 15)
+    #expect(PlaybackInfo.steadyFrameRate(measured: 0, held: 15) == 15)
+    #expect(PlaybackInfo.steadyFrameRate(measured: 29.9, held: 15) == 29.97)
 }

@@ -31,6 +31,8 @@ import TVCore
     var videoTitles: [String: String] = [:]
     /// Songs the last music searches found, by id.
     var tracks: [String: MusicTrack] = [:]
+    /// Albums and playlists the last music searches found, by id.
+    var collections: [String: MusicCollection] = [:]
     /// Live playlists loaded, by live playlist id, with the guide they name and when.
     var playlists: [String: (channels: [Channel], guide: String?, at: Date)] = [:]
     /// Books and comics the last searches found, by id.
@@ -39,7 +41,7 @@ import TVCore
     /// TMDB titles the last Discover searches found, by title id.
     var titles: [String: TMDBCatalog.Item] = [:]
     /// The assistant's own music search, so Music's search page keeps the viewer's.
-    lazy var musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog()])
+    lazy var musicSearch = MusicSearchModel(catalogs: MusicSearchModel.defaultCatalogs() + [MusicExtensionCatalog(), MusicSpiderCatalog()])
     init(store: Store) {
         self.store = store
         search.order = store.sourceOrder

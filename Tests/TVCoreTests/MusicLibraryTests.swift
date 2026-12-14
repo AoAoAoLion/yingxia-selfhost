@@ -25,12 +25,74 @@ private func song(_ title: String, _ id: String, duration: Double = 200) -> Musi
     #expect(lyrics.lines[1].translation == "The little yellow flowers")
     // "//" marks an untranslated line.
     #expect(lyrics.lines[2].translation == nil)
+    // A translation file carrying the same [offset:] as the original still matches: its stamps are in the
+    // original's stamp space, so the offset must not be applied to them a second time.
+    let sameOffset = try #require(MusicLyrics.parse(lrc, translation: "[offset:500]\n[00:29.50]The little yellow flowers", platform: .qq))
+    #expect(sameOffset.lines[1].translation == "The little yellow flowers")
+    // A line stamped before the offset clamps to 0; its translation still matches by the raw stamp.
+    let early = try #require(MusicLyrics.parse("[offset:500]\n[00:00.00]第一句\n[00:10.00]第二句",
+                                                translation: "[offset:500]\n[00:00.00]First line", platform: .qq))
+    #expect(early.lines.first?.translation == "First line")
+    // An offset no lyric sheet means leaves the stamps where they are.
+    let absurd = try #require(MusicLyrics.parse("[offset:1e400]\n[00:10.00]第一句", platform: .qq))
+    #expect(absurd.lines.first?.time == 10)
     #expect(lyrics.index(at: 10) == nil && lyrics.index(at: 28) == 0 && lyrics.index(at: 29.1) == 1 && lyrics.index(at: 39.6) == 3 && lyrics.index(at: 500) == 5)
     #expect(MusicLyrics.isCredit("作词 : Taylor Swift/Liz Rose") && !MusicLyrics.isCredit("故事的小黄花") && !MusicLyrics.isCredit("Love Story"))
 
     let plain = try #require(MusicLyrics.parse("第一句\n\n第二句", platform: .netease))
     #expect(!plain.synced && plain.lines.map(\.text) == ["第一句", "第二句"] && plain.index(at: 5) == nil)
     #expect(MusicLyrics.parse("[ti:x]\n[00:01.00]", platform: .qq) == nil)
+}
+
+// #5785: a catalog's instrumental placeholder is no lyrics, not a sung line.
+@Test func instrumentalPlaceholdersAreNoLyrics() throws {
+    #expect(MusicLyrics.parse("[00:00.00]纯音乐，请欣赏", platform: .netease) == nil)
+    #expect(MusicLyrics.parse("[00:00.00]此歌曲为没有填词的纯音乐，请您欣赏", platform: .qq) == nil)
+    #expect(MusicLyrics.parse("[00:00.00]純音樂，請欣賞", platform: .netease) == nil)
+    #expect(MusicLyrics.parse("纯音乐，请欣赏", platform: .netease) == nil)
+    // Credits around the placeholder don't make it lyrics.
+    #expect(MusicLyrics.parse("[00:00.00]曲名 - 作者\n[00:01.00]作曲：作者\n[00:02.00]纯音乐，请欣赏", platform: .qq) == nil)
+    #expect(MusicLyrics.parseQRC("[0,1000]此歌曲为没有填词的纯音乐，请您欣赏(0,1000)", platform: .qq) == nil)
+    #expect(MusicLyrics.parseYRC("[0,1000](0,1000,0)纯音乐，请欣赏", platform: .netease) == nil)
+    // The placeholder beside a sung line is a lyric sheet, kept as it is.
+    let sung = try #require(MusicLyrics.parse("[00:00.00]纯音乐，请欣赏\n[00:05.00]第一句", platform: .netease))
+    #expect(sung.lines.map(\.text) == ["纯音乐，请欣赏", "第一句"])
+}
+
+@Test func lyricsExposePlainTextForNowPlaying() throws {
+    let synced = try #require(MusicLyrics.parse(
+        "[00:01.00]第一句\n[00:02.00]第二句",
+        translation: "[00:01.00]First line",
+        platform: .qq
+    ))
+    #expect(synced.plainText == "第一句\n第二句")
+
+    let unsynced = try #require(MusicLyrics.parse("只有文字\n第二行", platform: .netease))
+    #expect(unsynced.plainText == "只有文字\n第二行")
+}
+
+// #3838: lyrics read in the script the interface language shows, as the novel reader (#1007) and
+// subtitles (#2725) convert them.
+@Test func lyricsConvertToTheInterfaceLanguageScript() throws {
+    let simplified = try #require(MusicLyrics.parse(
+        "[00:01.00]故事的小黄花\n[00:02.00]头发的芬芳",
+        translation: "[00:01.00]發", platform: .qq))
+    let traditional = simplified.written(in: MusicLyrics.script(forAppLanguage: "zh-Hant"))
+    #expect(traditional.lines.map(\.text) == ["故事的小黃花", "頭髮的芬芳"])
+    #expect(traditional.lines.first?.translation == "發")
+    // Timing and syncedness survive; only the characters change.
+    #expect(traditional.synced == simplified.synced && traditional.lines.map(\.time) == simplified.lines.map(\.time))
+
+    let fromTraditional = try #require(MusicLyrics.parse("[00:01.00]頭髮", platform: .netease))
+    #expect(fromTraditional.written(in: MusicLyrics.script(forAppLanguage: "zh-Hans")).lines.map(\.text) == ["头发"])
+
+    // English and Japanese show the lines as the catalog served them.
+    #expect(simplified.written(in: MusicLyrics.script(forAppLanguage: "en")) == simplified)
+    #expect(simplified.written(in: MusicLyrics.script(forAppLanguage: "ja")) == simplified)
+    // Lines without a character the transform touches pass through untouched.
+    let latin = try #require(MusicLyrics.parse("[00:01.00]Love Story", platform: .qq))
+    #expect(latin.written(in: MusicLyrics.script(forAppLanguage: "zh-Hant")) == latin)
+    #expect(MusicLyrics.script(forAppLanguage: "zh-Hant") == .traditional && MusicLyrics.script(forAppLanguage: "ko") == .original)
 }
 
 @Test func catalogLyricsAnswersParse() throws {
@@ -365,4 +427,57 @@ private struct PagedSongs: MusicCatalogSource {
     let latin = MusicTrack(platform: .netease, songID: "2", title: "Bohemian Rhapsody", artists: ["Queen"])
     #expect(latin.matches("QUEEN rhap"))
     #expect(latin.matches("Ｑｕｅｅｎ"))
+}
+
+@Test func aStallAtTheVeryEndCountsAsTheEnd() {
+    #expect(MusicQueue.isAtEnd(position: 189.9, duration: 190.4))
+    #expect(MusicQueue.isAtEnd(position: 191, duration: 190.4))
+    #expect(!MusicQueue.isAtEnd(position: 120, duration: 190.4))
+    #expect(!MusicQueue.isAtEnd(position: 0, duration: nil))
+    #expect(!MusicQueue.isAtEnd(position: 1, duration: 1.5))
+    #expect(!MusicQueue.isAtEnd(position: .nan, duration: 190))
+}
+
+/// A FLAC stream's clock running on past the song's length after a seek (#2346): only well past it is the song over.
+@Test func aClockFarPastTheLengthCountsAsTheEnd() {
+    #expect(MusicQueue.isPastEnd(position: 264.7, duration: 261.6))
+    #expect(MusicQueue.isPastEnd(position: 294.9, duration: 261.6))
+    #expect(!MusicQueue.isPastEnd(position: 262.5, duration: 261.6))
+    #expect(!MusicQueue.isPastEnd(position: 120, duration: 261.6))
+    #expect(!MusicQueue.isPastEnd(position: 10, duration: nil))
+    #expect(!MusicQueue.isPastEnd(position: .nan, duration: 190))
+}
+
+/// A cover found for a song while it plays (#3865) replaces every queued copy of it, and nothing else moves.
+@Test func widenReplacesTheQueuedCopiesOfASong() {
+    let a = MusicTrack(platform: .qq, songID: "a", title: "A", artists: ["X"])
+    let b = MusicTrack(platform: .qq, songID: "b", title: "B", artists: ["X"])
+    var queue = MusicQueue(tracks: [a, b, a], start: 1)
+    var wider = a
+    wider.artwork = URL(string: "https://y.gtimg.cn/music/photo_new/T002R300x300M000x.jpg")
+    wider.ids[.netease] = "1"
+    let changed = queue.widen(wider)
+    #expect(changed)
+    #expect(queue.tracks == [wider, b, wider])
+    #expect(queue.index == 1)
+    let again = queue.widen(wider)
+    #expect(!again)
+}
+
+/// "Previous" restarts a song that has played a few seconds, but turns a book back a chapter wherever in it the listener
+/// is (#3848); the first item of a queue starts again either way.
+@Test func previousTurnsBackAChapterButRestartsASong() {
+    func chapter(_ id: String) -> MusicTrack {
+        MusicTrack(source: PlaybackHistoryContext(origin: URL(string: "https://s.example")!, sourceKey: "k", sourceName: "Books", videoID: "v",
+                                                  videoName: "Book", episodeID: id, episodeName: "Chapter " + id, episodeFlag: "f"), address: "v:" + id)
+    }
+    let book = MusicQueue(tracks: [chapter("1"), chapter("2")], start: 1)
+    #expect(!book.restartsOnPrevious(at: 504))
+    #expect(!book.restartsOnPrevious(at: 1))
+    #expect(MusicQueue(tracks: [chapter("1"), chapter("2")], start: 0).restartsOnPrevious(at: 504))
+
+    let songs = MusicQueue(tracks: [MusicTrack(platform: .qq, songID: "a", title: "A", artists: ["X"]),
+                                    MusicTrack(platform: .qq, songID: "b", title: "B", artists: ["X"])], start: 1)
+    #expect(songs.restartsOnPrevious(at: MusicQueue.restartThreshold + 1))
+    #expect(!songs.restartsOnPrevious(at: 1))
 }

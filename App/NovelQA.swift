@@ -8,7 +8,9 @@ import TVCore
 /// - `-qaNovelPage search|sources|shelf` opens that page; `-qaNovelQuery <text>` searches on the search page.
 /// - `-qaNovelOpen <source key>|<book url>|<name>` opens a book's page; with `-qaNovelRead 1` it reads on;
 ///   `-qaNovelChrome 1` keeps the reader bars up; `-qaNovelTheme <NovelTheme>` sets the page colour;
+///   `-qaNovelFont <font file>` adds a font as the reader's own and picks it (`none` removes it);
 ///   `-qaNovelTurns <n>` turns n pages; `-qaNovelPanel text|theme|contents` opens a reader panel;
+///   `-qaNovelOrientation left|right|portrait` turns the screen (iOS);
 ///   `-qaNovelMark 1` bookmarks the page, `-qaNovelSwitch <source name>` reads on from that source's copy, and
 ///   `-qaNovelPanel bookmarks|sources` opens the bookmarks list or Change Source (#1450, #1452);
 ///   `-qaNovelJumps 300,20,187` lets go of the chapter slider at those places, 4 s apart; `-qaNovelTOC 1` opens the
@@ -38,7 +40,21 @@ import TVCore
             Task { try? await Task.sleep(for: .seconds(delay)); QAScroller.shared.start() }
         }
         #endif
+        #if os(iOS)
+        // `-qaNovelOrientation left|right|portrait` turns the simulator's screen, to check the reader's margins (#6206).
+        if let side = defaults.string(forKey: "qaNovelOrientation"),
+           let scene = UIApplication.shared.connectedScenes.first(where: { $0 is UIWindowScene }) as? UIWindowScene {
+            let turn: UIInterfaceOrientationMask = side == "left" ? .landscapeLeft : side == "right" ? .landscapeRight : .portrait
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: turn)) { error in print("QA orientation: \(error)") }
+        }
+        #endif
         if let theme = defaults.string(forKey: "qaNovelTheme").flatMap(NovelTheme.init(rawValue:)) { store.theme = theme }
+        // `-qaNovelFont <path>` adds that font file as the reader's own and picks it (#5081); `none` removes it.
+        if let path = defaults.string(forKey: "qaNovelFont") {
+            if path == "none" { NovelFonts.shared.removeCustomFont() }
+            else if await NovelFonts.shared.importFont(URL(fileURLWithPath: path)) { store.font = .custom }
+            print("QA_NOVEL_FONT \(NovelFonts.registeredName ?? "-") font=\(store.font.rawValue)")
+        }
         guard let openRoute else { return }
         switch defaults.string(forKey: "qaNovelPage") {
         case "search": openRoute(Route { AnyView(NovelSearchView()) })

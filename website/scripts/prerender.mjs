@@ -1,4 +1,5 @@
-// Runs after `vite build`: renders the homepage into dist/ once per language (/, /ja/, /ko/,
+// Runs after `vite build`: renders the homepage into dist/client/ (the static assets; dist/yingxia_website is the
+// Worker of worker/share.ts) once per language (/, /ja/, /ko/,
 // /zh-hant/) with its own title, canonical URL, hreflang links, Open Graph tags and JSON-LD, so
 // search engines and AI crawlers that don't run JavaScript still see the page. Also writes
 // sitemap.xml and llms.txt from the same copy, so they follow edits to the strings and downloads.
@@ -9,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { build } from "vite";
 
 const root = resolve(import.meta.dirname, "..");
-const dist = join(root, "dist");
+const dist = join(root, "dist", "client");
 const ssrOut = join(root, "node_modules/.prerender");
 
 await build({
@@ -25,7 +26,7 @@ await build({
   },
 });
 
-const { render, LANGS, LOCALES, LANG_PATH, SITE_URL, INSTALL, DOWNLOADS, MAC_DOWNLOAD, MAC_INTEL_DOWNLOAD, INSTALL_GUIDE, REPO, TESTFLIGHT } = await import(
+const { render, LANGS, LOCALES, LANG_PATH, SITE_URL, INSTALL, DOWNLOADS, MAC_DOWNLOAD, MAC_INTEL_DOWNLOAD, INSTALL_GUIDE, REPO, TESTFLIGHT, BOT } = await import(
   pathToFileURL(join(ssrOut, "entry-server.js")).href
 );
 
@@ -138,7 +139,7 @@ ${FAQ.map((n) => `- **${en[`q${n}.q`]}** ${en[`q${n}.a`]}`).join("\n")}
 
 ## TestFlight (recommended for iPhone, iPad and Apple TV)
 
-${["ios", "tv"].map((p) => `- [${install.title[p]} on TestFlight](${TESTFLIGHT[p]}): ${install.tf.tag}. ${install.tf.steps[p].map((s) => s.b).join(" ")}`).join("\n")}
+${["ios", "tv"].map((p) => `- [${install.title[p]} on TestFlight](${p === "ios" ? BOT : TESTFLIGHT[p]}): ${install.tf.tag}. ${install.tf.steps[p].map((s) => s.b).join(" ")}`).join("\n")}
 
 ## Download (version ${VERSION})
 

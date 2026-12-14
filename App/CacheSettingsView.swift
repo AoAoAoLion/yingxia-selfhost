@@ -5,8 +5,16 @@ struct CacheSettingsView: View {
     @State private var summary = MediaCache.shared.summary()
     @State private var confirmsClear = false
     @State private var clearing = false
+    @State private var pluginBytes: Int64 = 0
+    @State private var confirmsPlugins = false
+    @State private var clearingPlugins = false
+    #if !os(tvOS)
+    @State private var confirmsComics = false
+    @State private var confirmsBooks = false
+    @State private var books = (chapters: 0, bytes: Int64(0))
+    #endif
     var body: some View {
-        SettingsPage(title: L10n.text("Local Cache"), symbol: "internaldrive") {
+        SettingsPage(title: L10n.text("Local Cache"), symbol: "internaldrive", glassCards: true) {
             SettingsGroup(title: L10n.text("Cached Content"), footer: L10n.text("Artwork is kept for 30 days, danmaku for 7 days and episode lists for 6 hours, up to 256 MB. History titles are prioritized. Only the latest 20 successful work address mappings are retained.")) {
                 SettingsRow(symbol: "internaldrive", tint: Brand.cyan, title: ByteCountFormatter.string(fromByteCount: Int64(summary.bytes), countStyle: .file))
                 SettingsRow(symbol: "photo", tint: .orange, title: L10n.text("Artwork: %lld", summary.artwork))
@@ -15,19 +23,119 @@ struct CacheSettingsView: View {
                 SettingsRow(symbol: "link", tint: .gray, title: L10n.text("Recent work mappings: %lld / 20", summary.lookups))
             }
             SettingsGroup(footer: L10n.text("Clears artwork, episode lists, danmaku and address mappings. Playback history, subscriptions, pinned sources and skip settings are kept.")) {
-                SettingsActionRow(title: L10n.text(clearing ? "Clearing…" : "Clear local cache"), destructive: true) { confirmsClear = true }
+                SettingsActionRow(symbol: "trash", title: L10n.text(clearing ? "Clearing…" : "Clear local cache"), destructive: true) { confirmsClear = true }
                     .disabled(clearing).accessibilityIdentifier("cache.clear")
+                    .cacheClearConfirmation(isPresented: $confirmsClear, perform: clearCache)
             }
+            pluginCache
+            #if !os(tvOS)
+            comics
+            cachedBooks
+            #endif
         }
-        .task { summary = await Task.detached { MediaCache.shared.summary() }.value }
-        .confirmationDialog(L10n.text("Clear all local cached content?"), isPresented: $confirmsClear, titleVisibility: .visible) {
-            Button(L10n.text("Clear local cache"), role: .destructive) {
-                clearing = true
-                Task {
-                    await Task.detached { MediaCache.shared.clear(); URLCache.shared.removeAllCachedResponses() }.value
-                    summary = MediaCache.shared.summary(); clearing = false
+        .task {
+            summary = await Task.detached { MediaCache.shared.summary() }.value
+            pluginBytes = await Task.detached { await PluginCache.bytes() }.value
+            #if !os(tvOS)
+            books = await Task.detached { NovelBooks.savedText() }.value
+            #endif
+        }
+        #if os(tvOS)
+        .cacheClearConfirmation(isPresented: $confirmsClear, perform: clearCache)
+        .pluginCacheConfirmation(isPresented: $confirmsPlugins, perform: clearPlugins)
+        #endif
+    }
+
+    private func clearPlugins() {
+        clearingPlugins = true
+        Task {
+            pluginBytes = await Task.detached { await PluginCache.clear() }.value
+            clearingPlugins = false
+        }
+    }
+
+    /// Downloaded plugin packages, and on the Mac the folders stopped plugin sessions left (#4721, #4890): counted as
+    /// Plugins on the storage card, but no page showed or freed them. What `PluginCache` never clears: a running plugin's
+    /// files, prepared plugins, plugin profiles (their sign-ins) and music scripts.
+    private var pluginCache: some View {
+        SettingsGroup(title: L10n.text("Plugin Cache"), footer: L10n.text("Plugin packages downloaded for your sources, and files left by plugins that have stopped. Packages download again when a source next needs them. Running and prepared plugins, music sources and sign-ins are kept.")) {
+            SettingsRow(symbol: "puzzlepiece.extension", tint: .purple,
+                        title: ByteCountFormatter.string(fromByteCount: pluginBytes, countStyle: .file))
+            SettingsActionRow(symbol: "trash", title: L10n.text(clearingPlugins ? "Clearing…" : "Clear plugin cache"), destructive: true) { confirmsPlugins = true }
+                .disabled(clearingPlugins || pluginBytes == 0).accessibilityIdentifier("cache.clearPlugins")
+                #if !os(tvOS)
+                .pluginCacheConfirmation(isPresented: $confirmsPlugins, perform: clearPlugins)
+                #endif
+        }
+    }
+
+    #if !os(tvOS)
+    /// Comic chapters cached to read offline (#3700): kept apart from the cache above, which they outlive.
+    private var comics: some View {
+        let library = ComicDownloadLibrary.shared
+        return SettingsGroup(title: L10n.text("Cached Comics"), footer: L10n.text("Chapters cached from a comic's page to read without a connection. They stay until you delete them.")) {
+            SettingsRow(symbol: "books.vertical", tint: .orange,
+                        title: [L10n.text("%lld chapters", library.completed.count), ByteCountFormatter.string(fromByteCount: library.size, countStyle: .file)].joined(separator: " · "))
+            SettingsActionRow(symbol: "trash", title: L10n.text("Delete Cached Comics"), destructive: true) { confirmsComics = true }
+                .disabled(library.items.isEmpty).accessibilityIdentifier("cache.clearComics")
+                .confirmationDialog(L10n.text("Delete all cached comics?"), isPresented: $confirmsComics, titleVisibility: .visible) {
+                    Button(L10n.text("Delete Cached Comics"), role: .destructive) { library.removeAll() }
+                    Button(L10n.text("Cancel"), role: .cancel) {}
                 }
-            }.accessibilityIdentifier("cache.confirmClear")
+        }
+    }
+
+    /// Book chapters saved while reading (#4387): the storage bar counts them as Comics & Books, but this
+    /// page listed only comics, so the space could be neither seen nor freed here.
+    private var cachedBooks: some View {
+        SettingsGroup(title: L10n.text("Cached Books"), footer: L10n.text("Chapter text saved as you read, so a book still opens without a connection. The books touched longest ago give way once it passes 256 MB.")) {
+            SettingsRow(symbol: "book", tint: .orange,
+                        title: [L10n.text("%lld chapters", books.chapters), ByteCountFormatter.string(fromByteCount: books.bytes, countStyle: .file)].joined(separator: " · "))
+            SettingsActionRow(symbol: "trash", title: L10n.text("Delete Cached Books"), destructive: true) { confirmsBooks = true }
+                .disabled(books.chapters == 0 && books.bytes == 0).accessibilityIdentifier("cache.clearBooks")
+                .confirmationDialog(L10n.text("Delete all cached books?"), isPresented: $confirmsBooks, titleVisibility: .visible) {
+                    Button(L10n.text("Delete Cached Books"), role: .destructive) {
+                        Task {
+                            // Off the main thread both ways: a full folder is thousands of files.
+                            books = await Task.detached { NovelBooks.clearSavedText(); return NovelBooks.savedText() }.value
+                        }
+                    }
+                    Button(L10n.text("Cancel"), role: .cancel) {}
+                }
+        }
+    }
+    #endif
+
+    private func clearCache() {
+        clearing = true
+        Task {
+            // The comic reader's cached pages too (#4985); chapters cached to read offline live elsewhere and stay.
+            await Task.detached {
+                MediaCache.shared.clear(); URLCache.shared.removeAllCachedResponses(); PlaybackRescue.removeLeftoverCopies()
+                MangaImages.clearCache()
+            }.value
+            summary = MediaCache.shared.summary(); clearing = false
+        }
+    }
+}
+
+private extension View {
+    /// Asks before clearing the local cache. Off Apple TV it hangs on the button that asked: an iPad shows it as
+    /// a popover pointing at its source, and hung on the whole page it pointed at the top edge, under the tab bar,
+    /// its title cut off and its message gone (#3609, same failure as #3446).
+    func cacheClearConfirmation(isPresented: Binding<Bool>, perform: @escaping () -> Void) -> some View {
+        confirmationDialog(L10n.text("Clear all local cached content?"), isPresented: isPresented, titleVisibility: .visible) {
+            Button(L10n.text("Clear local cache"), role: .destructive, action: perform)
+                .accessibilityIdentifier("cache.confirmClear")
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        }
+    }
+
+    /// Asks before clearing the plugin cache: placed like the local cache's, on its button, and on Apple TV on the page.
+    func pluginCacheConfirmation(isPresented: Binding<Bool>, perform: @escaping () -> Void) -> some View {
+        confirmationDialog(L10n.text("Clear the plugin cache?"), isPresented: isPresented, titleVisibility: .visible) {
+            Button(L10n.text("Clear plugin cache"), role: .destructive, action: perform)
+                .accessibilityIdentifier("cache.confirmClearPlugins")
             Button(L10n.text("Cancel"), role: .cancel) {}
         }
     }

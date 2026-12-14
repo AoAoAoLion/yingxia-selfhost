@@ -19,13 +19,21 @@ public struct Danmaku: Sendable, Hashable {
 /// player asks for that address's comments when it starts.
 public enum DanmakuSource {
     private struct Track { let cid: String; let duration: Double? }
+    /// A comment feed a source's `play()` returned that is not a Bilibili `seg.so` URL (#3115): the feed itself,
+    /// fetched and parsed when the video plays.
+    private struct Feed { let feed: String; let duration: Double? }
     nonisolated(unsafe) private static var tracks: [String: Track] = [:]
     nonisolated(unsafe) private static var order: [String] = []
+    nonisolated(unsafe) private static var feeds: [String: Feed] = [:]
+    nonisolated(unsafe) private static var feedOrder: [String] = []
     private static let lock = NSLock()
 
     static func register(_ url: URL, bilibiliCID cid: String, duration: Double?) {
         lock.withLock {
-            tracks[url.absoluteString] = Track(cid: cid, duration: duration); order.append(url.absoluteString)
+            let key = url.absoluteString
+            tracks[key] = Track(cid: cid, duration: duration)
+            order.removeAll { $0 == key }
+            order.append(key)
             while order.count > 8 { tracks[order.removeFirst()] = nil }
         }
     }
@@ -38,10 +46,24 @@ public enum DanmakuSource {
         return String(cid)
     }
 
-    /// Registers a play result's comment feed for its media address. Returns whether the feed was usable.
+    /// Registers a play result's comment feed for its media address. Returns whether the feed was usable: a Bilibili
+    /// `seg.so` feed registers its cid, and any other HTTP(S) feed registers as a raw feed to fetch and parse
+    /// (#3115) — before, every non-Bilibili feed was silently dropped. A feed the parser cannot read still yields
+    /// no comments at play time; the issue gave no feed sample, so only the parser's existing formats (Bilibili XML,
+    /// Dandanplay JSON) are supported, nothing is guessed about other formats.
     @discardableResult public static func register(_ url: URL, feed: String?, duration: Double?) -> Bool {
-        guard let cid = feed.flatMap(bilibiliCID) else { return false }
-        register(url, bilibiliCID: cid, duration: duration)
+        if let cid = feed.flatMap(bilibiliCID) {
+            register(url, bilibiliCID: cid, duration: duration)
+            return true
+        }
+        guard let feed, let feedURL = URL(string: feed), feedURL.scheme == "http" || feedURL.scheme == "https" else { return false }
+        lock.withLock {
+            let key = url.absoluteString
+            feeds[key] = Feed(feed: feed, duration: duration)
+            feedOrder.removeAll { $0 == key }
+            feedOrder.append(key)
+            while feedOrder.count > 8 { feeds[feedOrder.removeFirst()] = nil }
+        }
         return true
     }
 
@@ -55,12 +77,40 @@ public enum DanmakuSource {
     }
 
     /// Whether the address has comments to load.
-    public static func has(_ url: URL) -> Bool { lock.withLock { tracks[url.absoluteString] != nil } }
+    public static func has(_ url: URL) -> Bool {
+        lock.withLock { tracks[url.absoluteString] != nil || feeds[url.absoluteString] != nil }
+    }
+
+    /// The raw comment feed registered for an address, if any — for a cached copy to
+    /// re-register under its own address (#4819). A Bilibili feed registers as a cid
+    /// track, not a feed, so this is nil for those; their cid travels with the download.
+    public static func feed(for url: URL) -> String? {
+        lock.withLock { feeds[url.absoluteString]?.feed }
+    }
 
     /// The comments for a media address in time order, or nil when it has none.
     public static func comments(for url: URL, session: URLSession = .shared) async -> [Danmaku]? {
-        guard let track = lock.withLock({ tracks[url.absoluteString] }) else { return nil }
-        return await BilibiliDanmaku.load(cid: track.cid, duration: track.duration, session: session)
+        if let track = lock.withLock({ tracks[url.absoluteString] }) {
+            return await BilibiliDanmaku.load(cid: track.cid, duration: track.duration, session: session)
+        }
+        guard let feed = lock.withLock({ feeds[url.absoluteString] }) else { return nil }
+        return await loadFeed(feed.feed, session: session)
+    }
+
+    /// Fetches a source's own comment feed and parses it with the existing catalog parser (Bilibili XML,
+    /// Dandanplay JSON); anything else parses to nothing instead of failing playback.
+    private static func loadFeed(_ feed: String, session: URLSession) async -> [Danmaku] {
+        guard let url = URL(string: feed) else { return [] }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200,
+              let parsed = try? CatalogDanmakuParser.parse(data) else { return [] }
+        let comments = parsed.map { comment in
+            Danmaku(time: comment.time, position: comment.mode == .bottom ? .bottom : comment.mode == .top ? .top : .scroll,
+                    color: comment.color, text: comment.text)
+        }
+        Diagnostics.shared.record(.info, "danmaku", "feed=\(feed) comments=\(comments.count)")
+        return comments
     }
 }
 
@@ -68,27 +118,65 @@ public enum DanmakuSource {
 enum BilibiliDanmaku {
     static let segment = 360.0
 
+    /// How many segments are asked for at once. All of a long video's at once (24 for two hours), again on every
+    /// opening, made the service refuse the lot after two or three openings: it answers `{"code":-352}` with status
+    /// 200, which read as "no comments", so the same video had comments one time and none the next (#5639).
+    static let wave = 4
+    /// One segment's answer: its comments (none past the end of the video), or the service refusing to answer.
+    enum Segment: Sendable { case comments([Danmaku]), refused }
+
+    /// The comments of the videos opened last, so that opening one again asks for nothing. Only complete answers.
+    nonisolated(unsafe) private static var kept: [(cid: String, comments: [Danmaku])] = []
+    private static let lock = NSLock()
+
     static func load(cid: String, duration: Double?, session: URLSession) async -> [Danmaku] {
+        await load(cid: cid, duration: duration) { await fetch(cid: cid, index: $0, session: session) }
+    }
+
+    static func load(cid: String, duration: Double?, fetch: @escaping @Sendable (Int) async -> Segment) async -> [Danmaku] {
+        if let known = lock.withLock({ kept.first { $0.cid == cid }?.comments }) { return known }
         // Unknown length: try the first hour; segments past the end come back empty.
         let count = max(1, min(60, Int(((duration ?? 3600) / segment).rounded(.up))))
-        let segments = await withTaskGroup(of: [Danmaku].self) { group in
-            for index in 1...count {
-                group.addTask { await fetch(cid: cid, index: index, session: session) }
+        var all: [Danmaku] = [], refused = false, next = 1
+        // A few at a time, in order, and no further once the service refuses: asking on only keeps it refusing.
+        while next <= count, !refused, !Task.isCancelled {
+            let indexes = next...min(count, next + wave - 1)
+            next += wave
+            let replies = await withTaskGroup(of: Segment.self) { group in
+                for index in indexes { group.addTask { await fetch(index) } }
+                return await group.reduce(into: [Segment]()) { $0.append($1) }
             }
-            return await group.reduce(into: [[Danmaku]]()) { $0.append($1) }
+            for reply in replies {
+                switch reply {
+                case .comments(let comments): all += comments
+                case .refused: refused = true
+                }
+            }
         }
-        let all = segments.flatMap { $0 }.sorted { $0.time < $1.time }
-        Diagnostics.shared.record(.info, "danmaku", "cid=\(cid) segments=\(count) comments=\(all.count)")
+        all.sort { $0.time < $1.time }
+        Diagnostics.shared.record(.info, "danmaku", "cid=\(cid) segments=\(count) comments=\(all.count)\(refused ? " refused" : "")")
+        if !refused, !all.isEmpty, !Task.isCancelled {
+            lock.withLock {
+                kept.removeAll { $0.cid == cid }
+                kept.append((cid, all))
+                if kept.count > 6 { kept.removeFirst() }
+            }
+        }
         return all
     }
 
-    private static func fetch(cid: String, index: Int, session: URLSession) async -> [Danmaku] {
+    private static func fetch(cid: String, index: Int, session: URLSession) async -> Segment {
         var components = URLComponents(string: "https://api.bilibili.com/x/v2/dm/web/seg.so")!
         components.queryItems = [URLQueryItem(name: "type", value: "1"), URLQueryItem(name: "oid", value: cid), URLQueryItem(name: "segment_index", value: String(index))]
         var request = URLRequest(url: components.url!, timeoutInterval: 15)
         Bilibili.mediaHeaders.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-        guard let (data, response) = try? await session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
-        return parse(data)
+        guard let (data, response) = try? await session.data(for: request), (response as? HTTPURLResponse)?.statusCode == 200 else { return .comments([]) }
+        return isRefusal(data) ? .refused : .comments(parse(data))
+    }
+
+    /// A refusal is a short JSON object in place of the protobuf reply, which never starts with `{`.
+    static func isRefusal(_ data: Data) -> Bool {
+        data.first == UInt8(ascii: "{") && data.count < 512
     }
 
     /// `DmSegMobileReply { repeated DanmakuElem elems = 1; }`, where DanmakuElem has progress (2, ms),
@@ -200,7 +288,7 @@ public enum DanmakuStyle {
     public static let standardFontSize = 22.0, standardOpacity = 0.85, standardSpeed = 1.0
     /// The sizes the player's menu offers, smallest first. A size the older slider stored between them stays in the list.
     public static func fontSizes(including current: Double) -> [Double] {
-        choices([16, 18, 20, 22, 26, 30, 36], current).sorted()
+        choices([16, 18, 20, 22, 24, 26, 30, 36], current).sorted()
     }
     /// The opacities the player's menu offers, most opaque first.
     public static func opacities(including current: Double) -> [Double] {
@@ -348,9 +436,11 @@ public struct DanmakuFilter: Hashable, Sendable {
     }
 }
 
-/// Places comments in lanes as their time comes, so none overlap: a scrolling comment takes a lane once
-/// the lane's previous comment has fully entered and cannot be caught before it leaves; a fixed one
-/// takes a lane whose previous fixed comment has gone. Comments that find no lane are dropped, which is
+/// Places comments in lanes as their time comes: a scrolling comment takes a lane once the lane's
+/// previous comment has fully entered and cannot be caught before it leaves, and routes around a fixed
+/// comment pinned there; a fixed one takes a lane whose previous fixed comment has gone, over whatever
+/// scrolling comments are crossing it — requiring the lane clear of them too starved top and bottom
+/// comments almost entirely in dense sources (#4821). Comments that find no lane are dropped, which is
 /// how dense moments thin out.
 public struct DanmakuLayout {
     public struct Placement: Sendable {
@@ -367,7 +457,7 @@ public struct DanmakuLayout {
     public let fixedLanes: Int
     public let scrollDuration: Double
     public let fixedDuration: Double
-    /// Several comments can share a lane; fixed comments must avoid all of them, including those ahead of the newest.
+    /// Several comments can share a lane, including those ahead of the newest.
     private var scrolling: [[Placement]]
     private var top: [Placement?]
     private var bottom: [Placement?]
@@ -428,16 +518,12 @@ public struct DanmakuLayout {
         case .top, .bottom:
             let pinsToTop = comment.position == .top || bottomSharesTop
             let lanes = pinsToTop ? top : bottom
+            // Only the previous fixed comment holds the lane: scrolling comments crossing the centre do not,
+            // or in a dense source no lane is ever clear for the whole four seconds and top and bottom
+            // comments effectively never show (#4821). They pin over the scrolling ones, as on Bilibili;
+            // scrolling comments still route around a pinned one where they can (see the scroll case).
             guard let lane = lanes.indices.first(where: { lane in
-                guard lanes[lane].map({ time - $0.start >= fixedDuration }) ?? true else { return false }
-                // A top comment also keeps clear of every scrolling comment crossing the centre while it shows.
-                guard pinsToTop, lane < scrolling.count else { return true }
-                let left = (width - textWidth) / 2, right = left + textWidth
-                return scrolling[lane].allSatisfy { moving in
-                    let passed = width - (time - moving.start) * moving.speed + moving.width <= left
-                    let arrives = width - (time + fixedDuration - moving.start) * moving.speed < right
-                    return passed || !arrives
-                }
+                lanes[lane].map({ time - $0.start >= fixedDuration }) ?? true
             }) else { return nil }
             let placement = Placement(comment: comment, start: time, width: textWidth, lane: lane, speed: 0)
             if pinsToTop { top[lane] = placement } else { bottom[lane] = placement }

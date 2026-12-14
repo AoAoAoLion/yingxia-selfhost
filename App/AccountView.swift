@@ -1,6 +1,9 @@
 import AuthenticationServices
 import SwiftUI
 import TVCore
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// Settings › Account: sign in with Apple or Telegram. Signed in, a member card leads (black and gold for Pro), then the
 /// redeem code field in supported builds, how points are earned as tiles, the person's feedback and merged pull
@@ -12,8 +15,19 @@ struct AccountView: View {
     @State private var notice: String?
     @State private var code = ""
     @State private var confirmsDeletion = false
+    @State private var showsAllPullRequests = false
     @State private var appleRequest = AppleSignInRequest()
     @Environment(\.scenePhase) private var scenePhase
+    @StoredSetting(AudienceFaces.key) private var showFaces = true
+    @StoredSetting(AudienceFaces.titlePageKey) private var showOnTitlePages = true
+    #if !os(tvOS)
+    /// The viewer's own picture (#4038): asked for as the reader asks for its background.
+    @State private var choosingPhoto = false
+    @State private var avatar: CGImage?
+    #if os(iOS)
+    @State private var pickedPhoto: PhotosPickerItem?
+    #endif
+    #endif
 
     var body: some View {
         page {
@@ -21,6 +35,10 @@ struct AccountView: View {
                 cardSection(account)
                 messages
                 if accounts.proAvailable, !accounts.isLifetime { redeemSection(account) }
+                #if !os(tvOS)
+                // Not on Apple TV: TestFlight invitations are opened on iPhone, iPad or Mac.
+                if accounts.proAvailable, accounts.isPro { testFlightSection }
+                #endif
                 earnSection(account)
                 // Without the tiles (a server from before points; Apple TV lists rules as rows), a row of its own.
                 #if os(tvOS)
@@ -30,10 +48,16 @@ struct AccountView: View {
                 #endif
                 feedbackSection(account)
                 contributeSection(account)
+                if accounts.proAvailable, account.supporter?.paid == true { supporterSection(account) }
+                if let social = account.social { sharingSection(social) }
                 if accounts.telegramLogin != nil { telegramSection } else { methodsSection(account) }
                 endSection
             } else {
                 if accounts.telegramLogin != nil { telegramSection } else { signedOutSection }
+                SettingsGroup(title: L10n.text("Audience"), footer: L10n.text("Shows the faces of people who watched a title on Discover covers. Turn off to hide them there; a title's own page still lists who watched.") + " " + L10n.text("Turn off Show Who Watched on Title Pages to hide them on a title's own page too.")) {
+                    showFacesRow
+                    titlePageFacesRow
+                }
                 guideSection
                 messages
             }
@@ -63,6 +87,28 @@ struct AccountView: View {
         } message: {
             Text(L10n.text("Your feedback points and Pro time are deleted with it, and can't be brought back."))
         }
+        .task {
+            let id = Profiles.shared.current.id
+            avatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value
+        }
+        #if os(iOS)
+        .photosPicker(isPresented: $choosingPhoto, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            Task {
+                setAvatar(try? await item.loadTransferable(type: Data.self))
+                pickedPhoto = nil
+            }
+        }
+        #elseif os(macOS)
+        .fileImporter(isPresented: $choosingPhoto, allowedContentTypes: [.image]) { result in
+            guard case .success(let url) = result else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            let data = try? Data(contentsOf: url)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            setAvatar(data)
+        }
+        #endif
         #endif
     }
 
@@ -76,7 +122,8 @@ struct AccountView: View {
         }
         #else
         SettingsPage(title: L10n.text("Account"), symbol: "person.crop.circle",
-                     subtitle: accounts.account?.displayName ?? L10n.text("Sign in to count your feedback"), content: content)
+                     subtitle: accounts.account?.displayName ?? L10n.text("Sign in to count your feedback"),
+                     glassCards: true, content: content)
         #endif
     }
 
@@ -84,6 +131,21 @@ struct AccountView: View {
         notice = nil
         error = failure.localizedDescription
     }
+
+    #if !os(tvOS)
+    private func setAvatar(_ data: Data?) {
+        guard let data, let jpeg = ProfileAvatar.prepare(data) else { return }
+        let id = Profiles.shared.current.id
+        guard (try? ProfileAvatar.save(jpeg, profileID: id)) != nil else { return }
+        Task { avatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value }
+        // Saved for others too: their audiences show it (yingxia-accounts src/social.ts). The main profile's only,
+        // as the account is the main profile's.
+        guard Profiles.shared.current.isMain else { return }
+        Task {
+            do { try await accounts.uploadAvatar(jpeg) } catch { show(error) }
+        }
+    }
+    #endif
 
     // MARK: Signed out
 
@@ -178,9 +240,9 @@ struct AccountView: View {
                 .padding(.vertical, 8)
                 #endif
                 #if !os(tvOS)
-                Button(L10n.text("Open Telegram")) { openURL(login.url) }.formRowButton()
+                Button { openURL(login.url) } label: { FormActionLabel(symbol: "paperplane.fill", title: L10n.text("Open Telegram")) }.formRowButton()
                 #endif
-                SettingsActionRow(title: L10n.text("Cancel")) { accounts.cancelTelegram() }
+                SettingsActionRow(symbol: "xmark.circle", tint: .gray, title: L10n.text("Cancel")) { accounts.cancelTelegram() }
             }
         }
     }
@@ -196,10 +258,36 @@ struct AccountView: View {
     // MARK: Signed in
 
     private func memberCard(_ account: Account) -> MemberCard {
-        let tier: MemberCard.Tier = accounts.isPro ? .pro(until: accounts.isLifetime ? nil : accounts.proUntil) : .member
+        let tier: MemberCard.Tier = accounts.isPro ? .pro(until: accounts.isLifetime ? nil : accounts.proUntil)
+            : accounts.isCore ? .core(until: accounts.isCoreLifetime ? nil : accounts.coreUntil) : .member
         return MemberCard(name: account.displayName, providers: account.identities.map(\.provider),
                           points: account.points?.total ?? account.feedback.points, tier: tier,
-                          memberSince: account.identities.map(\.created).min().map { Date(timeIntervalSince1970: $0) })
+                          memberSince: account.identities.map(\.created).min().map { Date(timeIntervalSince1970: $0) },
+                          avatarURL: account.social?.avatar ?? account.telegramAvatar, customAvatar: customAvatar, avatarActions: avatarActions)
+    }
+
+    /// Long-pressing the card's picture sets the viewer's own (#4038); not on Apple TV, which has no photos to pick.
+    private var avatarActions: MemberCard.AvatarActions? {
+        #if os(tvOS)
+        nil
+        #else
+        MemberCard.AvatarActions(choose: { choosingPhoto = true },
+                                 remove: avatar == nil ? nil : {
+                                     ProfileAvatar.remove(profileID: Profiles.shared.current.id)
+                                     avatar = nil
+                                     if Profiles.shared.current.isMain {
+                                         Task { do { try await accounts.removeAvatar() } catch { show(error) } }
+                                     }
+                                 })
+        #endif
+    }
+
+    private var customAvatar: CGImage? {
+        #if os(tvOS)
+        nil
+        #else
+        avatar
+        #endif
     }
 
     @ViewBuilder private func cardSection(_ account: Account) -> some View {
@@ -207,7 +295,14 @@ struct AccountView: View {
         Section {
             memberCard(account)
                 .frame(maxWidth: .infinity)
+                #if os(macOS)
+                // The Mac's grouped form draws its plate behind every row and takes neither `listRowBackground` nor
+                // `listRowInsets`, so the card sat 10 pt inside a plate that showed all around it (#5512). It lies over
+                // the plate instead, edge to edge with the rows below.
+                .padding(-10)
+                #else
                 .padding(.vertical, 8)
+                #endif
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
         }
@@ -225,8 +320,10 @@ struct AccountView: View {
     /// A code adds Pro time; in gold, the page's one way to Pro.
     @ViewBuilder private func redeemSection(_ account: Account) -> some View {
         SettingsGroup(title: L10n.text("Redeem Code"),
-                      footer: account.feedback.rewardDays > 0
-                        ? L10n.text("Each message the developer adopts also gives %lld days of Pro.", account.feedback.rewardDays) : nil) {
+                      footer: [L10n.text("Bought Pro on ifdian? Enter the order number (订单号) here instead of a code."),
+                               account.feedback.rewardDays > 0
+                                ? L10n.text("Each message the developer adopts also gives %lld days of Pro.", account.feedback.rewardDays) : nil]
+                        .compactMap { $0 }.joined(separator: " ")) {
             #if os(tvOS)
             TVSettingsField(title: L10n.text("Redeem Code"), text: $code, emptyValue: L10n.text("Enter a code"))
             if !code.isEmpty {
@@ -256,6 +353,21 @@ struct AccountView: View {
         guard !entered.isEmpty else { return }
         error = nil
         notice = nil
+        // An ifdian order number is only digits, 10 or more; a redeem code has letters and dashes.
+        let order = entered.filter { !$0.isWhitespace }
+        if order.count >= 10, order.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            Task {
+                do {
+                    let gifts = try await accounts.attachOrder(order)
+                    code = ""
+                    let added = L10n.text("Order added: Pro for life.")
+                    notice = gifts.isEmpty ? added : added + " " + L10n.text("The order also has codes to give away: %@", gifts.joined(separator: ", "))
+                } catch {
+                    show(error)
+                }
+            }
+            return
+        }
         Task {
             do {
                 let days = try await accounts.redeem(entered)
@@ -264,6 +376,119 @@ struct AccountView: View {
             } catch {
                 show(error)
             }
+        }
+    }
+
+    #if !os(tvOS)
+    /// Pro members: Yingxia Pro on TestFlight by email invitation, as the Telegram bot's /pro gives it.
+    private var testFlightSection: some View {
+        SettingsGroup {
+            SettingsLinkRow(symbol: "airplane", tint: MemberCard.goldGlow, title: L10n.text("Join Yingxia Pro on TestFlight"),
+                            subtitle: L10n.text("The Pro edition, invited by email")) { ProTestFlightView() }
+        }
+    }
+    #endif
+
+    /// Paid for Pro: listed under Settings › Supporters unless they turn it off.
+    @ViewBuilder private func supporterSection(_ account: Account) -> some View {
+        let shown = Binding(get: { account.supporter?.shown ?? true }, set: { on in setSupporterShown(on) })
+        SettingsGroup(title: L10n.text("Supporters"),
+                      footer: L10n.text("Your name and Telegram picture appear in Settings › Supporters, for everyone who uses Yingxia.")) {
+            #if os(tvOS)
+            TVSettingsToggle(title: L10n.text("Show Me in Supporters"), isOn: shown)
+            #else
+            Toggle(isOn: shown) {
+                Label { Text(L10n.text("Show Me in Supporters")) } icon: { SettingsIcon(symbol: "heart.fill", tint: MemberCard.goldGlow) }
+            }
+            .disabled(accounts.busy)
+            #endif
+        }
+    }
+
+    /// Whether the titles they watch show them in those titles' audiences (Discover's covers, the Audience page), and
+    /// whether their profile lists them (only while sharing: off already hides everything).
+    @ViewBuilder private func sharingSection(_ social: Account.Social) -> some View {
+        let sharing = Binding(get: { social.sharing }, set: { on in setSharing(on) })
+        let history = Binding(get: { social.showsHistory }, set: { on in setHistoryShown(on) })
+        let footer = L10n.text("Titles you play that match TMDB show your name and picture in their audience on Discover. Turning this off also removes what you shared.")
+            + (social.sharing ? "\n\n" + L10n.text("People who open your profile see the titles you watched. With this off they don't, though you still show in each title's audience.") : "")
+        SettingsGroup(title: L10n.text("Audience"), footer: footer + "\n\n" + L10n.text("Shows the faces of people who watched a title on Discover covers. Turn off to hide them there; a title's own page still lists who watched.") + " " + L10n.text("Turn off Show Who Watched on Title Pages to hide them on a title's own page too.")) {
+            showFacesRow
+            titlePageFacesRow
+            #if os(tvOS)
+            TVSettingsToggle(title: L10n.text("Share What I Watch"), isOn: sharing)
+            if social.sharing { TVSettingsToggle(title: L10n.text("Show History on My Profile"), isOn: history) }
+            if social.sharing, let id = social.id { myProfileRow(id) }
+            #else
+            Toggle(isOn: sharing) {
+                Label { Text(L10n.text("Share What I Watch")) } icon: { SettingsIcon(symbol: "person.2.fill", tint: .teal) }
+            }
+            .disabled(accounts.busy)
+            if social.sharing {
+                Toggle(isOn: history) {
+                    Label { Text(L10n.text("Show History on My Profile")) } icon: { SettingsIcon(symbol: "clock.arrow.circlepath", tint: .indigo) }
+                }
+                .disabled(accounts.busy)
+                .accessibilityIdentifier("account.audience.history")
+            }
+            if social.sharing, let id = social.id { myProfileRow(id) }
+            #endif
+        }
+    }
+
+    /// Show Who Watched: the faces on Discover's covers, on this device only (#5976).
+    @ViewBuilder private var showFacesRow: some View {
+        #if os(tvOS)
+        TVSettingsToggle(title: L10n.text("Show Who Watched"), isOn: $showFaces)
+        #else
+        Toggle(isOn: $showFaces) {
+            Label { Text(L10n.text("Show Who Watched")) } icon: { SettingsIcon(symbol: "person.crop.circle.badge.checkmark", tint: .orange) }
+        }
+        .accessibilityIdentifier("account.audience.showFaces")
+        #endif
+    }
+
+    /// Show Who Watched on Title Pages: a title's own Audience row, on this device only (#6311, #6312). On by default.
+    @ViewBuilder private var titlePageFacesRow: some View {
+        #if os(tvOS)
+        TVSettingsToggle(title: L10n.text("Show Who Watched on Title Pages"), isOn: $showOnTitlePages)
+        #else
+        Toggle(isOn: $showOnTitlePages) {
+            Label { Text(L10n.text("Show Who Watched on Title Pages")) } icon: { SettingsIcon(symbol: "person.2.fill", tint: .orange) }
+        }
+        .accessibilityIdentifier("account.audience.showOnTitlePages")
+        #endif
+    }
+
+    /// The profile others open, as they see it, with its Share button (the link to its web page, or a picture).
+    private func myProfileRow(_ id: String) -> some View {
+        SettingsLinkRow(symbol: "person.crop.circle.fill", tint: .blue, title: L10n.text("View My Profile")) {
+            AudienceProfileView(id: id, person: .me ?? Audience.Person(id: id, name: "", avatar: nil))
+        }
+        .accessibilityIdentifier("account.audience.profile")
+    }
+
+    private func setHistoryShown(_ shown: Bool) {
+        error = nil
+        notice = nil
+        Task {
+            do { try await accounts.setHistoryShown(shown) } catch { show(error) }
+        }
+    }
+
+    private func setSharing(_ sharing: Bool) {
+        error = nil
+        notice = nil
+        Task {
+            do { try await accounts.setSharing(sharing) } catch { show(error) }
+        }
+    }
+
+    private func setSupporterShown(_ shown: Bool) {
+        error = nil
+        notice = nil
+        Task {
+            do { try await accounts.setSupporterShown(shown) } catch { show(error) }
         }
     }
 
@@ -290,17 +515,17 @@ struct AccountView: View {
         if let points = account.points {
             let rules = points.rules
             let tiles = [
-                EarnTile(symbol: "calendar", tint: .orange, title: L10n.text("Daily Use"),
+                EarnTile(symbol: "calendar", tint: .orange, artwork: "k-calendar-orange", title: L10n.text("Daily Use"),
                          detail: L10n.text("+%lld a day you open Yingxia · %lld days", rules.daily, points.days), earned: points.days * rules.daily),
-                EarnTile(symbol: "paperplane.fill", tint: Color(red: 0.45, green: 0.55, blue: 1), title: L10n.text("Feedback Sent"),
+                EarnTile(symbol: "paperplane.fill", tint: Color(red: 0.45, green: 0.55, blue: 1), artwork: "k-send-violet", title: L10n.text("Feedback Sent"),
                          detail: L10n.text("+%lld each, up to %lld a day · %lld counted", rules.sent, rules.sentPerDay, points.sent),
                          earned: points.sent * rules.sent),
-                EarnTile(symbol: "checkmark.seal.fill", tint: .green, title: L10n.text("Feedback Adopted"),
+                EarnTile(symbol: "checkmark.seal.fill", tint: .green, artwork: "k-badge-verified-green", title: L10n.text("Feedback Adopted"),
                          detail: L10n.text("Bug fixed +%lld · idea +%lld · %lld counted", rules.fixed, rules.adopted, points.fixed + points.adopted),
                          earned: points.feedbackEarned),
-                EarnTile(symbol: "arrow.triangle.merge", tint: Color(red: 0.75, green: 0.5, blue: 1), title: L10n.text("Merged Pull Requests"),
-                         detail: L10n.text("+%lld each · %lld merged", rules.pullRequest, points.pullRequests),
-                         earned: points.pullRequests * rules.pullRequest),
+                EarnTile(symbol: "arrow.triangle.merge", tint: Color(red: 0.75, green: 0.5, blue: 1), artwork: "k-merge-purple", title: L10n.text("Merged Pull Requests"),
+                         detail: L10n.text("+%lld each, less for easy ones · %lld merged", rules.pullRequest, points.merged),
+                         earned: points.pullRequestsEarned),
             ]
             Section {
                 // Four across where they fit (iPad, Mac), otherwise two by two.
@@ -314,8 +539,13 @@ struct AccountView: View {
                         GridRow { tiles[2]; tiles[3] }
                     }
                 }
+                #if os(iOS)
+                // The tiles' glass shadow spreads past the row's edges; a plain cell clips it off in a hard line (#6228).
+                .settingsCardRow()
+                #else
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets())
+                #endif
             } header: {
                 // The whole explanation, one tap from the tiles.
                 HStack {
@@ -356,8 +586,8 @@ struct AccountView: View {
                           rule: L10n.text("Bug fixed +%lld · idea +%lld · %lld counted", rules.fixed, rules.adopted, points.fixed + points.adopted),
                           earned: points.feedbackEarned)
                 pointsRow(symbol: "arrow.triangle.merge", tint: .purple, title: L10n.text("Merged Pull Requests"),
-                          rule: L10n.text("+%lld each · %lld merged", rules.pullRequest, points.pullRequests),
-                          earned: points.pullRequests * rules.pullRequest)
+                          rule: L10n.text("+%lld each, less for easy ones · %lld merged", rules.pullRequest, points.merged),
+                          earned: points.pullRequestsEarned)
                 if points.adjusted != 0 {
                     pointsRow(symbol: "slider.horizontal.3", tint: .gray, title: L10n.text("Set by the Developer"), rule: nil, earned: points.adjusted)
                 }
@@ -376,17 +606,20 @@ struct AccountView: View {
         if !account.feedback.issues.isEmpty {
             // One summary row: the list of messages opens on its own page, so a member with many
             // feedback items doesn't scroll past the whole list to reach the rest of the account (#2419).
-            SettingsLinkRow(symbol: "paperplane.fill", title: L10n.text("Your Feedback"),
-                            subtitle: L10n.text("%lld sent · %lld adopted", account.feedback.sent, account.feedback.used)) {
-                feedbackPage(account.feedback)
+            SettingsGroup {
+                SettingsLinkRow(symbol: "paperplane.fill", title: L10n.text("Your Feedback"),
+                                subtitle: L10n.text("%lld sent · %lld adopted", account.feedback.sent, account.feedback.used)) {
+                    feedbackPage(account.feedback)
+                }
             }
         }
     }
 
-    private func feedbackPage(_ feedback: Account.Feedback) -> some View {
+    /// Not private: `-qaPage account-feedback` (QAAccountFeedback) opens it by itself.
+    func feedbackPage(_ feedback: Account.Feedback) -> some View {
         SettingsPage(title: L10n.text("Your Feedback"), symbol: "paperplane.fill",
-                     subtitle: L10n.text("%lld sent · %lld adopted", feedback.sent, feedback.used)) {
-            SettingsGroup {
+                     subtitle: L10n.text("%lld sent · %lld adopted", feedback.sent, feedback.used), glassCards: true) {
+            SettingsGroup(footer: feedbackNote(feedback)) {
                 ForEach(feedback.issues) { issue in
                     issueRow(issue)
                 }
@@ -394,13 +627,29 @@ struct AccountView: View {
         }
     }
 
+    /// What the Pro and Core tags on the list mean, when it has any.
+    private func feedbackNote(_ feedback: Account.Feedback) -> String? {
+        let kinds = Set(feedback.issues.compactMap { MemberTag.Kind(tier: $0.tier) })
+        if kinds.count > 1 { return L10n.text("Feedback from Pro and Core members is handled first.") }
+        return kinds.first?.note
+    }
+
     /// Merged pull requests that count, and the account ID to put in a pull request's description.
     @ViewBuilder private func contributeSection(_ account: Account) -> some View {
+        let rules = account.points?.rules ?? .standard
         SettingsGroup(title: L10n.text("Contribute Code"),
-                      footer: L10n.text("Put “Yingxia account: %@” in the description of your pull request on GitHub, or your Telegram @username. Each one merged earns %lld points.",
-                                        account.id, account.points?.rules.pullRequest ?? 500)) {
-            ForEach(account.pullRequests ?? []) { pull in
-                pullRequestRow(pull, points: account.points?.rules.pullRequest ?? 500)
+                      footer: L10n.text("Put “Yingxia account: %@” in the description of your pull request on GitHub, or your Telegram @username. Each one merged earns %lld points; easy ones earn fewer.",
+                                        account.id, rules.pullRequest)) {
+            let pulls = account.pullRequests ?? []
+            ForEach(showsAllPullRequests ? pulls : Array(pulls.prefix(5))) { pull in
+                pullRequestRow(pull, rules: rules)
+            }
+            if pulls.count > 5 {
+                Button { showsAllPullRequests.toggle() } label: {
+                    SettingsRow(symbol: showsAllPullRequests ? "chevron.up" : "chevron.down", tint: .gray,
+                                title: L10n.text(showsAllPullRequests ? "Show Less" : "Show All"))
+                }
+                .buttonStyle(.plain)
             }
             SettingsRow(symbol: "number.circle.fill", tint: .gray, title: L10n.text("Account ID")) {
                 HStack(spacing: 10) {
@@ -428,9 +677,15 @@ struct AccountView: View {
     }
     #endif
 
-    @ViewBuilder private func pullRequestRow(_ pull: Account.PullRequest, points: Int) -> some View {
+    @ViewBuilder private func pullRequestRow(_ pull: Account.PullRequest, rules: Account.Points.Rules) -> some View {
+        let small = pull.small == true
+        let points = pull.points ?? (small ? rules.pullRequestSmall : rules.pullRequest)
+        // A small one says why it earned less.
+        let subtitle = ["#\(pull.number)", L10n.text("Pull request: merged"),
+                        small ? L10n.text("Pull request: easy") : nil]
+            .compactMap { $0 }.joined(separator: " · ")
         let label = SettingsRow(symbol: "arrow.triangle.merge", tint: .purple, title: pull.title.isEmpty ? "#\(pull.number)" : pull.title,
-                                subtitle: "#\(pull.number) · \(L10n.text("Pull request: merged"))") {
+                                subtitle: subtitle) {
             StatusPill(text: "+\(points.formatted())", tint: Color(red: 0.75, green: 0.5, blue: 1))
         }
         #if os(tvOS)
@@ -451,7 +706,7 @@ struct AccountView: View {
         // No title yet (GitHub not asked): the number leads, so it isn't said twice.
         let label = SettingsRow(symbol: statusSymbol(issue.status), tint: statusTint(issue.status),
                                 title: issue.title.isEmpty ? L10n.text("Feedback #%lld", issue.number) : issue.title,
-                                subtitle: issue.title.isEmpty ? day : "#\(issue.number) · \(day)") {
+                                subtitle: issue.title.isEmpty ? day : "#\(issue.number) · \(day)", tag: MemberTag.Kind(tier: issue.tier)) {
             StatusPill(text: statusText(issue.status), tint: statusTint(issue.status))
         }
         #if os(tvOS)
@@ -531,7 +786,7 @@ struct AccountView: View {
 
     @ViewBuilder private var endSection: some View {
         SettingsGroup {
-            SettingsActionRow(title: L10n.text("Sign Out")) {
+            SettingsActionRow(symbol: "rectangle.portrait.and.arrow.right", title: L10n.text("Sign Out")) {
                 Task { await accounts.signOut() }
             }
             #if os(tvOS)
@@ -541,7 +796,7 @@ struct AccountView: View {
                 if confirmsDeletion { deleteAccount() } else { confirmsDeletion = true }
             }
             #else
-            SettingsActionRow(title: L10n.text("Delete Account"), destructive: true) { confirmsDeletion = true }
+            SettingsActionRow(symbol: "person.crop.circle.badge.xmark", title: L10n.text("Delete Account"), destructive: true) { confirmsDeletion = true }
             #endif
         }
     }
@@ -610,6 +865,81 @@ private struct SignInButton: View {
 #endif
 
 /// The row on Settings that opens the Account page: the name when signed in, otherwise what signing in is for.
+#if os(iOS)
+/// The top of Settings on iPhone and iPad: who is signed in, large, like the account card in the Settings app. Signed out,
+/// it says what an account is for.
+struct AccountHeaderRow: View {
+    @State private var accounts = AccountStore.shared
+    @AppStorage(IconStyle.key) private var iconStyle = IconStyle.kubai
+    /// The viewer's own picture, when they set one (#4038).
+    @State private var customAvatar: CGImage?
+    var body: some View {
+        RouteLink { AccountView() } label: {
+            HStack(spacing: 14) {
+                avatar
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(accounts.account?.displayName ?? L10n.text("Sign In"))
+                            .font(.title3.weight(.semibold)).foregroundStyle(.primary)
+                        if accounts.isPro { MemberTag(kind: .pro) } else if accounts.isCore { MemberTag(kind: .core) }
+                    }
+                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+            }
+            .padding(.vertical, 8)
+        }
+        .accessibilityIdentifier("settings.account")
+        .task {
+            await loadCustomAvatar()
+            await accounts.refresh()
+        }
+        // Set or taken away on the Account page (a long press on the card's picture).
+        .onReceive(NotificationCenter.default.publisher(for: ProfileAvatar.changed)) { _ in
+            Task { await loadCustomAvatar() }
+        }
+        .task { await accounts.checkAppTransaction() }
+    }
+
+    private func loadCustomAvatar() async {
+        let id = Profiles.shared.current.id
+        customAvatar = await Task.detached(priority: .userInitiated) { ProfileAvatar.load(profileID: id) }.value
+    }
+
+    /// The viewer's own picture when they set one (#4038); else the signed-in person's Telegram picture or
+    /// initial; signed out, the account artwork.
+    @ViewBuilder private var avatar: some View {
+        if let customAvatar {
+            Image(decorative: customAvatar, scale: 1).resizable().scaledToFill()
+                .frame(width: 58, height: 58).clipShape(Circle())
+                .accessibilityHidden(true)
+        } else if let account = accounts.account, !account.displayName.trimmingCharacters(in: .whitespaces).isEmpty {
+            AccountAvatar(name: account.displayName, url: account.telegramAvatar, size: 58,
+                          initialFont: .system(size: 24, weight: .semibold, design: .rounded), foreground: .white,
+                          background: LinearGradient(colors: [Color(red: 0.45, green: 0.47, blue: 1),
+                                                              Color(red: 0.32, green: 0.3, blue: 0.86)],
+                                                     startPoint: .top, endPoint: .bottom))
+        } else if iconStyle == .symbols {
+            Image(systemName: "person.crop.circle.fill").resizable().scaledToFit()
+                .symbolRenderingMode(.hierarchical).foregroundStyle(Brand.indigo)
+                .frame(width: 58, height: 58)
+                .accessibilityHidden(true)
+        } else {
+            Image("k-user-round-indigo").resizable().interpolation(.high).scaledToFit()
+                .frame(width: 64, height: 64).frame(width: 58, height: 58)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var subtitle: String {
+        guard let account = accounts.account else {
+            return accounts.proAvailable ? L10n.text("Feedback points and Pro codes") : L10n.text("Feedback points")
+        }
+        return L10n.text("%lld points", account.feedback.points)
+    }
+}
+#endif
+
 struct AccountSettingsRow: View {
     @State private var accounts = AccountStore.shared
     var body: some View {
@@ -630,6 +960,20 @@ struct AccountSettingsRow: View {
             return accounts.proAvailable ? L10n.text("Feedback points and Pro codes") : L10n.text("Feedback points")
         }
         let points = L10n.text("%lld points", account.feedback.points)
-        return accounts.isPro ? "\(L10n.text("Pro")) · \(points)" : points
+        return accounts.isPro ? "\(L10n.text("Pro")) · \(points)" : accounts.isCore ? "\(L10n.text("Core")) · \(points)" : points
     }
 }
+
+#if DEBUG
+/// `-qaPage account-feedback` (with `-qaAccounts` and `-qaAccountToken`): Settings › Account › Your Feedback by itself,
+/// to see its rows (the Pro tag) without a tap.
+struct QAAccountFeedback: View {
+    @State private var accounts = AccountStore.shared
+    var body: some View {
+        Group {
+            if let account = accounts.account { AccountView().feedbackPage(account.feedback) } else { ProgressView() }
+        }
+        .task { await accounts.refresh() }
+    }
+}
+#endif

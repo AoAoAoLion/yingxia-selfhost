@@ -74,7 +74,7 @@ struct PlaybackFailureTests {
         ]
         for (err, status, loopback) in samples {
             let english = PlaybackFailure.describe(err, httpStatus: status, isLoopback: loopback, language: "en").message
-            for language in ["zh-Hans", "zh-Hant", "ja"] {
+            for language in ["zh-Hans", "zh-Hant", "ja", "ko"] {
                 let localized = PlaybackFailure.describe(err, httpStatus: status, isLoopback: loopback, language: language).message
                 #expect(!localized.isEmpty)
                 #expect(localized != english)
@@ -202,6 +202,26 @@ struct PlaybackFailureTests {
         #expect(!PlaybackFailure.isLoopbackRefusal(local, errorCode: NSURLErrorTimedOut))
         #expect(!PlaybackFailure.isLoopbackRefusal(local, errorCode: nil))
         #expect(!PlaybackFailure.isLoopbackRefusal(remote, errorCode: NSURLErrorCannotConnectToHost))
+    }
+
+    @Test func tellsADeadLoopbackPortFromOneThatListens() async throws {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        #expect(descriptor >= 0)
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(descriptor, $0, length) == 0 && getsockname(descriptor, $0, &length) == 0 }
+        }
+        #expect(bound && listen(descriptor, 4) == 0)
+        let link = URL(string: "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))/video.mp4?id=1")!
+        #expect(await !PlaybackFailure.loopbackPortRefuses(link))
+        close(descriptor)
+        #expect(await PlaybackFailure.loopbackPortRefuses(link))
+        // Only loopback addresses are asked.
+        #expect(await !PlaybackFailure.loopbackPortRefuses(URL(string: "https://cdn.example.com/video.mp4")!))
     }
 
     @Test func offlineGuardBlocksAutomaticLineSwitchFromRawErrorAlone() {

@@ -6,6 +6,12 @@ import Testing
 @Suite struct BilibiliAPITests {
     private let origin = URL(string: "https://example.invalid/")!
 
+    @Test func shareAddressIsTheVideosPage() {
+        #expect(BilibiliAPI.pageURL(bvid: "BV1xx411c7mD")?.absoluteString == "https://www.bilibili.com/video/BV1xx411c7mD")
+        #expect(BilibiliAPI.pageURL(bvid: "season_123") == nil)
+        #expect(BilibiliAPI.pageURL(bvid: "BV1xx411c7mD/../x") == nil)
+    }
+
     @Test func creditLinksOpenTheirCategory() throws {
         let json: [String: JSONValue] = [
             "vod_id": .string("BV1"), "vod_name": .string("T"),
@@ -29,6 +35,21 @@ import Testing
         let saved = #"{"id":"a","name":"A","posterHeaders":{},"remarks":"","synopsis":"","episodes":[]}"#
         let video = try JSONDecoder().decode(Video.self, from: Data(saved.utf8))
         #expect(video.credits == nil)
+    }
+
+    @Test func tagIDsComeFromTheirOwnField() throws {
+        let json: [String: JSONValue] = [
+            "vod_id": .string("x"), "vod_name": .string("T"),
+            "vod_tag_ids": .string("羞耻:12, OL：35；bad, 空:, :9, only"),
+        ]
+        let video = try #require(Video(json: json, origin: origin))
+        // Half- and full-width separators both; incomplete pairs ("空:", ":9", "only") drop out.
+        #expect(video.tagIDs == ["羞耻": "12", "OL": "35"])
+        // Kept with the poster, and absent when the source gives no map.
+        #expect(video.keepingPoster(URL(string: "https://p.invalid/a.jpg")).tagIDs == video.tagIDs)
+        #expect(Video(json: ["vod_id": .string("x")], origin: origin)?.tagIDs == nil)
+        let saved = #"{"id":"a","name":"A","posterHeaders":{},"remarks":"","synopsis":"","episodes":[]}"#
+        #expect(try JSONDecoder().decode(Video.self, from: Data(saved.utf8)).tagIDs == nil)
     }
 
     @Test func spaceCategoriesNameTheirUP() {

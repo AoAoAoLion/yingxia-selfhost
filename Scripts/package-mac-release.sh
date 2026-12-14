@@ -16,8 +16,14 @@
 # Then Scripts/make-appcast.sh <version> adds the DMGs to the appcasts the app updates itself from.
 # One universal build (spider hosts from Scripts/build-universal-hosts.sh) is thinned into an Apple silicon and an
 # Intel package, so each download carries only its own architecture.
+# The widget extension (Contents/PlugIns/YingxiaWidgets.appex, Docs/widgets.md) is signed sandboxed with
+# Config/macOS/Widgets.entitlements, and it and the app share the team-prefixed App Group WWNM49L69R.<bundle ID>,
+# which a Developer ID app may use without a profile (--no-profile builds have it too).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Inject the private-script key vault (Docs/PRIVATE_SCRIPTS.md) so this release can open .yxpy/.yxjs scripts.
+# No-op (keeps the stub) without the private material; the check further down then fails loudly.
+Scripts/generate-script-vault.sh
 
 IDENTITY="Developer ID Application"
 NOTARY=()
@@ -46,13 +52,26 @@ if [ "$BUILD" = 1 ]; then
   Scripts/build-universal-hosts.sh
   Scripts/build-apple-ffmpeg.sh
   Scripts/build-apple-libass.sh
+  Scripts/build-apple-sherpa-onnx.sh
+  Scripts/build-apple-mpv.sh
   xcodegen generate >/dev/null
+  # Settings › Trakt: the Trakt app's Client ID from the environment, else from ~/.config/yingxia/trakt.env
+  # (TRAKT_CLIENT_ID=...). Without it the app has no Trakt.
+  if [ -z "${TRAKT_CLIENT_ID:-}" ] && [ -f "$HOME/.config/yingxia/trakt.env" ]; then . "$HOME/.config/yingxia/trakt.env"; fi
+  echo "== Trakt: $([ -n "${TRAKT_CLIENT_ID:-}" ] && echo on || echo 'off (no TRAKT_CLIENT_ID)')"
   xcodebuild -project TVBox.xcodeproj -scheme TVBox-macOS -configuration Release -derivedDataPath "$DERIVED" \
-    ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= build | tail -3
+    ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM= \
+    TRAKT_CLIENT_ID="${TRAKT_CLIENT_ID:-}" build | tail -3
 fi
 
 # Early macOS 27.2 betas crash at launch on back-deployed Foundation symbols (TestFlight 51/52 on iOS).
 Scripts/check-weak-imports.sh "$APP_BUILT/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP_BUILT/Contents/Info.plist")"
+# A release opens private scripts (Docs/PRIVATE_SCRIPTS.md): the build-injected key vault was generated
+# (Scripts/generate-script-vault.sh, run before xcodebuild).
+Scripts/generate-script-vault.sh --check >/dev/null || { echo "error: no private-script key vault embedded; run Scripts/generate-script-vault.sh before building (needs yingxia-accounts + ~/.config/yingxia/script-keys); see Docs/PRIVATE_SCRIPTS.md" >&2; exit 1; }
+WIDGETS_BUILT="$APP_BUILT/Contents/PlugIns/YingxiaWidgets.appex"
+test -d "$WIDGETS_BUILT" || { echo "missing the widget extension $WIDGETS_BUILT" >&2; exit 1; }
+Scripts/check-weak-imports.sh "$WIDGETS_BUILT/Contents/MacOS/YingxiaWidgets"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP_BUILT/Contents/Info.plist")
 OUT="build/release-mac/$VERSION"
 rm -rf "$OUT"; mkdir -p "$OUT"
@@ -72,11 +91,19 @@ HOST_ENT=Config/macOS/Hosts.entitlements
 sign() { codesign --force --timestamp --options runtime --sign "$IDENTITY" "$@"; }
 EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$UNIVERSAL/Contents/Info.plist")
 
+# The widgets' App Group (Info.plist's YingxiaAppGroup, set at build time): the app's entitlements and the extension's.
+GROUP=$(/usr/libexec/PlistBuddy -c 'Print YingxiaAppGroup' "$UNIVERSAL/Contents/Info.plist")
+[[ $GROUP == WWNM49L69R.* ]] || { echo "unexpected App Group '$GROUP'" >&2; exit 1; }
+WIDGETS_ENT="$OUT/widgets.entitlements"
+sed "s/\$(YINGXIA_APP_GROUP)/$GROUP/" Config/macOS/Widgets.entitlements > "$WIDGETS_ENT"
+APP_ENT="$OUT/app.entitlements"
+sed "s/\$(YINGXIA_APP_GROUP)/$GROUP/" Config/macOS/App.entitlements > "$APP_ENT"
+APP_SIGN=(--entitlements "$APP_ENT")
+
 # The app's own entitlements. A restricted one (iCloud) without a matching embedded profile stops the app from
 # launching, so check the profile before using it.
-APP_SIGN=()
 if [ -n "$PROFILE" ]; then
-  PROFILE_PLIST="$OUT/profile.plist"; APP_ENT="$OUT/app.entitlements"
+  PROFILE_PLIST="$OUT/profile.plist"
   security cms -D -i "$PROFILE" > "$PROFILE_PLIST"
   pb() { /usr/libexec/PlistBuddy -c "Print $1" "$2" 2>/dev/null || true; }
   TEAM=$(pb ':TeamIdentifier:0' "$PROFILE_PLIST")
@@ -113,6 +140,10 @@ if [ -n "$PROFILE" ]; then
 	<string>$TEAM</string>
 	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
 	<string>$KVS</string>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$GROUP</string>
+	</array>
 </dict>
 </plist>
 ENT
@@ -123,7 +154,6 @@ ENT
     echo "Sign in with Apple on"
   fi
   cp "$PROFILE" "$UNIVERSAL/Contents/embedded.provisionprofile"
-  APP_SIGN=(--entitlements "$APP_ENT")
   echo "iCloud sync on: $KVS"
 fi
 
@@ -168,10 +198,13 @@ for ARCH in arm64 x86_64; do
   SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
   rm -rf "$SPARKLE/XPCServices" "$SPARKLE/Versions/B/XPCServices"
 
-  # Inside-out: every Mach-O in the bundle except the main executable.
+  # Inside-out: every Mach-O in the bundle except the main executable and the widget extension's (signed with its
+  # bundle below, sandboxed and without the hosts' JIT entitlements).
+  WIDGETS="$APP/Contents/PlugIns/YingxiaWidgets.appex"
   count=0
   while IFS= read -r -d '' f; do
     [ "$f" = "$APP/Contents/MacOS/$EXECUTABLE" ] && continue
+    [ "$f" = "$WIDGETS/Contents/MacOS/YingxiaWidgets" ] && continue
     [[ $f == "$SPARKLE"/* ]] && continue
     file -b "$f" | grep -q '^Mach-O' || continue
     if [ -x "$f" ] && file -b "$f" | grep -q executable; then sign --entitlements "$HOST_ENT" "$f"; else sign "$f"; fi
@@ -182,8 +215,15 @@ for ARCH in arm64 x86_64; do
   sign "$SPARKLE/Versions/B/Autoupdate"
   sign "$SPARKLE/Versions/B/Updater.app"
   sign "$SPARKLE"
-  sign ${APP_SIGN[@]+"${APP_SIGN[@]}"} "$APP"
+  sign --entitlements "$WIDGETS_ENT" "$WIDGETS"
+  sign "${APP_SIGN[@]}" "$APP"
   codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | tail -2
+  # macOS loads a widget extension only sandboxed; the app and the extension must share the group.
+  ents=$(codesign -d --entitlements - --xml "$WIDGETS" 2>/dev/null)
+  [[ $ents == *"com.apple.security.app-sandbox"* && $ents == *"<string>$GROUP</string>"* ]] ||
+    { echo "$ARCH: the widget extension is not sandboxed in $GROUP" >&2; exit 1; }
+  codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -F "<string>$GROUP</string>" >/dev/null ||
+    { echo "$ARCH: the app lacks the App Group $GROUP" >&2; exit 1; }
   if [ -n "$PROFILE" ]; then
     codesign -d --entitlements - "$APP" 2>/dev/null | grep -q "$KVS" || { echo "$ARCH: the app lacks the iCloud entitlement" >&2; exit 1; }
   fi
@@ -206,6 +246,6 @@ for ARCH in arm64 x86_64; do
   fi
   rm -rf "$STAGE"
 done
-rm -rf "$OUT/universal" "$OUT/profile.plist" "$OUT/app.entitlements"
+rm -rf "$OUT/universal" "$OUT/profile.plist" "$OUT/app.entitlements" "$OUT/widgets.entitlements"
 (cd "$OUT" && shasum -a 256 *.dmg > SHA256SUMS.txt)
 echo "$OUT"; ls -lh "$OUT"

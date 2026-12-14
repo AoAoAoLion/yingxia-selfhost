@@ -117,7 +117,8 @@ import AVKit
         if let sent, context.episode(in: sent.episodes) != nil { video = sent }
         else { video = try await client.detail(context.videoID, cached: client.site.type == 3 || client.site.type == 4) }
         guard var episode = context.episode(in: video.episodes) else {
-            throw TVError.unsupported(L10n.text("The saved episode is no longer available from this source. Choose an episode again."))
+            // Which episode it was and how far in, as the player's own resume says (#5464).
+            throw TVError.unsupported(context.episodeUnavailableMessage(stoppedAt: position))
         }
         let resolved: Channel
         do { resolved = try await client.playback(episode) }
@@ -289,7 +290,7 @@ struct PlayOnButton: View {
     /// Casts to a DLNA TV from where it plays here, then pauses here (#749).
     private func send(to device: DLNADevice) {
         let playing = session.castChannel ?? channel
-        let position = session.isLive ? nil : session.player.currentTime().seconds
+        let position = session.isLive ? nil : session.currentSeconds
         // The show and the episode, unless the episode's name already says which show.
         let show = store.catalog(for: channel)?.video.name ?? ""
         let title = show.isEmpty || playing.name.contains(show) ? (playing.name.isEmpty ? show : playing.name)
@@ -310,7 +311,7 @@ struct PlayOnButton: View {
     }
 
     private func send(to receiver: PlayOnBrowser.Receiver) {
-        let position = session.isLive ? nil : session.player.currentTime().seconds
+        let position = session.isLive ? nil : session.currentSeconds
         let request = PlayOn.Request(sender: PlayOnDevice.name, channel: channel, position: position,
                                      video: store.catalog(for: channel)?.video)
         sending = receiver.name

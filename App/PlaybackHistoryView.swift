@@ -43,14 +43,13 @@ struct PlaybackHistoryView: View {
         #endif
         // Leaving the page gives up a title still being prepared.
         .onDisappear { if store.playing == nil { store.cancelResume() } }
-        .confirmationDialog(L10n.text("Remove selected history and its cached content?"), isPresented: $confirmsDelete, titleVisibility: .visible) {
-            Button(L10n.text("Remove from history"), role: .destructive) {
-                history.remove(deletionIDs); selected.subtract(deletionIDs); deletionIDs.removeAll()
-            }
-            .accessibilityIdentifier("history.confirmDelete")
-        } message: {
-            Text(L10n.text("Removing a title also clears its cached content and skip times."))
-        }
+        #if os(tvOS)
+        .historyDeleteConfirmation(isPresented: $confirmsDelete, perform: deleteChosen)
+        #endif
+    }
+
+    private func deleteChosen() {
+        history.remove(deletionIDs); selected.subtract(deletionIDs); deletionIDs.removeAll()
     }
 
     private var content: some View {
@@ -112,6 +111,7 @@ struct PlaybackHistoryView: View {
                         deletionIDs = Set(visibleEntries.map(\.id)); confirmsDelete = true
                     }
                 } label: { Label(L10n.text("More"), systemImage: "ellipsis") }
+                .historyDeleteConfirmation(isPresented: $confirmsDelete, perform: deleteChosen)
             }
         }
     }
@@ -127,6 +127,7 @@ struct PlaybackHistoryView: View {
                     Label(L10n.text("Delete selected (%lld)", selected.count), systemImage: "trash").lineLimit(1).fixedSize()
                 }
                 .controlButton(prominent: true).disabled(selected.isEmpty).accessibilityIdentifier("history.deleteSelected")
+                .historyDeleteConfirmation(isPresented: $confirmsDelete, perform: deleteChosen)
             }
         }
         .appControlSize(.large)
@@ -137,8 +138,9 @@ struct PlaybackHistoryView: View {
 
     #if os(tvOS)
     @ViewBuilder private var actions: some View {
+            let all = !entries.isEmpty && selected.isSuperset(of: entries.map(\.id))
             if managing {
-                Button(L10n.text("Select all")) { selected = Set(entries.map(\.id)) }
+                Button(L10n.text(all ? "Deselect All" : "Select all")) { selected = all ? [] : Set(entries.map(\.id)) }
                     .controlButton().accessibilityIdentifier("history.selectAll")
                 Button { deletionIDs = selected; confirmsDelete = true } label: {
                     Label(L10n.text("Delete selected (%lld)", selected.count), systemImage: "trash").lineLimit(1).fixedSize()
@@ -174,11 +176,15 @@ enum HistoryMetrics {
     #else
     static let card: CGFloat = 120
     #endif
+    /// Continue Watching on Watch Now: 16:9 cards twice as wide. The History page keeps portrait covers.
+    static let landscapeCard = card * 2
+    static let landscapeShape: CGFloat = 16.0 / 9.0
 }
 
 enum HistoryFormat {
     static func status(_ entry: PlaybackHistoryEntry) -> String {
-        entry.completed ? L10n.text("Finished · Watch again") : L10n.text("Continue from %@", EpisodeSkipSettings.formatTime(entry.position))
+        entry.isWatched ? L10n.text("Watched")
+            : entry.completed ? L10n.text("Finished · Watch again") : L10n.text("Continue from %@", EpisodeSkipSettings.formatTime(entry.position))
     }
 }
 
@@ -196,9 +202,17 @@ struct HistoryCard: View {
     /// Whether the card is selected while managing history; nil outside managing.
     var selection: Bool? = nil
     var details = false
+    var posterAspectRatio: CGFloat = 2.0 / 3.0
+    var cardWidth: CGFloat = HistoryMetrics.card
     /// Replaces resuming, for managing.
     var action: (() -> Void)? = nil
     @State private var hovering = false
+    /// The TMDB work a Cloud Files folder's history entry found (#2894): its context carries no poster and the raw
+    /// folder name, while the file list and poster wall look the title up through CloudPosters.
+    @State private var cloudWork: CloudPosters.Work?
+    /// A landscape card's TMDB backdrop, when this device already matched the title (never a new search).
+    @State private var backdrop: URL?
+    private var landscape: Bool { posterAspectRatio > 1 }
     @AppStorage(HistoryFileDetails.key) private var showsFileDetails = false
     /// Touch has no hover, so the empty heart stays available there. The remote cannot press a heart on a card (the
     /// card's menu has Like), so Apple TV shows only a saved one.
@@ -239,6 +253,27 @@ struct HistoryCard: View {
         .onHover { hovering = $0 }
         .animation(.smooth(duration: 0.15), value: hovering)
         #endif
+        // Only cards on screen ask; one scrolled away before its turn gives the turn up.
+        .task(id: entry.id) {
+            if landscape { await lookUpBackdrop() }
+            await lookUpCloudPoster()
+        }
+    }
+
+    /// A Cloud Files folder's history entry carries no poster and the raw folder name (#2894), so its card looks the
+    /// title up the same way the file list and poster wall do. Other entries already carry a poster and skip this.
+    private func lookUpCloudPoster() async {
+        guard entry.context.poster == nil, entry.context.sourceKey == CloudFiles.sourceKey else { return }
+        let name = MediaName(entry.context.videoName, isFile: false)
+        guard name.isTitle else { return }
+        if let found = await CloudPosters.shared.work(for: name), !Task.isCancelled { cloudWork = found }
+    }
+
+    /// Landscape cards show the title's TMDB backdrop when its page already matched it, as Up Next does; otherwise the
+    /// title's own cover, which stands whole over a blur of itself when it is portrait (`PosterImage.shape`).
+    private func lookUpBackdrop() async {
+        guard backdrop == nil, let found = await WatchNowHeroState.knownDetails(entry.context)?.backdrop, !Task.isCancelled else { return }
+        backdrop = found
     }
 
     /// Remove control, rose under the pointer. A pointer shows it; the context menu stays for touch and the remote.
@@ -263,7 +298,7 @@ struct HistoryCard: View {
     private var detailsRoute: Route? {
         guard action == nil, openDetails != nil, let client = store.historyClient(entry) else { return nil }
         #if os(iOS)
-        if WatchPage.applies(horizontalSizeClass, verticalSizeClass) { return nil }
+        if WatchPage.applies(horizontalSizeClass, verticalSizeClass), !store.resumesInMusicPlayer(entry, client: client) { return nil }
         #endif
         let video = entry.listVideo
         return Route { AnyView(VideoDetailView(video: video, client: client)) }
@@ -273,7 +308,9 @@ struct HistoryCard: View {
         Group {
             #if os(iOS)
             // On an iPhone the title's watch page opens and resumes it at the top (`VideoDetailView`).
-            if action == nil, WatchPage.applies(horizontalSizeClass, verticalSizeClass), let client = store.historyClient(entry) {
+            // A listening source's episode resumes in the music player instead, with no page under it (#3407).
+            if action == nil, WatchPage.applies(horizontalSizeClass, verticalSizeClass), let client = store.historyClient(entry),
+               !store.resumesInMusicPlayer(entry, client: client) {
                 NavigationLink(value: Route { AnyView(VideoDetailView(video: entry.listVideo, client: client, resume: entry)) }) { cardLabel }
                     .cardButton()
             } else {
@@ -308,8 +345,16 @@ struct HistoryCard: View {
 
     private var cardLabel: some View {
         VStack(alignment: centredCaptions ? .center : .leading, spacing: 8) {
-            Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay { PosterImage(url: entry.context.poster, headers: entry.context.posterHeaders ?? [:]) }
+            Color.clear.aspectRatio(posterAspectRatio, contentMode: .fit)
+                .overlay {
+                    if let backdrop {
+                        PosterImage(url: backdrop)
+                    } else {
+                        PosterImage(url: entry.context.poster ?? cloudWork?.poster, headers: entry.context.posterHeaders ?? [:],
+                                    shape: landscape ? posterAspectRatio : nil)
+                    }
+                }
+                #if os(tvOS)
                 .coverOverlay(alignment: .bottom) {
                     if entry.duration > 0 {
                         // White on the artwork, as in the TV app: the accent is near-black in light mode.
@@ -320,6 +365,14 @@ struct HistoryCard: View {
                         .frame(height: 5).padding(10)
                     }
                 }
+                #else
+                // A ring and the percentage in the corner, smaller than a bar across the cover's foot.
+                .coverOverlay(alignment: .bottomTrailing) {
+                    if entry.duration > 0 {
+                        HistoryProgressBadge(progress: entry.progress, finished: entry.completed).padding(8)
+                    }
+                }
+                #endif
                 .coverOverlay(alignment: .topTrailing) {
                     if let selection {
                         Image(systemName: selection ? "checkmark.circle.fill" : "circle")
@@ -338,9 +391,26 @@ struct HistoryCard: View {
                         }
                     }
                 }
+                #if os(macOS)
+                // A play button in the middle under the pointer (#3688): a click on the card already resumes, but
+                // nothing on it said so. Drawn in the card's own button, so a click on it resumes as the card does;
+                // not while managing, nor over the spinner of a title being prepared.
+                .overlay {
+                    if hovering, selection == nil, action == nil, store.resumingHistoryID != entry.id {
+                        Image(systemName: "play.fill").font(.system(size: 20, weight: .bold)).foregroundStyle(.white)
+                            .offset(x: 1.5)
+                            .frame(width: 52, height: 52)
+                            .background(Circle().fill(.black.opacity(0.55)))
+                            .overlay(Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
+                            .transition(.opacity)
+                            .accessibilityHidden(true)
+                    }
+                }
+                #endif
                 .posterClip(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .opacity(selection == false ? 0.6 : 1)
-            Text(entry.context.videoName).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+            Text(cloudWork?.name ?? entry.context.videoName).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
                 .cardCaption()
             if details {
                 Text("\(episodeLabel) · \(SourceLabel(entry.context.sourceName).text)")
@@ -348,11 +418,11 @@ struct HistoryCard: View {
                 Text(HistoryFormat.status(entry)).font(.caption).monospacedDigit().foregroundStyle(.tertiary).lineLimit(1)
                     .cardCaption()
             } else {
-                // The bar on the poster already says how far; the line names the episode.
+                // The poster already says how far; the line names the episode.
                 Text(episodeLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1).cardCaption()
             }
         }
-        .frame(width: details ? nil : HistoryMetrics.card)
+        .frame(width: details ? nil : cardWidth)
         .frame(maxWidth: details ? .infinity : nil, alignment: .leading)
     }
 
@@ -370,7 +440,53 @@ struct HistoryCard: View {
             Button(L10n.text("Show Details"), systemImage: "info.circle") { openDetails?(details) }
         }
         FavoriteMenuButton(item: entry.favoriteItem(), name: entry.context.videoName)
+        WatchedMenuButtons(context: entry.context, wholeTitle: true)
         Button(L10n.text("Remove from history"), systemImage: "trash", role: .destructive) { store.playbackHistory.remove(entry.id) }
+    }
+}
+
+/// Mark as Watched and Mark as Unwatched in a title's or an episode's menu (#3833), as Infuse has them. History keeps
+/// one entry per title: the episode watched last and where it stopped. A title marked watched leaves Continue Watching
+/// until it is played again; an episode marked watched is finished, so the title's page and Continue Watching go on
+/// with the next one, as after playing it through, and its line's last episode marks the whole title. Unwatched
+/// forgets where the title stopped. Both change the history as playing does, so they sync as it does. Incognito
+/// remembers nothing, so it has neither.
+struct WatchedMenuButtons: View {
+    @Environment(Store.self) private var store
+    let context: PlaybackHistoryContext
+    /// The whole title (a Continue Watching or History card) rather than one of its episodes.
+    var wholeTitle = false
+    /// For an episode: it is the last on its line, so watching it finishes the title.
+    var lastEpisode = false
+    var body: some View {
+        if Incognito.shared.remembers {
+            let entry = store.playbackHistory.entries.first { $0.id == context.id }
+            let here = entry.map { $0.context.episodeID == context.episodeID && $0.context.episodeFlag == context.episodeFlag } ?? false
+            let watched = wholeTitle ? entry?.isWatched == true : here && entry?.completed == true
+            if !watched {
+                Button(L10n.text("Mark as Watched"), systemImage: "checkmark.circle") {
+                    store.playbackHistory.markWatched(context, title: wholeTitle || lastEpisode)
+                }
+            }
+            if let entry, wholeTitle || here {
+                Button(L10n.text("Mark as Unwatched"), systemImage: "circle") { store.playbackHistory.markUnwatched(entry.id) }
+            }
+        }
+    }
+}
+
+extension View {
+    /// Asks before removing history. Off Apple TV it hangs on the button that asked (the selection bar's Delete or
+    /// the bar's More menu, never both on screen): an iPad shows it as a popover pointing at its source, and hung on
+    /// the whole page it pointed at the top edge, under the tab bar, its title cut off and its message gone (#3446).
+    /// Shared with Watch Now's Clear history button (#3520), so the same confirmation guards both places.
+    func historyDeleteConfirmation(isPresented: Binding<Bool>, perform: @escaping () -> Void) -> some View {
+        confirmationDialog(L10n.text("Remove selected history and its cached content?"), isPresented: isPresented, titleVisibility: .visible) {
+            Button(L10n.text("Remove from history"), role: .destructive, action: perform)
+                .accessibilityIdentifier("history.confirmDelete")
+        } message: {
+            Text(L10n.text("Removing a title also clears its cached content and skip times."))
+        }
     }
 }
 
@@ -397,3 +513,35 @@ private struct HistoryDetailsDestination: ViewModifier {
             }
     }
 }
+
+#if !os(tvOS)
+/// How far a title got, in its cover's corner: a ring and the percentage on a dark plate; to the end, a checkmark.
+struct HistoryProgressBadge: View {
+    let progress: Double
+    var finished = false
+    var body: some View {
+        let value = min(max(progress, 0), 1)
+        HStack(spacing: 4) {
+            if finished {
+                Image(systemName: "checkmark").font(.system(size: 9, weight: .heavy))
+            } else {
+                ZStack {
+                    Circle().stroke(.white.opacity(0.3), lineWidth: 2)
+                    Circle().trim(from: 0, to: max(value, 0.03))
+                        .stroke(.white, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+                .frame(width: 11, height: 11)
+                Text(value.formatted(.percent.precision(.fractionLength(0))))
+            }
+        }
+        .font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit()
+        .foregroundStyle(.white)
+        .padding(.horizontal, finished ? 5 : 6).frame(minWidth: 20, minHeight: 20)
+        .background(Capsule().fill(.black.opacity(0.55)))
+        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(finished ? L10n.text("Watched") : value.formatted(.percent.precision(.fractionLength(0))))
+    }
+}
+#endif

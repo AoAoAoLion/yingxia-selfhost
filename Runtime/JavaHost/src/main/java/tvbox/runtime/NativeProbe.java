@@ -205,7 +205,7 @@ public class NativeProbe extends AbstractJni {
         if (fty == null) return initializeStandard(input, jar, cache, bridge, accounts);
         File library = fty.toFile();
         File root = new File(session, "guest"); root.mkdirs();
-        AndroidEmulator emulator = new HeadlessAndroidEmulator(root);
+        AndroidEmulator emulator = HeadlessAndroidEmulator.start(root);
         {
             emulator.setTimeout(10_000_000L);
             emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
@@ -312,7 +312,14 @@ public class NativeProbe extends AbstractJni {
         var spider = (com.github.catvod.crawler.Spider)loader.loadClass("com.github.catvod.spider." + api.substring(4)).getDeclaredConstructor().newInstance();
         spider.siteKey = input.optString("key");
         attachSdk(spider);
-        spider.init(context, bridge.cloudExtension(input.optString("ext"), accounts, spider.getClass()));
+        HttpDiagnostics.beginInitialization(OpeningGate.cancelled(input));
+        try {
+            HttpDiagnostics.checkpoint();
+            spider.init(context, bridge.cloudExtension(input.optString("ext"), accounts, spider.getClass()));
+            HttpDiagnostics.checkpoint();
+        } finally {
+            HttpDiagnostics.endRequest();
+        }
         bridge.setDriveProxy(loader);
         bridge.setProxy(params -> {
             // FongMi's new SDK: Spider.proxyUrl() addresses the source's own proxy with do=jar.

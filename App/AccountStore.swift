@@ -10,8 +10,11 @@ import TVCore
     static let shared = AccountStore()
 
     private(set) var account: Account?
-    /// A Telegram sign-in waiting for the person to tap Start in the bot.
+    /// A Telegram sign-in waiting for the person to tap Start in the bot. Kept in the keychain (#5918): leaving the
+    /// account page, or the app being reclaimed while the person is in Telegram, used to lose it — the bot said
+    /// signed in and the app never claimed it.
     private(set) var telegramLogin: AccountService.TelegramLogin?
+    private var waitingForTelegram = false
     private(set) var busy = false
     private var refreshed: Date?
     private var sandboxAppTransaction: Bool?
@@ -23,6 +26,7 @@ import TVCore
         // The keychain outlives the app on iPhone and Apple TV: an app installed again starts signed out.
         if !UserDefaults.standard.bool(forKey: Self.ownsKeychainKey) {
             AccountKeychain.save(nil)
+            AccountKeychain.saveTelegramLogin(nil)
             UserDefaults.standard.set(true, forKey: Self.ownsKeychainKey)
         }
         #if DEBUG
@@ -32,6 +36,16 @@ import TVCore
         if AccountKeychain.token() != nil, let data = UserDefaults.standard.data(forKey: Self.cacheKey) {
             account = try? JSONDecoder().decode(Account.self, from: data)
         }
+        // A sign-in started before the app went away, still within its expiry: `resumeTelegram` claims it.
+        if let login = AccountKeychain.telegramLogin() {
+            if Date().timeIntervalSince1970 <= login.expires { telegramLogin = login }
+            else { AccountKeychain.saveTelegramLogin(nil) }
+        }
+    }
+
+    private func setTelegramLogin(_ login: AccountService.TelegramLogin?) {
+        telegramLogin = login
+        AccountKeychain.saveTelegramLogin(login)
     }
 
     var signedIn: Bool { account != nil }
@@ -58,6 +72,15 @@ import TVCore
     }
     var isPro: Bool { proUntil != nil }
     var isLifetime: Bool { (proUntil?.timeIntervalSince1970 ?? 0) >= 253_402_300_799 }
+
+    /// When Core ends: Pro's feedback perks, given by the developer. Only for someone who isn't Pro (Pro shows instead).
+    var coreUntil: Date? {
+        guard !isPro, let core = account?.core, core.active, let seconds = core.until else { return nil }
+        let until = Date(timeIntervalSince1970: seconds)
+        return until > Date() ? until : nil
+    }
+    var isCore: Bool { coreUntil != nil }
+    var isCoreLifetime: Bool { (coreUntil?.timeIntervalSince1970 ?? 0) >= 253_402_300_799 }
 
     private func keep(_ account: Account?) {
         self.account = account
@@ -96,7 +119,7 @@ import TVCore
     private func signedOutLocally() {
         AccountKeychain.save(nil)
         keep(nil)
-        telegramLogin = nil
+        setTelegramLogin(nil)
     }
 
     /// Reads the account again; `force` even when it was read in the last few minutes. Signs out locally when the
@@ -129,15 +152,27 @@ import TVCore
     func startTelegram() async throws {
         busy = true
         defer { busy = false }
-        telegramLogin = try await AccountService.startTelegram(token: AccountKeychain.token())
+        setTelegramLogin(try await AccountService.startTelegram(token: AccountKeychain.token()))
     }
 
-    func cancelTelegram() { telegramLogin = nil }
+    func cancelTelegram() { setTelegramLogin(nil) }
+
+    /// Claims a pending sign-in without the account page: TVBoxApp calls it whenever the app becomes active, so a
+    /// sign-in the bot confirmed while the app was away (or gone) still lands (#5918). The account page's own wait
+    /// runs alongside; whichever sees the sign-in first finishes it, the other finds it claimed.
+    func resumeTelegram() {
+        guard telegramLogin != nil, !waitingForTelegram else { return }
+        waitingForTelegram = true
+        Task {
+            defer { waitingForTelegram = false }
+            try? await waitForTelegram()
+        }
+    }
 
     /// Asks every two seconds until the bot has seen the sign-in, it expires, or `cancelTelegram()`.
     func waitForTelegram() async throws {
         while let login = telegramLogin, !Task.isCancelled {
-            if Date().timeIntervalSince1970 > login.expires { telegramLogin = nil; throw AccountService.Failure.expired }
+            if Date().timeIntervalSince1970 > login.expires { setTelegramLogin(nil); throw AccountService.Failure.expired }
             // A check that fails on the way (no network, or the app suspended while the person is in Telegram) isn't the
             // end: keep waiting until the code expires.
             let signIn: AccountService.SignIn?
@@ -149,7 +184,7 @@ import TVCore
             }
             if let signIn {
                 guard telegramLogin?.code == login.code else { return }
-                telegramLogin = nil
+                setTelegramLogin(nil)
                 finish(signIn)
                 refreshed = Date()
                 return
@@ -171,6 +206,96 @@ import TVCore
             signedOutLocally()
             throw AccountService.Failure.signedOut
         }
+    }
+
+    /// An ifdian order number: the Pro it paid for comes into this account. The order's other codes, if any.
+    func attachOrder(_ order: String) async throws -> [String] {
+        guard let token = AccountKeychain.token() else { throw AccountService.Failure.signedOut }
+        busy = true
+        defer { busy = false }
+        do {
+            let result = try await AccountService.attachOrder(order, token: token)
+            keep(result.account)
+            return result.gifts
+        } catch AccountService.Failure.signedOut {
+            signedOutLocally()
+            throw AccountService.Failure.signedOut
+        }
+    }
+
+    /// Settings › Account's switch for the Supporters list.
+    func setSupporterShown(_ shown: Bool) async throws {
+        guard let token = AccountKeychain.token() else { throw AccountService.Failure.signedOut }
+        busy = true
+        defer { busy = false }
+        do {
+            keep(try await AccountService.setSupporterShown(shown, token: token))
+        } catch AccountService.Failure.signedOut {
+            signedOutLocally()
+            throw AccountService.Failure.signedOut
+        }
+        SupporterList.shared.forget()
+    }
+
+    // MARK: Audiences (yingxia-accounts src/social.ts)
+
+    /// The picture picked on the member card goes to the server too, so others see it in titles' audiences.
+    func uploadAvatar(_ jpeg: Data) async throws {
+        keep(try await withSession(busy: false) { try await AccountService.uploadAvatar(jpeg, token: $0) })
+    }
+
+    func removeAvatar() async throws {
+        keep(try await withSession(busy: false) { try await AccountService.removeAvatar(token: $0) })
+    }
+
+    /// Settings › Account's switch: share what you watch in titles' audiences; off also removes what was shared.
+    func setSharing(_ sharing: Bool) async throws {
+        keep(try await withSession { try await AccountService.setSharing(sharing, token: $0) })
+    }
+
+    func setHistoryShown(_ shown: Bool) async throws {
+        keep(try await withSession { try await AccountService.setHistoryShown(shown, token: $0) })
+    }
+
+    /// Recommends a title with a note (on the profile, and at its own web page); again for the same title changes the
+    /// note and keeps the link.
+    func recommend(work: String, note: String) async throws -> Audience.Recommendation {
+        try await withSession(busy: false) { try await AccountService.recommend(work: work, note: note, token: $0) }
+    }
+
+    func deleteRecommendation(_ id: String) async throws {
+        try await withSession(busy: false) { try await AccountService.deleteRecommendation(id, token: $0) }
+    }
+
+    func reportRecommendation(_ id: String) async throws {
+        try await withSession(busy: false) { try await AccountService.reportRecommendation(id, token: $0) }
+    }
+
+    // MARK: Yingxia Pro on TestFlight (Settings › Account › Join Yingxia Pro on TestFlight)
+
+    /// Runs a call with the session; a session the server no longer knows signs out here too.
+    private func withSession<T>(busy showsBusy: Bool = true, _ work: (String) async throws -> T) async throws -> T {
+        guard let token = AccountKeychain.token() else { throw AccountService.Failure.signedOut }
+        if showsBusy { busy = true }
+        defer { if showsBusy { busy = false } }
+        do {
+            return try await work(token)
+        } catch AccountService.Failure.signedOut {
+            signedOutLocally()
+            throw AccountService.Failure.signedOut
+        }
+    }
+
+    func proTestFlight() async throws -> ProTestFlight {
+        try await withSession(busy: false) { try await AccountService.proTestFlight(token: $0) }
+    }
+
+    func sendTestFlightCode(_ email: String) async throws -> ProTestFlight {
+        try await withSession { try await AccountService.sendTestFlightCode(email: email, token: $0) }
+    }
+
+    func confirmTestFlight(_ code: String) async throws -> (invited: String, previous: String?, status: ProTestFlight) {
+        try await withSession { try await AccountService.confirmTestFlight(code: code, token: $0) }
     }
 
     func signOut() async {

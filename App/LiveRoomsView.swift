@@ -6,8 +6,11 @@ import TVCore
 struct LivePlatformView: View {
     let platform: LivePlatform
     var initialQuery = ""
+    @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var areas: [LiveArea] = []
+    @State private var areaGroups: [LiveAreaGroup] = []
+    @State private var selectedGroup: LiveAreaGroup?
     @State private var area: LiveArea?
     @State private var rooms: [LiveRoom] = []
     @State private var page = 0
@@ -83,19 +86,49 @@ struct LivePlatformView: View {
         }
     }
 
+    private var areaPinScope: String { PinnedTabs.scope(kind: "livePlatform", owner: platform.id) }
     @ViewBuilder private var browse: some View {
         if platform.account == "douyin" && !searchable { DouyinSignInBanner() }
-        if areas.count > 1 {
-            ChipRow {
+        if areaGroups.count > 1 {
+            ChipRow(scrollTo: selectedGroup?.id) {
+                // Lazy: a platform can list hundreds of categories, and hundreds of glass chips made at once in one
+                // glass container stuttered as the row scrolled (#3587). Only the chips in view are made.
                 GlassGroup(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(areas) { value in
-                            Chip(title: value.name, selected: area == value) { select(value) }
+                    LazyHStack(spacing: 8) {
+                        ForEach(store.pinnedTabs.arrange(areaGroups, scope: areaPinScope, id: \.id)) { group in
+                            let pinned = store.pinnedTabs.contains(scope: areaPinScope, id: group.id)
+                            Chip(title: ContentText.display(group.name), selected: selectedGroup?.id == group.id, symbol: pinned ? "pin.fill" : nil) { select(group) }
+                                .id(group.id)
+                                .pinTabMenu(pinned: pinned) {
+                                    store.pinnedTabs.toggle(scope: areaPinScope, id: group.id)
+                                    if !pinned { select(group) }
+                                }
                         }
                     }
                 }.padding(.vertical, 4)
             }
-        } else if areas.isEmpty && loader != nil { ChipSkeletonRow() }
+        } else if areaGroups.isEmpty && loader != nil {
+            ChipSkeletonRow()
+        }
+        if let selectedGroup, selectedGroup.isHierarchical, selectedGroup.areas.count > 1 {
+            // Second-level areas pin within their own group, never across the platform's other groups.
+            let subPinScope = areaPinScope + "|" + selectedGroup.id
+            ChipRow(scrollTo: area?.id) {
+                GlassGroup(spacing: 8) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(store.pinnedTabs.arrange(selectedGroup.areas, scope: subPinScope, id: \.id)) { value in
+                            let pinned = store.pinnedTabs.contains(scope: subPinScope, id: value.id)
+                            Chip(title: ContentText.display(value.name), selected: area == value, symbol: pinned ? "pin.fill" : nil) { select(value) }
+                                .id(value.id)
+                                .pinTabMenu(pinned: pinned) {
+                                    store.pinnedTabs.toggle(scope: subPinScope, id: value.id)
+                                    if !pinned { select(value) }
+                                }
+                        }
+                    }
+                }.padding(.vertical, 4)
+            }
+        }
         if let error {
             #if !os(tvOS)
             if needsSignIn, signInFlow != nil || qrPlan != nil || deviceCode {
@@ -158,17 +191,24 @@ struct LivePlatformView: View {
 
     private func reload() {
         loader?.cancel()
-        areas = []; rooms = []; page = 0; exhausted = false; error = nil; needsSignIn = false; feed = nil
+        areas = []; areaGroups = []; selectedGroup = nil; rooms = []; page = 0; exhausted = false; error = nil; needsSignIn = false; feed = nil
         loader = Task {
             do {
-                let found = try await LiveCatalog.areas(platform)
+                let found = try await LiveCatalog.areaGroups(platform)
                 guard !Task.isCancelled else { return }
-                areas = found
-                var chosen = found.first
+                areaGroups = found
+                areas = found.flatMap(\.areas)
+                // Pinned groups come first; so do a group's pinned areas.
+                var group = store.pinnedTabs.firstPinned(found, scope: areaPinScope, id: \.id) ?? found.first
+                var chosen = group.flatMap { store.pinnedTabs.firstPinned($0.areas, scope: areaPinScope + "|" + $0.id, id: \.id) ?? $0.areas.first }
                 #if DEBUG
                 // `-qaLiveArea <name>` opens that area, for screenshots.
-                if let name = UserDefaults.standard.string(forKey: "qaLiveArea"), let match = found.first(where: { $0.name == name }) { chosen = match }
+                if let name = UserDefaults.standard.string(forKey: "qaLiveArea"), let match = areas.first(where: { $0.name == name }) {
+                    chosen = match
+                    group = found.first(where: { $0.areas.contains(match) })
+                }
                 #endif
+                selectedGroup = group
                 area = chosen
                 loader = nil
                 more()
@@ -180,11 +220,26 @@ struct LivePlatformView: View {
         }
     }
 
+    private func select(_ group: LiveAreaGroup) {
+        guard group.id != selectedGroup?.id, let first = defaultArea(in: group) else { return }
+        selectedGroup = group
+        selectArea(first)
+    }
+
     private func select(_ value: LiveArea) {
         guard value != area else { return }
+        if let group = areaGroups.first(where: { $0.areas.contains(value) }) { selectedGroup = group }
+        selectArea(value)
+    }
+
+    private func selectArea(_ value: LiveArea) {
         loader?.cancel(); loader = nil
         area = value; rooms = []; page = 0; exhausted = false; error = nil; feed = nil
         more()
+    }
+
+    private func defaultArea(in group: LiveAreaGroup) -> LiveArea? {
+        group.areas.first { ["全部", "all", "全部直播"].contains($0.name.lowercased()) } ?? group.areas.first
     }
 
     /// The next page of the selected area.
@@ -329,7 +384,9 @@ private struct LiveRoomSearch: View {
             }
         }
         .task(id: query) {
-            searching = true; error = nil
+            // The view is reused as query changes; drop the last keyword's rooms so they don't show as this
+            // keyword's while the new search is debounced and in flight (as LiveSearchResults does below).
+            searching = true; error = nil; rooms = []
             // Wait for the typing to pause.
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
@@ -401,14 +458,8 @@ struct LiveSearchResults: View {
             await withTaskGroup(of: (LivePlatform, Result<[LiveRoom], Error>).self) { group in
                 for platform in platforms {
                     group.addTask {
-                        // Explicit do/catch: `Result { }` takes a synchronous body, so the await inside it
-                        // no longer type-checks on Swift 6.2.
-                        do {
-                            let rooms = try await LiveCatalog.search(platform, keyword: query)
-                            return (platform, Result<[LiveRoom], Error>.success(rooms))
-                        } catch {
-                            return (platform, Result<[LiveRoom], Error>.failure(error))
-                        }
+                        do { return (platform, .success(try await LiveCatalog.search(platform, keyword: query))) }
+                        catch { return (platform, .failure(error)) }
                     }
                 }
                 for await (platform, result) in group where !Task.isCancelled {
@@ -495,9 +546,9 @@ struct LiveRoomCard: View {
                                 .padding(6).glassSurface(.regular.tint(.black.opacity(0.45)), in: Circle()).padding(8)
                         }
                     }
-                Text(room.title.isEmpty ? room.host : room.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Text(ContentText.display(room.title.isEmpty ? room.host : room.title)).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(1).truncationMode(.tail).cardCaption()
-                Text([room.host, room.area].filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(ContentText.display([room.host, room.area].filter { !$0.isEmpty }.joined(separator: " · "))).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     .cardCaption()
             }
             // Cards in a row share its height; a one-line title leaves the space below, not between.
@@ -618,7 +669,7 @@ struct LivePlatformCard: View {
             HStack(spacing: 10) {
                 if let room {
                     // A phone's card has room for the audience only.
-                    if !Self.compact || room.online == 0 { Text(room.host.isEmpty ? room.title : room.host).lineLimit(1) }
+                    if !Self.compact || room.online == 0 { Text(ContentText.display(room.host.isEmpty ? room.title : room.host)).lineLimit(1) }
                     if room.online > 0 {
                         Label(room.online.formatted(.number.notation(.compactName)), systemImage: "person.2.fill")
                             .labelStyle(.titleAndIcon).lineLimit(1).layoutPriority(1)

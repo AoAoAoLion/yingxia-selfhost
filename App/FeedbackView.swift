@@ -3,6 +3,9 @@ import TVCore
 import UniformTypeIdentifiers
 #if os(iOS)
 import PhotosUI
+import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Where people talk with the developer and each other, besides Send Feedback's public issues.
@@ -27,6 +30,8 @@ struct FeedbackView: View {
     @AppStorage(Feedback.includeDetailsKey) private var includeDetails = true
     @State private var sending = false
     @State private var sent: Feedback.Issue?
+    /// The shown issue is one an identical message already opened, not a new one (#2322).
+    @State private var alreadySent = false
     @State private var error: String?
     @State private var history: [Feedback.Sent] = []
     @State private var statuses: [Int: Feedback.Status] = [:]
@@ -47,6 +52,10 @@ struct FeedbackView: View {
     static var logNote: String {
         L10n.text("The diagnostic log goes to the developer only, not into the public issue. It helps find what went wrong.")
     }
+    /// Said above the Send button: what goes along besides the message, and where to switch it off (#6010).
+    static var attachedNote: String {
+        L10n.text("Also sent with your feedback: the diagnostic log (only the developer sees it), and the subscription list and recently played shown under Included Details (they appear in the public issue). To leave them out, turn off Included Details and Attach Diagnostic Log before you send.")
+    }
     static var mediaNote: String {
         L10n.text("Pictures and videos you add appear in the public issue, without where they were taken.")
     }
@@ -57,7 +66,12 @@ struct FeedbackView: View {
         Feedback.context(subscriptions: store.subscriptions, errors: store.subscriptionErrors, history: store.playbackHistory.entries)
     }
     private var empty: Bool { message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private var thanks: String? { sent.map { L10n.text("Thanks! Your feedback is issue #%lld.", $0.number) } }
+    private var thanks: String? {
+        sent.map { issue in
+            let line = alreadySent ? L10n.text("Already sent as issue #%lld.", issue.number) : L10n.text("Thanks! Your feedback is issue #%lld.", issue.number)
+            return MemberTag.Kind(tier: issue.tier).map { line + " " + $0.note } ?? line
+        }
+    }
     private var sendingTitle: String {
         progress.map { L10n.text("Uploading… %@", $0.formatted(.percent.precision(.fractionLength(0)))) } ?? L10n.text("Sending…")
     }
@@ -102,7 +116,7 @@ struct FeedbackView: View {
         #if os(tvOS)
         // The note goes under the rows: the hero's subtitle stops at three lines.
         TVSettingsSubpage(symbol: "bubble.left.and.text.bubble.right", title: L10n.text("Send Feedback")) {
-            TVSettingsSection(title: L10n.text("Feedback"), footer: [error ?? thanks, Self.note].compactMap { $0 }.joined(separator: "\n\n")) {
+            TVSettingsSection(title: L10n.text("Feedback"), footer: [error ?? thanks, includeDetails || attachLog ? Self.attachedNote : nil, Self.note].compactMap { $0 }.joined(separator: "\n\n")) {
                 TVSettingsAction(title: L10n.text("Type"), value: kind.title) {
                     let kinds = Feedback.Kind.allCases
                     kind = kinds[((kinds.firstIndex(of: kind) ?? 0) + 1) % kinds.count]
@@ -124,7 +138,10 @@ struct FeedbackView: View {
                     ForEach(history.prefix(Feedback.checked)) { item in
                         let status = statuses[item.number]
                         let unread = (status?.replies.count ?? 0) > item.seen
-                        TVSettingsAction(title: "#\(item.number) \(item.title)", value: unread ? L10n.text("New Reply") : status?.progress.title,
+                        let tag = MemberTag.Kind(tier: status?.tier ?? item.tier)
+                        let state = unread ? L10n.text("New Reply") : status?.progress.title
+                        TVSettingsAction(title: "#\(item.number) \(item.title)",
+                                         value: [tag?.title, state].compactMap { $0 }.joined(separator: " · "),
                                          busy: checking && status == nil) {
                             reading = item.number
                             read(item)
@@ -135,7 +152,7 @@ struct FeedbackView: View {
         }
         #else
         FeedbackPage(kind: $kind, message: $message, context: $context, includeDetails: $includeDetails, freshContext: freshContext,
-                     sending: sending, sent: $sent, error: error, send: send, attachments: $attachments, attachLog: $attachLog,
+                     sending: sending, sent: $sent, duplicate: alreadySent, error: error, send: send, attachments: $attachments, attachLog: $attachLog,
                      progress: progress, history: history, statuses: statuses, checking: checking, checkFailed: checkFailed, read: read)
         #endif
     }
@@ -175,7 +192,16 @@ struct FeedbackView: View {
 
     private func send() {
         guard !sending, !empty else { return }
-        sending = true; error = nil; sent = nil; progress = nil
+        sending = true; error = nil; sent = nil; progress = nil; alreadySent = false
+        let combined = Feedback.combined(message, context: includeDetails ? context : "")
+        // An identical message sent again within minutes: show the issue it already opened, not a second one (#2322).
+        if let existing = Feedback.duplicate(of: combined) {
+            sent = Feedback.Issue(number: existing.number, url: existing.url, tier: existing.tier)
+            alreadySent = true
+            message = ""; context = freshContext
+            sending = false
+            return
+        }
         let show: @MainActor (Double) -> Void = { progress = $0 }
         Task {
             defer { sending = false; progress = nil }
@@ -183,7 +209,7 @@ struct FeedbackView: View {
             let log = attachLog ? await Feedback.diagnosticLog() : nil
             let files = attachments + (log.map { [$0] } ?? [])
             do {
-                sent = try await Feedback.send(Feedback.combined(message, context: includeDetails ? context : ""), kind: kind, attachments: files) { value in
+                sent = try await Feedback.send(combined, kind: kind, attachments: files) { value in
                     Task { @MainActor in show(value) }
                 }
                 Feedback.discard(files)
@@ -228,6 +254,8 @@ private struct FeedbackPage: View {
     let freshContext: String
     let sending: Bool
     @Binding var sent: Feedback.Issue?
+    /// The shown issue is one an identical message already opened, not a new one (#2322).
+    let duplicate: Bool
     let error: String?
     let send: () -> Void
     @Binding var attachments: [Feedback.Attachment]
@@ -345,6 +373,7 @@ private struct FeedbackPage: View {
                     FeedbackKindCard(kind: option, selected: option == kind, compact: compact) { kind = option; editing = true }
                 }
             }
+            if includeDetails || attachLog { attachedBanner }
             composer
             included
             if let error = error ?? attachError {
@@ -359,6 +388,17 @@ private struct FeedbackPage: View {
             }
             details
         }
+    }
+
+    /// Above the composer, so it is read before Send: what is attached and how to turn it off (#6010).
+    private var attachedBanner: some View {
+        Label(FeedbackView.attachedNote, systemImage: "info.circle.fill")
+            .font(compact ? .footnote : .callout)
+            .foregroundStyle(.primary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Brand.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private var composer: some View {
@@ -386,7 +426,10 @@ private struct FeedbackPage: View {
             }
             Divider()
             HStack(spacing: 10) {
-                attachButton
+                HStack(spacing: 6) {
+                    attachButton
+                    pasteImageButton
+                }
                 // What is sent: the message and the included details. Not while sending: on a phone the
                 // row has no room for it next to the progress and the button (#363).
                 if !sending {
@@ -452,6 +495,10 @@ private struct FeedbackPage: View {
         Label(L10n.text("Add Photos or Videos"), systemImage: "paperclip").labelStyle(.iconOnly).font(.body.weight(.medium))
     }
 
+    private var pasteImageLabel: some View {
+        Label(L10n.text("Paste Image"), systemImage: "doc.on.clipboard").labelStyle(.iconOnly).font(.body.weight(.medium))
+    }
+
     /// Adds pictures and videos: from Photos on iPhone and iPad, from files on the Mac.
     @ViewBuilder private var attachButton: some View {
         let room = Feedback.attachmentLimit - attachments.count - adding
@@ -477,6 +524,33 @@ private struct FeedbackPage: View {
         #endif
     }
 
+    private var pasteImageButton: some View {
+        let room = Feedback.attachmentLimit - attachments.count - adding
+        return Button(action: pasteImage) { pasteImageLabel }
+            .buttonStyle(.borderless)
+            .help(L10n.text("Paste Image"))
+            .accessibilityLabel(L10n.text("Paste Image"))
+            .disabled(room <= 0 || sending)
+    }
+
+    private func pasteImage() {
+        let room = Feedback.attachmentLimit - attachments.count - adding
+        guard room > 0 else {
+            attachError = L10n.text("You can add up to %lld pictures or videos.", Feedback.attachmentLimit)
+            return
+        }
+        guard let data = ClipboardImage.data() else {
+            attachError = L10n.text("The clipboard doesn't contain an image.")
+            return
+        }
+        do {
+            let url = try ClipboardImage.write(data)
+            add([{ url }])
+        } catch {
+            attachError = error.localizedDescription
+        }
+    }
+
     /// Prepares the chosen files one after another (Feedback.attachment), as many as there is room for.
     private func add(_ sources: [@Sendable () async throws -> URL?]) {
         let room = Feedback.attachmentLimit - attachments.count - adding
@@ -490,6 +564,7 @@ private struct FeedbackPage: View {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer {
                         if scoped { url.stopAccessingSecurityScopedResource() }
+                        ClipboardImage.remove(url)
                         #if os(iOS)
                         PickedFile.remove(url)
                         #endif
@@ -601,7 +676,15 @@ private struct FeedbackPage: View {
                 .shadow(color: .green.opacity(0.45), radius: 18, y: 6)
                 .padding(.bottom, 4)
             Text(L10n.text("Thank You!")).font(.title2.weight(.bold))
-            Text(L10n.text("Your feedback is now issue #%lld on GitHub.", issue.number)).font(compact ? .body : .title3).foregroundStyle(.secondary)
+            Text(L10n.text(duplicate ? "Already sent as issue #%lld on GitHub." : "Your feedback is now issue #%lld on GitHub.", issue.number)).font(compact ? .body : .title3).foregroundStyle(.secondary)
+            if let tag = MemberTag.Kind(tier: issue.tier) {
+                let note = Text(tag.note).font(.subheadline).foregroundStyle(.secondary)
+                // One line when it fits; otherwise the tag over the words, so they don't wrap beside it.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { MemberTag(kind: tag); note.fixedSize() }
+                    VStack(spacing: 6) { MemberTag(kind: tag); note }
+                }
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { another; open }
                 VStack(spacing: 10) { open; another }
@@ -709,6 +792,39 @@ private func feedbackImage(from data: Data) -> Image? {
     #endif
 }
 
+#if !os(tvOS)
+/// An image on the pasteboard, copied out to a PNG for the attachment pipeline.
+private enum ClipboardImage {
+    static var folder: URL { FileManager.default.temporaryDirectory.appending(path: "FeedbackClipboard", directoryHint: .isDirectory) }
+
+    static func data() -> Data? {
+        #if os(iOS)
+        UIPasteboard.general.image?.pngData()
+        #else
+        let pasteboard = NSPasteboard.general
+        if let data = pasteboard.data(forType: .png) { return data }
+        if let data = pasteboard.data(forType: .tiff),
+           let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) { return png }
+        guard let tiff = NSImage(pasteboard: pasteboard)?.tiffRepresentation else { return nil }
+        return NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+        #endif
+    }
+
+    static func write(_ data: Data) throws -> URL {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: UUID().uuidString + ".png")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// The copy, once Feedback.attachment has made its own.
+    static func remove(_ url: URL) {
+        guard url.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+#endif
+
 #if os(iOS)
 /// A picture or video from Photos, copied out before the picker deletes its own copy.
 private struct PickedFile: Transferable {
@@ -761,8 +877,12 @@ private struct FeedbackHistory: View {
                     row(item)
                 }
             }
+            #if os(iOS)
+            .background { SettingsStyle.glassPlate(radius: 14) }
+            #else
             .background { Self.card.fill(FeedbackPage.fill) }
             .overlay { Self.card.strokeBorder(Color.primary.opacity(0.08)) }
+            #endif
             if failed {
                 Text(L10n.text("Couldn't check for replies. Please try again later."))
                     .font(compact ? .footnote : .callout).foregroundStyle(.secondary).padding(.horizontal, 4)
@@ -775,6 +895,7 @@ private struct FeedbackHistory: View {
         let status = statuses[item.number]
         let unread = (status?.replies.count ?? 0) > item.seen
         let expanded = open == item.number
+        let tag = MemberTag.Kind(tier: status?.tier ?? item.tier)
         return VStack(alignment: .leading, spacing: 12) {
             Button {
                 open = expanded ? nil : item.number
@@ -785,8 +906,11 @@ private struct FeedbackHistory: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title).font(compact ? .subheadline.weight(.medium) : .body.weight(.medium))
                             .lineLimit(expanded ? nil : 1)
-                        Text(verbatim: "#\(item.number) · \(item.date.formatted(date: .abbreviated, time: .omitted))")
-                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(verbatim: "#\(item.number) · \(item.date.formatted(date: .abbreviated, time: .omitted))")
+                                .font(.caption).foregroundStyle(.secondary)
+                            if let tag { MemberTag(kind: tag).accessibilityLabel(tag.note) }
+                        }
                     }
                     Spacer(minLength: 8)
                     if unread {
@@ -803,13 +927,16 @@ private struct FeedbackHistory: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if expanded { replies(item, status) }
+            if expanded { replies(item, status, tag: tag) }
         }
         .padding(compact ? 12 : 14)
     }
 
-    private func replies(_ item: Feedback.Sent, _ status: Feedback.Status?) -> some View {
+    private func replies(_ item: Feedback.Sent, _ status: Feedback.Status?, tag: MemberTag.Kind?) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let tag {
+                Label(tag.note, systemImage: "bolt.fill").font(.footnote.weight(.medium)).foregroundStyle(tag.accent)
+            }
             if let replies = status?.replies, !replies.isEmpty {
                 ForEach(replies, id: \.self) { reply in
                     VStack(alignment: .leading, spacing: 4) {
@@ -856,10 +983,12 @@ private struct FeedbackKindCard: View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: compact ? 8 : 10) {
                 HStack(alignment: .top) {
-                    Image(systemName: kind.symbol)
-                        .font(.system(size: compact ? 14 : 15, weight: .semibold)).foregroundStyle(.white)
-                        .frame(width: compact ? 30 : 32, height: compact ? 30 : 32)
-                        .background(kind.tint.gradient, in: RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous))
+                    KubaiArt(artwork: kind.artwork, side: compact ? 30 : 32) {
+                        Image(systemName: kind.symbol)
+                            .font(.system(size: compact ? 14 : 15, weight: .semibold)).foregroundStyle(.white)
+                            .frame(width: compact ? 30 : 32, height: compact ? 30 : 32)
+                            .background(kind.tint.gradient, in: RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous))
+                    }
                     Spacer()
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 16))
@@ -873,10 +1002,21 @@ private struct FeedbackKindCard: View {
             .padding(compact ? 12 : 14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background {
+                #if os(iOS)
+                SettingsStyle.glassPlate(radius: 14)
+                    .overlay { shape.fill(selected ? kind.tint.opacity(0.14) : Color.primary.opacity(hovering ? 0.03 : 0)) }
+                #else
                 shape.fill(FeedbackPage.fill)
                     .overlay { shape.fill(selected ? kind.tint.opacity(0.14) : Color.primary.opacity(hovering ? 0.03 : 0)) }
+                #endif
             }
-            .overlay { shape.strokeBorder(selected ? kind.tint.opacity(0.85) : Color.primary.opacity(hovering ? 0.14 : 0.08), lineWidth: selected ? 1.5 : 1) }
+            .overlay {
+                #if os(iOS)
+                shape.strokeBorder(selected ? kind.tint.opacity(0.85) : Color.primary.opacity(hovering ? 0.14 : 0), lineWidth: selected ? 1.5 : 1)
+                #else
+                shape.strokeBorder(selected ? kind.tint.opacity(0.85) : Color.primary.opacity(hovering ? 0.14 : 0.08), lineWidth: selected ? 1.5 : 1)
+                #endif
+            }
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -893,6 +1033,14 @@ private extension Feedback.Kind {
         case .bug: "ladybug.fill"
         case .idea: "lightbulb.fill"
         case .other: "ellipsis.bubble.fill"
+        }
+    }
+    /// The Kubai still for the kind's card, in its tint.
+    var artwork: String {
+        switch self {
+        case .bug: "k-bug-rose"
+        case .idea: "k-lightbulb-orange"
+        case .other: "k-message-circle-indigo"
         }
     }
     var tint: Color {

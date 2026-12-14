@@ -10,8 +10,8 @@ public enum CloudFilesSource {
     static let keyPrefix = "builtin.files."
     static let api = "csp_YingxiaCloudFiles"
     static let pageSize = 50
-    /// Subfolders a folder's details look into.
-    static let subfolderLimit = 20
+    /// Subfolder listings a folder's details fetch at once.
+    static let subfolderWidth = 8
 
     /// The sources of the drives in Cloud Files now.
     public static func sites() -> [Site] { CloudFiles.drives().filter(\.searches).map(site) }
@@ -49,6 +49,13 @@ public enum CloudFilesSource {
             let files = CloudFile.arranged(found.files).filter { $0.isFolder || drive.plays($0) }
             return ["class": .array([]), "list": .array(files.map { .object(video($0, opensAsListing: true)) }), "pagecount": .number(Double(found.pages))]
         }
+        // A Plex film or series library lists a page at a time, like an Emby one.
+        if case .alist(let server) = drive, server.isPlex {
+            let folder = params["t"].flatMap(Entry.init)?.id ?? drive.root
+            let found = try await Plex.shared.page(server, id: folder, page: page, size: pageSize)
+            let files = CloudFile.arranged(found.files).filter { $0.isFolder || drive.plays($0) }
+            return ["class": .array([]), "list": .array(files.map { .object(video($0, opensAsListing: true)) }), "pagecount": .number(Double(found.pages))]
+        }
         // The home page is the drive's first folder; a folder lists in one page.
         guard page == 1 else { return ["list": .array([]), "pagecount": .number(1)] }
         let folder = params["t"].flatMap(Entry.init)?.id ?? drive.root
@@ -68,10 +75,14 @@ public enum CloudFilesSource {
         case .pan123: found = try await Pan123Files.shared.search(query, page: page, size: pageSize)
         // Guangya's web page has no search to ask.
         case .guangya: return ([], 1)
-        case .alist(let server) where server.isWebDAV: return ([], 1)
+        // China Mobile Cloud's search wants more of the web page's state than its sign-in; browse instead.
+        case .yun139: return ([], 1)
+        case .alist(let server) where server.isWebDAV || server.isSMB: return ([], 1)
         case .alist(let server) where server.isEmby: found = try await Emby.shared.search(server, query, page: page, size: pageSize)
         case .alist(let server) where server.isFnOS: found = try await FnOS.shared.search(server, query, page: page, size: pageSize)
+        case .alist(let server) where server.isPlex: found = try await Plex.shared.search(server, query, page: page, size: pageSize)
         case .alist(let server): found = try await AList.shared.search(server, query, page: page, size: pageSize)
+        case .local: return ([], 1)
         }
         return (found.files.filter { $0.isFolder || drive.plays($0) }, max(1, (found.total + pageSize - 1) / pageSize))
     }
@@ -98,19 +109,20 @@ public enum CloudFilesSource {
             if let year = name.year { fields["vod_year"] = .string(String(year)) }
         }
         guard entry.isFolder else {
-            fields["vod_play_from"] = .string(lineName(drive.name)); fields["vod_play_url"] = .string(episode(entry.file))
+            fields["vod_play_from"] = .string(lineName(drive.name))
+            // A film an Emby or Jellyfin server keeps in several versions lists each, named by its picture (#3930).
+            if case .alist(let server) = drive, server.isEmby, let versions = try? await Emby.shared.versions(server, id: entry.id) {
+                fields["vod_play_url"] = .string(versions.map(versionEpisode).joined(separator: "#"))
+            } else {
+                fields["vod_play_url"] = .string(episode(entry.file))
+            }
             return fields
         }
         let files = try await CloudFiles.list(drive, folder: entry.id)
-        let subfolders = Array(files.filter(\.isFolder).prefix(subfolderLimit))
-        let inside = await withTaskGroup(of: (Int, [CloudFile]).self) { group in
-            for (index, folder) in subfolders.enumerated() {
-                group.addTask { (index, (try? await CloudFiles.list(drive, folder: folder.id)) ?? []) }
-            }
-            var lists = [[CloudFile]](repeating: [], count: subfolders.count)
-            for await (index, list) in group { lists[index] = list }
-            return lists
-        }
+        // Every subfolder is a line of its own: looking into only the first 20 silently hid the
+        // rest of a folder of films (#4619). Listings run a few at a time, in folder order.
+        let subfolders = files.filter(\.isFolder)
+        let inside = await listings(of: subfolders, in: drive)
         let lines = playlist(entry.name, files, subfolders: zip(subfolders, inside).map { (name: $0.name, files: $1) }, drive: drive)
         guard !lines.isEmpty else {
             // The kinds of file it held, so a report says why nothing plays.
@@ -129,6 +141,29 @@ public enum CloudFilesSource {
                          drive: CloudFilesDrive) -> [(name: String, files: [CloudFile])] {
         ([(name: name, files: files)] + subfolders).map { line in (name: line.name, files: line.files.filter { !$0.isFolder && drive.plays($0) }) }
             .filter { !$0.files.isEmpty }
+    }
+
+    /// Each subfolder's listing, in folder order; one that fails to list counts as empty.
+    static func listings(of subfolders: [CloudFile], in drive: CloudFilesDrive) async -> [[CloudFile]] {
+        await batched(subfolders, width: subfolderWidth) { (try? await CloudFiles.list(drive, folder: $0.id)) ?? [] }
+    }
+
+    /// `work` over every item, at most `width` at a time, answers in item order.
+    static func batched<T: Sendable>(_ items: [CloudFile], width: Int,
+                                     _ work: @escaping @Sendable (CloudFile) async -> T) async -> [T] {
+        await withTaskGroup(of: (Int, T).self) { group in
+            var next = 0
+            func add() {
+                guard next < items.count else { return }
+                let index = next
+                next += 1
+                group.addTask { (index, await work(items[index])) }
+            }
+            for _ in 0..<min(width, items.count) { add() }
+            var answers = [T?](repeating: nil, count: items.count)
+            for await (index, answer) in group { answers[index] = answer; add() }
+            return answers.map { $0! }
+        }
     }
 
     /// A drive's folder or video as a title of its source: a folder's page lists its videos, then each subfolder's as a line,
@@ -156,6 +191,11 @@ public enum CloudFilesSource {
     }
 
     static func episode(_ file: CloudFile) -> String { lineName(title(file)) + "$" + Entry(file).token }
+    /// A version of a film, by what tells it apart: "4K" rather than the film's whole name again.
+    static func versionEpisode(_ file: CloudFile) -> String {
+        let label = title(file).components(separatedBy: " · ").last ?? title(file)
+        return lineName(label) + "$" + Entry(file).token
+    }
     /// A file's name without its extension.
     static func title(_ file: CloudFile) -> String { file.isFolder ? file.name : (file.name as NSString).deletingPathExtension }
     /// TVBox's play lists separate episodes with `#` and names from addresses with `$`.
@@ -187,9 +227,10 @@ extension Site {
 }
 
 extension CloudFilesDrive {
-    /// Whether its files can be searched: all but WebDAV shares.
+    /// Whether its files can be searched: all but WebDAV and SMB shares and folders on this device, which have no index.
     public var searches: Bool {
-        if case .alist(let server) = self { return !server.isWebDAV }
+        if case .alist(let server) = self { return !server.isWebDAV && !server.isSMB }
+        if case .local = self { return false }
         return true
     }
 }

@@ -17,6 +17,10 @@ struct DiscoverSearchView: View {
     @State private var expanded: Set<TMDBCatalog.SearchKind> = []
     @State private var focused = false
     @State private var revision = 0
+    #if os(iOS)
+    /// How far a swipe from the left edge has drawn the search aside (#2610).
+    @State private var swipeOffset: CGFloat = 0
+    #endif
     private var keyword: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var request: DiscoverSearchRequest { .init(keyword: keyword, feed: feed, filter: filter, revision: revision) }
     private let sections: [DiscoverFilterSection] = [.type, .genres, .years, .sort, .platform, .language, .region, .keywords]
@@ -84,6 +88,15 @@ struct DiscoverSearchView: View {
         }
         .environment(\.openRoute, RouteOpener { path.append($0) })
         .tint(.primary)
+        #if os(iOS)
+        // The cover's own background is clear (`DiscoverSearchPresentation`), so the page under it shows while the
+        // search is drawn aside; this one moves with the search.
+        .background(Color(uiColor: .systemBackground))
+        .offset(x: swipeOffset)
+        .background {
+            DiscoverSearchEdgeSwipe(canBegin: { path.isEmpty }, changed: { swipeOffset = max(0, $0) }, ended: edgeSwipeEnded)
+        }
+        #endif
         .task(id: request) { expanded.removeAll(); await model.load(request) }
         .onChange(of: path.count) { _, value in if value > 0 { focused = false; filterSection = nil } }
         #if os(iOS)
@@ -96,6 +109,17 @@ struct DiscoverSearchView: View {
         }
         #endif
     }
+
+    #if os(iOS)
+    /// Let go far or fast enough, the search slides off to the right and closes; otherwise it springs back.
+    private func edgeSwipeEnded(_ translation: CGFloat, _ velocity: CGFloat, _ width: CGFloat) {
+        if velocity > 500 || (translation > width * 0.35 && velocity > -300) {
+            withAnimation(.easeOut(duration: 0.2)) { swipeOffset = width } completion: { dismiss() }
+        } else {
+            withAnimation(.spring(duration: 0.3)) { swipeOffset = 0 }
+        }
+    }
+    #endif
 
     private var topChrome: some View {
         VStack(spacing: 19) {
@@ -271,12 +295,13 @@ struct DiscoverSearchRow: View {
     var body: some View {
         HStack(spacing: 10) {
             PosterImage(url: item.poster).frame(width: 80, height: 120).clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: item.key, size: 16).padding(5) }
             VStack(alignment: .leading, spacing: 5) {
-                Text(item.name).font(.system(size: 17, weight: .bold)).lineLimit(1)
+                Text(item.displayName).font(.system(size: 17, weight: .bold)).lineLimit(1)
                 Text(([L10n.text(item.mediaType == .tv ? "Series" : "Movies"), item.year.map(String.init), item.genreNames.isEmpty ? nil : item.genreNames.replacingOccurrences(of: " / ", with: " · ")]).compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
-                CatalogRatings(item: item, starSize: 11).font(.system(size: 13)).frame(minHeight: 18)
-                Text(item.overview.isEmpty ? " " : item.overview).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(2).lineSpacing(2)
+                CatalogRatings(item: item, size: 14).frame(minHeight: 18)
+                Text(item.overview.isEmpty ? " " : item.displayOverview).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(2).lineSpacing(2)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 4)
         }.padding(8).frame(height: 136)
             .background(.white.opacity(colorScheme == .dark ? 0.10 : 0.54), in: RoundedRectangle(cornerRadius: 20))
@@ -289,12 +314,90 @@ private struct DiscoverSearchPersonRow: View {
     var body: some View {
         VStack(spacing: 0) {
             PosterImage(url: person.profile, symbol: "person.fill").frame(width: 83, height: 83).clipShape(Circle())
-            Text(person.name).font(.system(size: 13)).lineLimit(1).padding(.top, 8)
+            Text(ContentText.display(person.name)).font(.system(size: 13)).lineLimit(1).padding(.top, 8)
             Text(L10n.text(person.department == "Acting" ? "Actor" : person.department ?? "People"))
                 .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).padding(.top, 2)
         }.frame(width: 83)
     }
 }
+#if os(iOS)
+/// A swipe from the screen's left edge that draws the catalog search aside and closes it, as the swipe back does on a
+/// pushed page: the search is a full-screen cover, which has no swipe of its own, so the only way out was its Back
+/// button or another tab (#2610). It sits on the window, so it gets a touch at the edge before the rows that scroll
+/// sideways do, and starts only while this search is the topmost presentation (not under the player or a sheet) and at
+/// its root page, where a pushed title has the system's own swipe back.
+private struct DiscoverSearchEdgeSwipe: UIViewRepresentable {
+    var canBegin: () -> Bool
+    var changed: (CGFloat) -> Void
+    var ended: (_ translation: CGFloat, _ velocity: CGFloat, _ width: CGFloat) -> Void
+
+    func makeUIView(context: Context) -> Anchor {
+        let view = Anchor()
+        view.isUserInteractionEnabled = false
+        view.coordinator = context.coordinator
+        return view
+    }
+    func updateUIView(_ view: Anchor, context: Context) { context.coordinator.parent = self }
+    static func dismantleUIView(_ view: Anchor, coordinator: Coordinator) { coordinator.detach() }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Anchor: UIView {
+        weak var coordinator: Coordinator?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            coordinator?.attach(self)
+        }
+    }
+
+    @MainActor final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: DiscoverSearchEdgeSwipe
+        private weak var anchor: UIView?
+        private var pan: UIScreenEdgePanGestureRecognizer?
+        init(parent: DiscoverSearchEdgeSwipe) { self.parent = parent }
+
+        func attach(_ anchor: UIView) {
+            guard anchor.window !== pan?.view else { return }
+            detach()
+            guard let window = anchor.window else { return }
+            let pan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handle(_:)))
+            pan.edges = .left
+            pan.delegate = self
+            pan.name = "discoverSearch.edgeSwipe"
+            window.addGestureRecognizer(pan)
+            self.pan = pan
+            self.anchor = anchor
+        }
+
+        func detach() {
+            if let pan { pan.view?.removeGestureRecognizer(pan) }
+            pan = nil
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let anchor, let window = anchor.window, touch.location(in: window).x < 40, parent.canBegin() else { return false }
+            var top = window.rootViewController
+            while let next = top?.presentedViewController, !next.isBeingDismissed { top = next }
+            return top.map { anchor.isDescendant(of: $0.view) } ?? false
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            other is UIPanGestureRecognizer && other !== pan
+        }
+
+        @objc private func handle(_ pan: UIScreenEdgePanGestureRecognizer) {
+            guard let view = pan.view else { return }
+            let translation = pan.translation(in: view).x
+            switch pan.state {
+            case .began, .changed: parent.changed(translation)
+            case .ended: parent.ended(translation, pan.velocity(in: view).x, view.bounds.width)
+            case .cancelled, .failed: parent.ended(0, 0, view.bounds.width)
+            default: break
+            }
+        }
+    }
+}
+#endif
+
 /// Keep Duo's side display clear while allowing glass shadows through the vertical safe areas.
 private struct DiscoverSearchHorizontalClip: Shape {
     func path(in rect: CGRect) -> Path { Path(CGRect(x: rect.minX, y: rect.minY - 1000, width: rect.width, height: rect.height + 2000)) }
@@ -411,13 +514,15 @@ struct DiscoverSearchGroup {
             group.loadingMore = false; group.failedMore = true; groups[kind] = group
         }
     }
+    // Incognito (#3021) keeps neither searches nor titles opened from them.
     func remember(_ keyword: String) {
-        guard !keyword.isEmpty else { return }
+        guard !keyword.isEmpty, Incognito.remembers else { return }
         history.removeAll { $0.caseInsensitiveCompare(keyword) == .orderedSame }; history.insert(String(keyword.prefix(100)), at: 0)
         history = Array(history.prefix(12)); Profiles.shared.currentDefaults.set(history, forKey: "discover.search.keywords")
     }
     func clearHistory() { history = []; Profiles.shared.currentDefaults.removeObject(forKey: "discover.search.keywords") }
     func rememberOpened(_ item: TMDBCatalog.Item) {
+        guard Incognito.remembers else { return }
         opened.removeAll { $0.key == item.key }; opened.insert(item, at: 0); opened = Array(opened.prefix(12)); saveOpened()
     }
     func clearOpened() { opened = []; saveOpened() }

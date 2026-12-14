@@ -23,7 +23,7 @@ public final class AndroidNativeRuntime {
         final VM vm;
         final HashSet<File> libraries = new HashSet<>();
         Guest(File root) {
-            emulator = new HeadlessAndroidEmulator(root);
+            emulator = HeadlessAndroidEmulator.start(root);
             emulator.setTimeout(10_000_000L);
             emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
             vm = emulator.createDalvikVM();

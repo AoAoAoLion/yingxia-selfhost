@@ -14,6 +14,10 @@ import { catalogSearch, readCatalogSearch } from "./catalog-search.ts";
 import { catalog, catalogCollections, isCatalogFeed } from "./catalog.ts";
 import { featured } from "./featured.ts";
 import { modelConfig } from "./provider.ts";
+import { d1RatingStore, type RatingSource, readLibraryTitles, rememberingStore, titleKey, Trakt, TRAKT_API, withRatings } from "./ratings.ts";
+import type { DoubanTitle } from "./douban.ts";
+import { forward, relayTarget } from "./proxy.ts";
+import { doubanTMDB, readItems } from "./douban-tmdb.ts";
 import { buildCalendar, type Calendar, calendarFor, type CalendarKind, type CalendarStore, coverSource, isRegion, servingCovers } from "./calendar.ts";
 
 interface Env {
@@ -29,6 +33,8 @@ interface Env {
   GEMINI_API_KEY: string;
   TMDB_TOKEN: string;
   GEMINI_MODEL: string;
+  // Trakt app's client ID (wrangler secret put TRAKT_CLIENT_ID): other sites' ratings (src/ratings.ts). None: no ratings.
+  TRAKT_CLIENT_ID?: string;
   // Agent runs a day, all viewers together: a cap on what a flood of new titles (or abuse) can cost.
   DAILY_RUNS: string;
 }
@@ -55,8 +61,29 @@ interface Row {
   candidates: string;
 }
 
+function ratingSource(env: Env, ctx: ExecutionContext): RatingSource {
+  return { store: rememberingStore(d1RatingStore(env.DB)), trakt: env.TRAKT_CLIENT_ID ? new Trakt(env.TRAKT_CLIENT_ID, traktRelay(env)) : null, now: Math.floor(Date.now() / 1000),
+    wait: (job) => ctx.waitUntil(job), douban: (input, init) => fetch(input, init) };
+}
+const catalogKey = (item: any) => titleKey(item?.mediaType, item?.id);
+const names = (...values: unknown[]) => values.filter((value): value is string => typeof value === "string" && value.trim() !== "");
+// A list title Douban should score: one whose own TMDB score doesn't show (no score, or under 10 votes, as the app
+// hides those).
+const catalogTitle = (item: any): DoubanTitle | null => {
+  if (!catalogKey(item) || (typeof item.rating === "number" && item.rating > 0 && (item.votes ?? 10) >= 10)) return null;
+  return { type: item.mediaType, id: item.id, names: names(item.name, item.originalName), year: Number.isInteger(item.year) ? item.year : undefined };
+};
+// A calendar title with no score of its own (TMDB's for series, Bangumi's for anime).
+const calendarTitle = (item: any): DoubanTitle | null => {
+  if (!titleKey(item?.tmdb?.type, item?.tmdb?.id) || (typeof item.rating === "number" && item.rating > 0)) return null;
+  return { type: item.tmdb.type, id: item.tmdb.id, names: names(item.title, item.originalTitle) };
+};
+async function rated<T extends object | null>(value: T, source?: RatingSource): Promise<T> {
+  return value && source ? (await withRatings([value], catalogKey, source))[0] : value;
+}
+
 // What the app gets: the verdict, the candidates to choose from, and for a match its details.
-async function result(tmdb: TMDB, verdict: Verdict, candidates: unknown[], language: string, cached: boolean) {
+async function result(tmdb: TMDB, verdict: Verdict, candidates: unknown[], language: string, cached: boolean, ratings?: RatingSource) {
   const matched = verdict.status === "matched" && verdict.mediaType && verdict.id !== null;
   return {
     type: "result",
@@ -68,7 +95,7 @@ async function result(tmdb: TMDB, verdict: Verdict, candidates: unknown[], langu
     numbering: verdict.numbering,
     unmatched: verdict.unmatched,
     candidates,
-    details: matched ? await details(tmdb, verdict.mediaType!, verdict.id!, language, verdict.season) : null,
+    details: matched ? await rated(await details(tmdb, verdict.mediaType!, verdict.id!, language, verdict.season), ratings) : null,
     cached,
   };
 }
@@ -107,6 +134,7 @@ export class GeminiRelay extends DurableObject<Env> {
 
   async fetch(request: Request) {
     const target = request.headers.get("x-model-target") ?? request.url;
+    if (target.startsWith(TRAKT_API) && request.method === "GET") return fetch(target, { headers: request.headers });
     if (!target.startsWith(GEMINI) && !target.startsWith(OPENAI)) return new Response(null, { status: 400 });
     const headers = new Headers(request.headers);
     headers.delete("x-model-target");
@@ -125,18 +153,35 @@ export class GeminiRelay extends DurableObject<Env> {
   async alarm() {
     const requests = this.pending.splice(0);
     await Promise.all(requests.map(async ({ target, body, resolve, reject }) => {
+      // A timer of our own, cleared as soon as the answer is in. AbortSignal.timeout's timer can't be cleared: it kept
+      // the object from hibernating, and billed as busy, for the full 60 seconds after every ~2-second call.
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error("model call timed out")), 60_000);
       try {
         const response = await fetch(target, {
           method: "POST",
           headers: { authorization: `Bearer ${this.env.OPENAI_API_KEY}`, "content-type": "application/json", "accept-encoding": "identity" },
           body,
-          signal: AbortSignal.timeout(60_000),
+          signal: controller.signal,
         });
         // Streams belong to their event: only buffered bytes cross back into the waiting fetch handler.
         resolve({ status: response.status, headers: [...response.headers], body: await response.arrayBuffer() });
-      } catch (error) { reject(error); }
+      } catch (error) {
+        reject(error);
+      } finally {
+        clearTimeout(timer);
+      }
     }));
   }
+}
+
+// Trakt's edge turned away the Worker's direct calls (HTTP 429, "error code: 1015": its Cloudflare rate limit for the
+// address Workers share) when tested on 2026-11-29, so its calls go out from the North American relays, as Gemini's do.
+function traktRelay(env: Env): Fetcher {
+  return (url, init) => {
+    const stub = env.GEMINI_RELAY.get(env.GEMINI_RELAY.idFromName(`trakt-${Math.floor(Math.random() * 4)}`), { locationHint: "enam" });
+    return stub.fetch(url, { ...init, method: "GET" });
+  };
 }
 
 // A few relays, so one busy object doesn't hold up every lookup.
@@ -227,7 +272,7 @@ async function match(request: Request, env: Env, ctx: ExecutionContext): Promise
         ctx.waitUntil(env.DB.prepare("UPDATE matches SET hits = hits + 1 WHERE key = ?").bind(key).run());
         const verdict = fromRow(row);
         if (video) ctx.waitUntil(link(env, video, source, verdict, "agent"));
-        await send(await result(tmdb, verdict, JSON.parse(row.candidates || "[]"), language, true));
+        await send(await result(tmdb, verdict, JSON.parse(row.candidates || "[]"), language, true, ratingSource(env, ctx)));
         return;
       }
       let run = running.get(key);
@@ -255,7 +300,7 @@ async function match(request: Request, env: Env, ctx: ExecutionContext): Promise
       const { verdict, candidates } = await run;
       if (video) ctx.waitUntil(link(env, video, source, verdict, "agent"));
       await send({ type: "progress", step: verdict.status === "matched" ? "loading" : "done" });
-      await send(await result(tmdb, verdict, candidates, language, false));
+      await send(await result(tmdb, verdict, candidates, language, false, ratingSource(env, ctx)));
     } catch (error) {
       // Failures are not answers: nothing is kept, and the app says the lookup failed rather than "not found".
       const code = error instanceof UpstreamError ? "upstream" : error instanceof ModelError ? "model" : "internal";
@@ -399,7 +444,7 @@ async function sources(request: Request, env: Env): Promise<Response> {
 }
 
 // One work's details, for a candidate the viewer picked.
-async function lookup(request: Request, env: Env): Promise<Response> {
+async function lookup(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (!(await env.DETAILS_LIMITER.limit({ key: request.headers.get("cf-connecting-ip") ?? "" })).success) return new Response(null, { status: 429 });
   const url = new URL(request.url);
   const type = url.searchParams.get("type");
@@ -410,7 +455,7 @@ async function lookup(request: Request, env: Env): Promise<Response> {
   try {
     const value = await details(new TMDB(env.TMDB_TOKEN), type, id, language, season !== null && /^\d{1,3}$/.test(season) ? Number(season) : null);
     if (!value) return new Response(null, { status: 404 });
-    return Response.json(value, { headers: { "cache-control": "public, max-age=3600" } });
+    return Response.json(await rated(value, ratingSource(env, ctx)), { headers: { "cache-control": "public, max-age=3600" } });
   } catch (error) {
     return Response.json({ error: (error as Error).message.slice(0, 200) }, { status: 502 });
   }
@@ -420,15 +465,18 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/v1/match" && request.method === "POST") return match(request, env, ctx);
-    if (pathname === "/v1/details" && request.method === "GET") return lookup(request, env);
-    if (pathname === "/v1/catalog/search" && request.method === "GET") return searchCatalog(request, env);
+    if (pathname === "/v1/details" && request.method === "GET") return lookup(request, env, ctx);
+    if (pathname === "/v1/catalog/search" && request.method === "GET") return searchCatalog(request, env, ctx);
     if (pathname === "/v1/catalog" && request.method === "GET") return browse(request, env, ctx);
     if (pathname === "/v1/catalog/collections" && request.method === "GET") return browseCollections(request, env);
     if (pathname === "/v1/search" && request.method === "GET") return search(request, env);
     if (pathname === "/v1/sources" && request.method === "GET") return sources(request, env);
     if (pathname === "/v1/link" && request.method === "POST") return chosen(request, env);
     if (pathname === "/v1/calendar" && request.method === "GET") return airing(request, env, ctx);
+    if (pathname === "/v1/ratings" && request.method === "POST") return libraryRatings(request, env, ctx);
+    if (pathname === "/v1/douban/tmdb" && request.method === "POST") return doubanMatches(request, env);
     if (pathname.startsWith("/v1/cover/") && request.method === "GET") return cover(request, ctx);
+    if (pathname.startsWith("/v1/proxy/")) return proxied(request);
     return new Response(null, { status: 404 });
   },
 
@@ -440,8 +488,41 @@ export default {
       env.DB.prepare("DELETE FROM gemini_cache WHERE expires < ?").bind(now),
       env.DB.prepare("DELETE FROM usage WHERE day < ?").bind(new Date((now - 60 * DAY) * 1000).toISOString().slice(0, 10)),
     ]);
+    // On its own: before migrations/0006 runs the table isn't there.
+    await env.DB.prepare("DELETE FROM trakt_ratings WHERE expires < ?").bind(now).run().catch(() => undefined);
+    await env.DB.prepare("DELETE FROM douban_tmdb WHERE checked < ?").bind(now - 60 * DAY).run().catch(() => undefined);
   },
 } satisfies ExportedHandler<Env>;
+
+// The scores of the viewer's own titles (followed series, favorited movies), which the app keeps without any: read
+// as the lists' are (src/ratings.ts), Douban's too for titles none of the others score. A few more are asked of
+// Trakt and Douban on each request, so the app asks again for those still without.
+// Discover's Douban rows: each title's TMDB title, for the faces of who watched it and its page (src/douban-tmdb.ts).
+async function doubanMatches(request: Request, env: Env): Promise<Response> {
+  if (Number(request.headers.get("content-length") ?? "0") > 16_384) return new Response(null, { status: 413 });
+  if (!(await env.CATALOG_SEARCH_LIMITER.limit({ key: request.headers.get("cf-connecting-ip") ?? "" })).success) return new Response(null, { status: 429 });
+  let items: ReturnType<typeof readItems>;
+  try { items = readItems(await request.json()); } catch { return new Response(null, { status: 400 }); }
+  if (!items) return new Response(null, { status: 400 });
+  try {
+    return Response.json(await doubanTMDB(items, env.DB, new TMDB(env.TMDB_TOKEN)), { headers: { "cache-control": "private, no-store" } });
+  } catch (error) {
+    return Response.json({ error: (error as Error).message.slice(0, 200) }, { status: 502 });
+  }
+}
+
+async function libraryRatings(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  if (Number(request.headers.get("content-length") ?? "0") > 32_768) return new Response(null, { status: 413 });
+  if (!(await env.DETAILS_LIMITER.limit({ key: request.headers.get("cf-connecting-ip") ?? "" })).success) return new Response(null, { status: 429 });
+  let titles: ReturnType<typeof readLibraryTitles>;
+  try { titles = readLibraryTitles(await request.json()); } catch { return new Response(null, { status: 400 }); }
+  const key = (title: { type: string; id: number }) => titleKey(title.type, title.id);
+  const rated = await withRatings(titles, key, ratingSource(env, ctx),
+    (title) => ({ type: title.type, id: title.id, names: names(title.name, title.originalName), year: title.year }));
+  const ratings: Record<string, unknown> = {};
+  for (const title of rated) ratings[key(title)!] = (title as { ratings?: unknown }).ratings ?? null;
+  return Response.json({ ratings }, { headers: { "cache-control": "private, no-store" } });
+}
 
 async function browse(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
@@ -452,7 +533,8 @@ async function browse(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (!(await env.DETAILS_LIMITER.limit({ key: request.headers.get("cf-connecting-ip") ?? "" })).success) return new Response(null, { status: 429 });
   if (feed === "featured") return browseFeatured(env, ctx, language);
   try {
-    return Response.json(await catalog(new TMDB(env.TMDB_TOKEN), feed, language, page), { headers: { "cache-control": "public, max-age=3600" } });
+    const value = await catalog(new TMDB(env.TMDB_TOKEN), feed, language, page);
+    return Response.json({ ...value, items: await withRatings(value.items, catalogKey, ratingSource(env, ctx), catalogTitle) }, { headers: { "cache-control": "public, max-age=3600" } });
   } catch (error) {
     return Response.json({ error: (error as Error).message.slice(0, 200) }, { status: 502 });
   }
@@ -464,7 +546,11 @@ async function browseFeatured(env: Env, ctx: ExecutionContext, language: string)
   const headers = { "content-type": "application/json", "cache-control": "public, max-age=3600" };
   const key = new Request(`https://yingxia-tmdb.getmegaportal.com/v1/catalog?feed=featured&language=${encodeURIComponent(language)}`);
   const kept = await caches.default.match(key).catch(() => undefined);
-  if (kept) return new Response(kept.body, { headers });
+  // The kept list has no ratings: they are read for each request, so new ones show without waiting for a rebuild.
+  if (kept) {
+    const value = (await kept.json()) as { items?: unknown[] };
+    return Response.json({ ...value, items: await withRatings(value.items ?? [], catalogKey, ratingSource(env, ctx), catalogTitle) }, { headers });
+  }
   try {
     const { complete, ...value } = await featured(new TMDB(env.TMDB_TOKEN), language);
     const body = JSON.stringify(value);
@@ -472,7 +558,7 @@ async function browseFeatured(env: Env, ctx: ExecutionContext, language: string)
       const keep = new Response(body, { headers: { "content-type": "application/json", "cache-control": `max-age=${complete ? 3 * 3600 : 900}` } });
       ctx.waitUntil(caches.default.put(key, keep).catch(() => undefined));
     }
-    return new Response(body, { headers });
+    return Response.json({ ...value, items: await withRatings(value.items, catalogKey, ratingSource(env, ctx), catalogTitle) }, { headers });
   } catch (error) {
     return Response.json({ error: (error as Error).message.slice(0, 200) }, { status: 502 });
   }
@@ -489,7 +575,7 @@ async function browseCollections(request: Request, env: Env): Promise<Response> 
   }
 }
 
-async function searchCatalog(request: Request, env: Env): Promise<Response> {
+async function searchCatalog(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const language = url.searchParams.get("language") ?? "zh-CN";
   if (!LANGUAGES.has(language)) return new Response(null, { status: 400 });
@@ -497,7 +583,9 @@ async function searchCatalog(request: Request, env: Env): Promise<Response> {
   try { input = readCatalogSearch(url.searchParams); } catch { return new Response(null, { status: 400 }); }
   if (!(await env.CATALOG_SEARCH_LIMITER.limit({ key: request.headers.get("cf-connecting-ip") ?? "" })).success) return new Response(null, { status: 429 });
   try {
-    return Response.json(await (input.mode === "profile" ? catalogPerson(new TMDB(env.TMDB_TOKEN), input.personID!, language) : catalogSearch(new TMDB(env.TMDB_TOKEN), input, language)), { headers: { "cache-control": "private, max-age=300" } });
+    const value: any = await (input.mode === "profile" ? catalogPerson(new TMDB(env.TMDB_TOKEN), input.personID!, language) : catalogSearch(new TMDB(env.TMDB_TOKEN), input, language));
+    if (Array.isArray(value?.items)) value.items = await withRatings(value.items, catalogKey, ratingSource(env, ctx), catalogTitle);
+    return Response.json(value, { headers: { "cache-control": "private, max-age=300" } });
   } catch (error) {
     return Response.json({ error: (error as Error).message.slice(0, 200) }, { status: 502 });
   }
@@ -528,9 +616,31 @@ async function airing(request: Request, env: Env, ctx: ExecutionContext): Promis
     tmdb: env.TMDB_TOKEN ? new TMDB(env.TMDB_TOKEN, undefined, null) : null });
   try {
     const calendar = await calendarFor(kind, kind === "anime" ? "*" : `${language}|${region}`, calendarStore(env.DB), build, now, (job) => ctx.waitUntil(job));
-    return Response.json(servingCovers(calendar, url.origin), { headers: { "cache-control": "public, max-age=900" } });
+    return Response.json(await rateCalendar(servingCovers(calendar, url.origin), ratingSource(env, ctx)), { headers: { "cache-control": "public, max-age=900" } });
   } catch (error) {
     return Response.json({ error: (error as Error).message.slice(0, 300) }, { status: 502 });
+  }
+}
+
+// Ratings for the calendar's TMDB titles, today's first: those are the ones Discover shows.
+async function rateCalendar(calendar: Calendar, source: RatingSource): Promise<Calendar> {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: calendar.timeZone || "Asia/Shanghai" }).format(new Date());
+  const order = [...calendar.days].sort((a, b) => Number(b.date === today) - Number(a.date === today) || Number(b.date > today) - Number(a.date > today));
+  const items = order.flatMap((day) => day.items);
+  const scored = await withRatings(items, (item) => titleKey(item.tmdb?.type, item.tmdb?.id), source, calendarTitle);
+  const byItem = new Map(items.map((item, index) => [item, scored[index]]));
+  return { ...calendar, days: calendar.days.map((day) => ({ ...day, items: day.items.map((item) => byItem.get(item) ?? item) })) };
+}
+
+// A picture or lookup the app relays through here when asked to (src/proxy.ts); anything else is a 404.
+async function proxied(request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const target = relayTarget(url.pathname.slice("/v1/proxy/".length), url.search);
+  if (!target) return new Response(null, { status: 404 });
+  try {
+    return await forward(request, target.url, target.relay);
+  } catch {
+    return new Response(null, { status: 502 });
   }
 }
 

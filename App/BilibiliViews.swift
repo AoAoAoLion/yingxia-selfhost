@@ -378,6 +378,20 @@ struct BilibiliActionBar: View {
                     .accessibilityIdentifier("bilibili.later")
                 action("text.bubble", on: false, count: state?.replies, title: L10n.text("Comments")) { showsComments = true }
                     .accessibilityIdentifier("bilibili.comments")
+                #if !os(tvOS)
+                if let url = BilibiliAPI.pageURL(bvid: bvid) {
+                    ShareLink(item: url) {
+                        VStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up").font(.title3)
+                            Text(L10n.text("Share")).font(.caption).lineLimit(1)
+                        }
+                        .frame(minWidth: 56).padding(.vertical, 6).padding(.horizontal, 4)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("bilibili.share")
+                }
+                #endif
             }
             .disabled(state == nil)
             .tvFocusSection()
@@ -394,7 +408,12 @@ struct BilibiliActionBar: View {
         #if os(tvOS)
         .fullScreenCover(isPresented: $showsComments) { comments }
         #else
-        .sheet(isPresented: $showsComments) { comments }
+        // Half height over the video with the room to read on, as the page's comments sheet shows
+        // them (#3149): undetented, a sheet starts where the system puts it, which varied.
+        .sheet(isPresented: $showsComments) { comments
+            .presentationDetents([.medium, .large])
+            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        }
         #endif
     }
 
@@ -636,7 +655,7 @@ struct BilibiliCommentsView: View {
                         macThread(comment)
                             .onAppear { if comment.id == comments.last?.id { Task { await load() } } }
                     }
-                    if loading { ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(24) }
+                    if loading { ProgressView().appControlSize(.small).frame(maxWidth: .infinity).padding(24) }
                     if let error {
                         VStack(spacing: 12) {
                             Text(error).font(.subheadline).opacity(0.6).multilineTextAlignment(.center)
@@ -885,7 +904,7 @@ struct BilibiliVideoTile: View {
             cover(corner: 12)
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
             VStack(alignment: .leading, spacing: 3) {
-                Text(video.name).font(.system(size: DiscoverLayout.caption, weight: .medium)).foregroundStyle(.primary)
+                Text(video.displayName).font(.system(size: DiscoverLayout.caption, weight: .medium)).foregroundStyle(.primary)
                     .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                 Text(video.remarks.isEmpty ? " " : video.remarks).font(.system(size: DiscoverLayout.secondary, design: .rounded))
                     .foregroundStyle(.primary.opacity(0.56)).lineLimit(1)
@@ -925,7 +944,7 @@ struct BilibiliVideoTile: View {
                 }
             // Moves down with the cover's lift, as Discover's captions do.
             VStack(alignment: .leading, spacing: 8) {
-                Text(video.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Text(video.displayName).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                 if !video.remarks.isEmpty {
                     Text(video.remarks).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -957,10 +976,10 @@ struct SourceCreditsRow: View {
                                 RouteLink {
                                     SiteView(site: client.site, origin: client.origin, jarURL: client.jarURL,
                                              folder: Video(id: category, name: person.name, category: "folder"))
-                                } label: { Label(person.name, systemImage: "person.crop.circle").lineLimit(1) }
+                                } label: { Label(ContentText.display(person.name), systemImage: "person.crop.circle").lineLimit(1) }
                                 .controlButton()
                             } else {
-                                Text(person.name).font(.subheadline).lineLimit(1)
+                                Text(ContentText.display(person.name)).font(.subheadline).lineLimit(1)
                             }
                         }
                     }
@@ -982,9 +1001,13 @@ struct BilibiliShelves: View {
     let client: CatalogClient
     /// The recommendations are in: the rows may ask the source now.
     let ready: Bool
+    /// The Bilibili login the page loaded with: signing in or out reloads the rows with the account's or without (#3858).
+    var login = ""
     let open: (String) -> Void
     private struct Shelf: Identifiable { let id: String; let title: String; var videos: [Video] }
     @State private var shelves: [Shelf] = []
+    /// The login `shelves` were loaded with.
+    @State private var loadedLogin: String?
     @State private var live: [BilibiliAPI.LiveNow] = []
 
     var body: some View {
@@ -1021,7 +1044,7 @@ struct BilibiliShelves: View {
             }
         }
         .padding(.horizontal, -DiscoverLayout.gutter)
-        .task(id: ready) { if ready { await load() } }
+        .task(id: [ready ? "ready" : "", login]) { if ready { await load() } }
         #endif
     }
 
@@ -1047,7 +1070,7 @@ struct BilibiliShelves: View {
                     WatchNowTVRail(title: item.title, seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.landscapeHeight) { open(item.id) }) {
                         ForEach(item.videos) { video in
                             RouteLink { CatalogDestination(video: video, client: client) } label: {
-                                WatchNowTVCover(title: video.name, detail: video.remarks, poster: video.poster, headers: video.posterHeaders, landscape: true)
+                                WatchNowTVCover(title: video.displayName, detail: video.displayRemarks, poster: video.poster, headers: video.posterHeaders, landscape: true)
                             }
                             .cardButton()
                         }
@@ -1059,12 +1082,13 @@ struct BilibiliShelves: View {
             }
         }
         .padding(.horizontal, -DiscoverLayout.gutter)
-        .task(id: ready) { if ready { await load() } }
+        .task(id: [ready ? "ready" : "", login]) { if ready { await load() } }
     }
     #endif
 
     private func load() async {
-        guard shelves.isEmpty else { return }
+        guard shelves.isEmpty || loadedLogin != login else { return }
+        loadedLogin = login; live = []
         let signedIn = BilibiliAPI.signedIn
         var wanted: [(String, String)] = []
         if signedIn { wanted += [("my_dynamic", L10n.text("Following")), ("my_later", L10n.text("Watch Later"))] }
@@ -1105,7 +1129,11 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
     @State private var showsComments = false
     @State private var showsSignIn = false
     @State private var showsMore = false
+    @State private var sharing = false
     @State private var expanded = false
+    @State private var fullHeight: CGFloat = 0
+    @State private var moreWidth: CGFloat = 0
+    @ScaledMetric(relativeTo: .subheadline) private var lineHeight: CGFloat = 20
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -1143,6 +1171,12 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         } message: {
             Text(L10n.text("Coins also like the video."))
         }
+        // Leaving the video page takes the comments with it, without animation (#5549).
+        .onDisappear {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { showsComments = false }
+        }
         // Over the page at half height, so the video keeps playing in view above them; up to full height to read on.
         .sheet(isPresented: $showsComments) {
             if let state = actions.state {
@@ -1159,6 +1193,13 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         }
         .sheet(isPresented: $showsSignIn, onDismiss: { Task { await actions.load(bvid) } }) {
             NavigationStack { BilibiliAccountView() }
+        }
+        .sheet(isPresented: $sharing) {
+            if let url = BilibiliAPI.pageURL(bvid: bvid) {
+                ActivityShareSheet(items: [title, url]) { sharing = false }
+                    .presentationDetents([.medium, .large])
+                    .ignoresSafeArea()
+            }
         }
     }
 
@@ -1224,6 +1265,8 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         .buttonStyle(.plain)
         .disabled(state == nil)
         .confirmationDialog(title, isPresented: $showsMore, titleVisibility: .hidden) {
+            // The video's bilibili.com page through the system's share sheet (#3944): a ShareLink can't be a dialog's button.
+            if BilibiliAPI.pageURL(bvid: bvid) != nil { Button(L10n.text("Share")) { sharing = true } }
             Button(L10n.text("Watch Later")) { Task { await actions.watchLater() } }
             Button(L10n.text("Like, Coin and Favorite")) { Task { await actions.triple() } }
             Button(saved ? L10n.text("Remove from Yingxia Favorites") : L10n.text("Add to Yingxia Favorites"), action: toggleSaved)
@@ -1232,23 +1275,58 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         .padding(.horizontal, -6)
     }
 
-    /// Three lines of the description; a tap shows the rest.
+    /// Three lines of the description; a tap shows the rest. "More" sits at the end of the third line, over the faded
+    /// last words, and "Show Less" follows the last line, as in YouTube's own description: both only when the text
+    /// is longer than three lines.
     @ViewBuilder private var description: some View {
         let text = summary
         if !text.isEmpty {
+            let clipped = fullHeight > lineHeight * 3 + 2
             Button { withAnimation(.smooth(duration: 0.3)) { expanded.toggle() } } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.leading)
-                        .lineLimit(expanded ? nil : 3).fixedSize(horizontal: false, vertical: true)
-                    if text.count > 60 {
-                        Text(L10n.text(expanded ? "Show Less" : "More")).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Group {
+                    if expanded && clipped {
+                        Text(text).font(.subheadline).foregroundStyle(.secondary)
+                            + Text("  " + L10n.text("Show Less")).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    } else {
+                        Text(text).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
+                .multilineTextAlignment(.leading)
+                .lineLimit(expanded ? nil : 3).fixedSize(horizontal: false, vertical: true)
+                .mask { descriptionFade(on: clipped && !expanded) }
+                .overlay(alignment: .bottomTrailing) {
+                    if clipped && !expanded {
+                        Text("\u{2026} " + L10n.text("More")).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                            .background(GeometryReader { Color.clear.preference(key: DescriptionMoreWidth.self, value: $0.size.width) })
+                    }
+                }
+                .onPreferenceChange(DescriptionMoreWidth.self) { moreWidth = $0 }
+                // The height the whole text would take, to know whether three lines cut it.
+                .background(Text(text).font(.subheadline).fixedSize(horizontal: false, vertical: true).hidden()
+                    .background(GeometryReader { Color.clear.preference(key: DescriptionFullHeight.self, value: $0.size.height) }))
+                .onPreferenceChange(DescriptionFullHeight.self) { fullHeight = $0 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("bilibili.description")
+        }
+    }
+
+    /// Everything shows, except the last words of the third line, which fade out before the "More" at its end.
+    @ViewBuilder private func descriptionFade(on: Bool) -> some View {
+        if on {
+            VStack(spacing: 0) {
+                Rectangle()
+                HStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 20)
+                    Color.clear.frame(width: moreWidth)
+                }
+                .frame(height: lineHeight)
+            }
+        } else {
+            Rectangle()
         }
     }
 
@@ -1282,6 +1360,18 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier("bilibili.comments")
     }
+}
+
+/// The system's share sheet for `items`, for a Share chosen in a dialog. `done` runs when the viewer shared or cancelled.
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    let done: () -> Void
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in done() }
+        return controller
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 #endif
 
@@ -1375,7 +1465,18 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
         .sheet(isPresented: $showsSignIn, onDismiss: {
             Task { await actions.load(bvid); if let mid = creator?.mid { await maker.load(mid) } }
         }) {
-            NavigationStack { BilibiliAccountView() }.discoverSheetSize(width: 520, height: 640)
+            // A Mac sheet has no swipe-to-dismiss and no close control, and the window's close button is disabled
+            // while a sheet is attached: without this, the sign-in sheet traps the app (#3628).
+            NavigationStack {
+                BilibiliAccountView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(L10n.text("Cancel")) { showsSignIn = false }
+                                .keyboardShortcut(.cancelAction)
+                        }
+                    }
+            }
+            .discoverSheetSize(width: 520, height: 640)
         }
     }
 
@@ -1427,6 +1528,12 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
                 MacPlate(symbol: "arrow.down.circle", caption: L10n.text("Cache"), id: "detail.download", action: download)
                 MacPlateMenu(symbol: saved ? "heart" : "ellipsis", caption: saved ? L10n.text("Saved") : L10n.text("More"), on: saved,
                              title: L10n.text("More"), id: "bilibili.more") {
+                    if let url = BilibiliAPI.pageURL(bvid: bvid) {
+                        ShareLink(item: url, subject: Text(title), preview: SharePreview(title)) {
+                            Label(L10n.text("Share"), systemImage: "square.and.arrow.up")
+                        }
+                        Divider()
+                    }
                     Button { Task { await actions.watchLater() } } label: { Label(L10n.text("Watch Later"), systemImage: "clock") }
                     Button { Task { await actions.triple() } } label: { Label(L10n.text("Like, Coin and Favorite"), systemImage: "sparkles") }
                     Divider()
@@ -2161,3 +2268,13 @@ struct BilibiliTVPlateStyle: ButtonStyle {
 }
 
 #endif
+
+private struct DescriptionFullHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct DescriptionMoreWidth: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}

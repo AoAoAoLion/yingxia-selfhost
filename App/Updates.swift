@@ -56,10 +56,14 @@ import TVCore
         }
         return L10n.text("New build (%@) in TestFlight", String(live))
     }
-    /// Where Get the Update goes: the release's download, or the TestFlight app, which installs the new build.
+    /// Where Get the Update goes: the release's download, or this app's page in the TestFlight app, which installs the new
+    /// build. Not the feed's public join link (#3950): that is the original app's, so Yingxia Beta and Pro testers landed
+    /// on another app's page, which turned them away once its group was full.
     func link(for release: ReleaseFeed.Release) -> URL? {
-        Self.channel == .testFlight ? feed.testflight?[ReleaseFeed.platform]?.link : release.link()
+        Self.channel == .testFlight ? TestFlightApp.link(bundleID: Bundle.main.bundleIdentifier) : release.link()
     }
+    /// The feed's public join link, opened only when the TestFlight app isn't there to take `link(for:)`.
+    var testFlightJoinLink: URL? { Self.channel == .testFlight ? feed.testflight?[ReleaseFeed.platform]?.link : nil }
     var sheet: Sheet?
     /// Result of a check someone asked for.
     var message: String?
@@ -92,7 +96,7 @@ import TVCore
         self.address = address
         let bundled = bundle.url(forResource: "releases", withExtension: "json")
             .flatMap { try? JSONDecoder().decode(ReleaseFeed.self, from: Data(contentsOf: $0)) } ?? ReleaseFeed(releases: [])
-        let cached = defaults.data(forKey: Keys.feed).flatMap { try? JSONDecoder().decode(ReleaseFeed.self, from: $0) }
+        let cached = Self.cachedFeed(defaults).flatMap { try? JSONDecoder().decode(ReleaseFeed.self, from: $0) }
         feed = cached.map(bundled.merged(with:)) ?? bundled
         lastChecked = defaults.object(forKey: Keys.checked) as? Date
         #if os(macOS)
@@ -142,7 +146,7 @@ import TVCore
         do {
             let fetched = try await ReleaseFeed.fetch(address)
             feed = feed.merged(with: fetched)
-            defaults.set(try? JSONEncoder().encode(fetched), forKey: Keys.feed)
+            if let data = try? JSONEncoder().encode(fetched) { Self.keepFeed(data, defaults: defaults) }
             lastChecked = Date()
             defaults.set(lastChecked, forKey: Keys.checked)
             Diagnostics.shared.record(.info, "updates", "Release feed checked: current=\(displayVersion) latest=\(latestVersion ?? displayVersion)")
@@ -175,6 +179,30 @@ import TVCore
         show()
     }
 
+    /// The last feed fetched, as a file in Caches. It used to be kept in user defaults, but the feed carries every
+    /// release's notes in five languages: 650 KB in December 2026 and about 100 KB more each week. tvOS ends an app whose
+    /// defaults pass 1 MB in all, so beside the music playlists and liked songs it would soon stop the Apple TV app at
+    /// every launch, and on every platform each check rewrote the whole defaults file. A purged file only means the
+    /// bundled copy until the next check.
+    static let feedFile = URL.cachesDirectory.appending(path: "release-feed.json")
+
+    /// The cached feed's JSON: the file, or the defaults copy an earlier version saved, moved to the file.
+    static func cachedFeed(_ defaults: UserDefaults, file: URL = feedFile) -> Data? {
+        if let data = try? Data(contentsOf: file) {
+            defaults.removeObject(forKey: Keys.feed)
+            return data
+        }
+        guard let data = defaults.data(forKey: Keys.feed) else { return nil }
+        keepFeed(data, defaults: defaults, file: file)
+        return data
+    }
+
+    static func keepFeed(_ data: Data, defaults: UserDefaults, file: URL = feedFile) {
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: file, options: .atomic)
+        defaults.removeObject(forKey: Keys.feed)
+    }
+
     private enum Keys {
         static let lastVersion = "updates.lastVersion"
         static let lastBuild = "updates.lastBuild"
@@ -196,6 +224,10 @@ struct ReleaseNotesView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    #if os(macOS)
+    /// The feature rows' height, for the list's frame.
+    @State private var gridHeight: CGFloat?
     #endif
 
     private var releases: [ReleaseFeed.Release] {
@@ -309,7 +341,12 @@ struct ReleaseNotesView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(feature.title.text()).font(.system(size: Size.cardTitle, weight: .semibold)).lineLimit(1)
                 Text(feature.detail.text()).font(.system(size: Size.cardDetail)).foregroundStyle(.white.opacity(0.62))
-                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                    #if os(tvOS)
+                    .lineLimit(3)
+                    #endif
+                    // The Mac shows the whole description: cut at three lines it ended mid-sentence, and the
+                    // rows open nothing that would show the rest (#3305). The list scrolls when it is long.
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 0)
         }
@@ -327,7 +364,8 @@ struct ReleaseNotesView: View {
                 Button {} label: { featureRow(index, feature).padding(24).frame(maxWidth: .infinity, alignment: .leading) }
                     .buttonStyle(.card)
                 #else
-                featureRow(index, feature).padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                // Plates in a row share its height: a shorter description leaves space at the bottom, not a shorter plate.
+                featureRow(index, feature).padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 #endif
             }
@@ -336,9 +374,11 @@ struct ReleaseNotesView: View {
         #if os(tvOS)
         ScrollView { rows.padding(.vertical, 20) }.scrollIndicators(.hidden).scrollClipDisabled()
         #else
-        // A sheet sizes to its content, so a long list gets a fixed window (about four rows) and scrolls.
-        let height = min(CGFloat((features.count + 1) / 2) * 96, 400)
-        ScrollView { rows }.scrollIndicators(.automatic).frame(height: height)
+        // A sheet sizes to its content: the rows' own height, up to about four rows, past which the list scrolls.
+        // Measured, since whole descriptions make rows of different heights (#3305).
+        ScrollView { rows.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { gridHeight = $0 } }
+            .scrollIndicators(.automatic)
+            .frame(height: min(gridHeight ?? CGFloat((features.count + 1) / 2) * 96, 420))
         #endif
     }
     #endif
@@ -431,7 +471,13 @@ struct ReleaseNotesView: View {
     private func linkActions(_ primary: URL?) -> some View {
         let layout = Self.stackedButtons ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 12))
         return layout {
-            Button { if let primary { openURL(primary) }; dismiss() } label: {
+            Button {
+                if let primary {
+                    let fallback = updates.testFlightJoinLink
+                    openURL(primary) { accepted in if !accepted, let fallback { openURL(fallback) } }
+                }
+                dismiss()
+            } label: {
                 Label(L10n.text(primary == nil ? "Continue" : testFlight ? "Open TestFlight" : "Get the Update"), systemImage: primary == nil ? "play.fill" : "arrow.down.circle.fill")
                     .frame(maxWidth: Self.stackedButtons ? .infinity : nil)
             }

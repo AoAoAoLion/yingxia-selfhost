@@ -3,6 +3,27 @@ import Testing
 @testable import TVCore
 
 struct PlaybackRescueTests {
+    @Test func live4KBandwidthAllowsLaterHighBitrateSegments() {
+        // A quiet first segment must not advertise less than a later 40 Mbps 4K segment.
+        #expect(FLVLiveSession.bandwidth(bytes: 1_000_000, seconds: 2, width: 3840, height: 2160) >= 100_000_000)
+        #expect(FLVLiveSession.bandwidth(bytes: 1_000_000, seconds: 2, width: 1920, height: 1080) == 8_000_000)
+    }
+
+    @Test func liveVideoConfigurationChangesBeginANewDiscontinuity() {
+        func configuration(_ byte: UInt8) -> Data { Data([0, 0, 0, 9, 0x68, 0x76, 0x63, 0x43, byte]) }
+        var first = HLSRemux.Output()
+        first.picture = "hevc"; first.width = 3840; first.height = 2160; first.transfer = 18
+        first.initializations[0] = configuration(1)
+        var next = first
+        #expect(!FLVLiveSession.formatChanged(first, next))
+        next.initializations[0] = configuration(2)
+        #expect(FLVLiveSession.formatChanged(first, next))
+        next = first; next.width = 1920
+        #expect(FLVLiveSession.formatChanged(first, next))
+        next = first; next.transfer = 1
+        #expect(FLVLiveSession.formatChanged(first, next))
+    }
+
     // MARK: Which failures are rescued
 
     @Test func classifiesIgnoredRangesAndRefusedCertificates() {
@@ -30,6 +51,37 @@ struct PlaybackRescueTests {
         #expect(PlaybackRescue.trouble(proxied(400)) == nil)
     }
 
+    // MARK: Copies left in tmp
+
+    @Test func removesTheCopiesEarlierLaunchesLeftBehind() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "rescue-leftovers-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let me = getpid()
+        let names = [
+            "oldFormat": "rescue-042F44FF-6454-4D88-89AA-1BE213A08795.bin",
+            "digitsOnly": "rescue-12345678-6454-4D88-89AA-1BE213A08795.bin",
+            "mineClosed": "rescue-\(me)-0B1E3A55-0D4C-4B8B-9F5E-3C2D1A0B9E8F.bin",
+            "mineOpen": "rescue-\(me)-7C6A2E10-41D2-4C55-8E0F-6A4B3C2D1E0F.bin",
+            "running": "rescue-1-2F4E6A8C-1B3D-4F5A-9C7E-0A2B4C6D8E0F.bin",
+            "unrelated": "rescue-notes.txt",
+            // Another app's files in a Mac's shared tmp, named much like ours.
+            "otherApp": "rescue-notes.bin",
+            "otherAppNumbered": "rescue-42-backup.bin",
+        ]
+        for name in names.values { try Data(repeating: 1, count: 4096).write(to: folder.appending(path: name)) }
+        let others: Set<String> = [names["mineOpen"]!, names["running"]!, names["unrelated"]!, names["otherApp"]!, names["otherAppNumbered"]!]
+        // Older-style copies used within the day may belong to an older version still playing them.
+        let early = RelaySpool.removeLeftovers(in: folder, keeping: [names["mineOpen"]!])
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) == others.union([names["oldFormat"]!, names["digitsOnly"]!]))
+        #expect(early >= 4096)
+        let freed = RelaySpool.removeLeftovers(in: folder, keeping: [names["mineOpen"]!], now: Date().addingTimeInterval(2 * 86400))
+        let left = Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
+        // Gone: copies from before names carried a process, and this process's closed ones. Never another app's.
+        #expect(left == others)
+        #expect(freed >= 2 * 4096)
+    }
+
     // MARK: What a link sends
 
     @Test func sniffsWhatTheLinkSends() {
@@ -47,6 +99,10 @@ struct PlaybackRescueTests {
         #expect(PlaybackRescue.sniff(Data("<!DOCTYPE html><html><body>404</body></html>".utf8)) == .page)
         #expect(PlaybackRescue.sniff(Data("\n<html>".utf8)) == .page)
         #expect(PlaybackRescue.sniff(Data("{\"code\":403}".utf8)) == .page)
+        // A plugin proxy's DASH manifest is no page, with or without its XML declaration (#4973).
+        #expect(PlaybackRescue.sniff(Data("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\">".utf8), contentType: "application/dash+xml") == .dashManifest)
+        #expect(PlaybackRescue.sniff(Data("<MPD type=\"static\"><Period>".utf8)) == .dashManifest)
+        #expect(PlaybackRescue.sniff(Data("<?xml version=\"1.0\"?><rss></rss>".utf8)) == .page)
         // One sync byte is no stream: an MPEG-TS-looking first byte of something else.
         #expect(PlaybackRescue.sniff(Data([0x47] + [UInt8](repeating: 0x11, count: 600))) == .file)
     }
@@ -151,6 +207,118 @@ struct PlaybackRescueTests {
 
     // MARK: A continuous MPEG-TS stream cut into runs
 
+    @Test func checksVideoContinuityAcrossWrapAndDiscontinuity() {
+        var continuity = TSContinuity()
+        let result = [(15, false), (0, false), (0, false), (3, false), (9, true), (10, false)].map {
+            continuity.missing(counter: $0.0, discontinuity: $0.1)
+        }
+        #expect(result == [false, false, false, true, false, false])
+        continuity.reset()
+        let afterReset = continuity.missing(counter: 4, discontinuity: false)
+        #expect(!afterReset)
+    }
+
+    @Test func mapsTransportTimestampsToFFmpegsWrapCycle() {
+        let wrap: Int64 = 1 << 33
+        let beforeWrap = wrap - 90_000
+        #expect(HLSRemux.tsTimestamp(beforeWrap, near: -1_000_000) == -1_000_000)
+        #expect(HLSRemux.tsTimestamp(wrap - 1, near: 0) == -11)
+        #expect(HLSRemux.tsTimestamp(5, near: 0) == 56)
+        #expect(abs(HLSRemux.tsTimestamp(90_000, near: 1_000_000) - 1_000_000) <= 1)
+        let laterCycle = (wrap * 1_000_000) / 90_000 + 1_000_000
+        #expect(abs(HLSRemux.tsTimestamp(90_000, near: laterCycle) - laterCycle) <= 1)
+    }
+
+    @Test func dropsBothTracksOfDamagedVideoRunAndRestartsAtNextKeyframe() throws {
+        var cutter = TSCutter()
+        var stream = TS.program() + TS.pictures(count: 200, keyEvery: 50, from: 900_000)
+        // A payload packet in the first video run skips a continuity counter. The following run is intact.
+        stream[376 + 3] = (stream[376 + 3] & 0xF0) | 3
+        let runs = try cutter.feed(Data(stream))
+        #expect(runs.count == 2)
+        #expect(runs.map(\.discontinuity) == [true, false])
+        #expect(runs.allSatisfy { $0.file.range(of: Data(TS.program())) != nil })
+    }
+
+    @Test func dropsAudioPESStraddlingADamagedRun() throws {
+        var cutter = TSCutter()
+        let start: Int64 = 900_000
+        let audio = [UInt8]([0, 0, 1, 0xC0, 0, 200, 0x80, 0x80, 5]) + TS.pts(start + 176_400)
+            + [UInt8](repeating: 0xCD, count: 192)
+        let head = TS.packet(pid: 0x101, start: true, payload: Array(audio.prefix(180)))
+        let tail = TS.packet(pid: 0x101, start: false, payload: Array(audio.dropFirst(180)))
+        var first = TS.program() + TS.pictures(count: 50, keyEvery: 50, from: start)
+        first[376 + 3] = (first[376 + 3] & 0xF0) | 3
+        let nextKey = Array(TS.pictures(count: 1, keyEvery: 50, from: start + 180_000).prefix(376))
+        let next = TS.pictures(count: 101, keyEvery: 49, from: start + 183_600)
+        let runs = try cutter.feed(Data(first + head + nextKey + tail + next))
+        let firstGood = try #require(runs.first)
+        #expect(firstGood.discontinuity)
+        #expect(firstGood.file.range(of: Data(head)) == nil)
+        #expect(firstGood.file.range(of: Data(tail)) == nil)
+        #expect(firstGood.file.range(of: Data([0, 0, 1, 0xC0])) != nil)
+    }
+
+    @Test func resumesAfterDamageInTheMiddleOfAStream() throws {
+        var cutter = TSCutter()
+        var stream = TS.program() + TS.pictures(count: 250, keyEvery: 50, from: 900_000)
+        let header = 376 + 60 * 3 * 188 + 3
+        stream[header] = (stream[header] & 0xF0) | 3
+        let runs = try cutter.feed(Data(stream))
+        #expect(runs.count == 3)
+        #expect(runs.map(\.discontinuity) == [false, true, false])
+    }
+
+    @Test func dropsBothSidesWhenALossOccursAtAKeyframe() throws {
+        var cutter = TSCutter()
+        var stream = TS.program() + TS.pictures(count: 250, keyEvery: 50, from: 900_000)
+        let header = 376 + 50 * 3 * 188 + 3
+        stream[header] = (stream[header] & 0xF0) | 3
+        let runs = try cutter.feed(Data(stream))
+        #expect(runs.count == 2)
+        #expect(runs.map(\.discontinuity) == [true, false])
+    }
+
+    /// A relay that joins separately made segments into one stream: each begins with the tables and a keyframe, its
+    /// counters beginning again, and nothing is missing. Every run is kept and none begins a discontinuity.
+    @Test func keepsEveryRunOfSegmentsJoinedIntoOneStream() throws {
+        var cutter = TSCutter()
+        var stream: [UInt8] = []
+        for segment in 0..<5 {
+            let pictures = TS.pictures(count: 50, keyEvery: 50, from: 900_000 + Int64(segment) * 50 * 3600)
+            stream += TS.program() + TS.counting(pictures, from: UInt8(segment * 5 % 16))
+        }
+        let runs = try cutter.feed(Data(stream))
+        #expect(runs.count == 4)
+        #expect(runs.allSatisfy { !$0.discontinuity })
+        #expect(runs.map(\.duration) == [2, 2, 2, 2])
+    }
+
+    /// The same counters where pictures are missing (the keyframe after the tables is seconds later) are a loss.
+    @Test func aCounterJumpWithMissingPicturesIsStillALoss() throws {
+        var cutter = TSCutter()
+        let first = TS.pictures(count: 100, keyEvery: 50, from: 900_000)
+        let later = TS.pictures(count: 150, keyEvery: 50, from: 900_000 + 100 * 3600 + 180_000)
+        let runs = try cutter.feed(Data(TS.program() + first + TS.program() + TS.counting(later, from: 5)))
+        #expect(runs.map(\.discontinuity) == [false, true])
+    }
+
+    @Test func waitsForAKeyframeAfterDamageAtMaximumCut() throws {
+        var cutter = TSCutter()
+        cutter.maximum = 2
+        var stream = TS.program() + TS.pictures(count: 400, keyEvery: 300, from: 900_000)
+        let header = 376 + 5 * 3 * 188 + 3
+        stream[header] = (stream[header] & 0xF0) | 3
+        let runs = try cutter.feed(Data(stream))
+        #expect(runs.count == 1)
+        let run = try #require(runs.first)
+        #expect(run.discontinuity)
+        let picture = run.file.startIndex + 376
+        let payload = picture + 5 + Int(run.file[picture + 4])
+        let firstPTS = TSCutter.pts(Data(run.file[payload..<(picture + 188)]))
+        #expect(firstPTS == Int64(1_980_000))
+    }
+
     @Test func cutsTransportStreamsAtKeyframesWithTheirTables() throws {
         var cutter = TSCutter()
         let stream = TS.program() + TS.pictures(count: 250, keyEvery: 50, from: 900_000)
@@ -171,6 +339,41 @@ struct PlaybackRescueTests {
             let picture = run.file.startIndex + 376
             #expect(TSCutter.keyframe(Data(run.file[(picture + 5 + Int(run.file[picture + 4]))..<(picture + 188)]), hevc: false))
             #expect(run.file.count % 188 == 0)
+        }
+    }
+
+    @Test(arguments: [3, 180]) func carriesAnAudioPESAcrossThePictureCut(firstPayloadSize: Int) throws {
+        var cutter = TSCutter()
+        let start: Int64 = 900_000
+        let audio = [UInt8]([0, 0, 1, 0xC0, 0, 200, 0x80, 0x80, 5]) + TS.pts(start + 176_400)
+            + [UInt8](repeating: 0xCD, count: 192)
+        let head = TS.packet(pid: 0x101, start: true, payload: Array(audio.prefix(firstPayloadSize)))
+        let tail = TS.packet(pid: 0x101, start: false, payload: Array(audio.dropFirst(firstPayloadSize).prefix(180)))
+        let end = audio.dropFirst(firstPayloadSize + 180)
+        let remainder = end.isEmpty ? [] : TS.packet(pid: 0x101, start: false, payload: Array(end))
+        let first = TS.program() + TS.pictures(count: 50, keyEvery: 50, from: start)
+        let nextKey = Array(TS.pictures(count: 1, keyEvery: 50, from: start + 180_000).prefix(376))
+        let nextRun = TS.pictures(count: 51, keyEvery: 49, from: start + 183_600)
+        let runs = try cutter.feed(Data(first + head + nextKey + tail + remainder + nextRun))
+        #expect(runs.count == 2)
+        let before = try #require(runs.first)
+        let after = try #require(runs.last)
+        #expect(before.file.range(of: Data(head)) == nil)
+        #expect(after.file.range(of: Data(head + tail + remainder)) != nil)
+    }
+
+    /// Sound in PES packets of unbounded length (0) has no end to wait for: it stays with its pictures, as it did
+    /// before lengths were followed.
+    @Test(arguments: [UInt8(0), 10]) func keepsEachPicturesSoundInItsRun(audioLength: UInt8) throws {
+        var cutter = TSCutter()
+        let runs = try cutter.feed(Data(TS.program() + TS.pictures(count: 150, keyEvery: 50, from: 0, audioLength: audioLength)))
+        #expect(runs.count == 2)
+        for run in runs {
+            let starts = stride(from: 0, to: run.file.count, by: 188).filter { offset in
+                let header = run.file.startIndex + offset
+                return run.file[header + 1] == 0x41 && run.file[header + 2] == 0x01
+            }
+            #expect(starts.count == 50)
         }
     }
 
@@ -245,7 +448,7 @@ private enum TS {
 
     /// Pictures at 25 per second, each a PES on PID 0x100 and a little sound on 0x101. Every `keyEvery`th carries
     /// its parameter sets (or, `flagged`, only the random access indicator).
-    static func pictures(count: Int, keyEvery: Int, from start: Int64, flagged: Bool = false) -> [UInt8] {
+    static func pictures(count: Int, keyEvery: Int, from start: Int64, flagged: Bool = false, audioLength: UInt8 = 10) -> [UInt8] {
         var bytes: [UInt8] = []
         for index in 0..<count {
             let time = start + Int64(index) * 3600
@@ -253,10 +456,20 @@ private enum TS {
             let nal: [UInt8] = key && !flagged ? [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x67, 0x42] : [0, 0, 0, 1, 0x09, 0xF0, 0, 0, 0, 1, 0x41, 0x9A]
             bytes += packet(pid: 0x100, start: true, randomAccess: key && flagged, payload: [0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5] + pts(time) + nal)
             bytes += packet(pid: 0x100, start: false, payload: [UInt8](repeating: 0xAB, count: 100))
-            bytes += packet(pid: 0x101, start: true, payload: [0, 0, 1, 0xC0, 0, 0, 0x80, 0x80, 5] + pts(time) + [0xFF, 0xF1])
+            bytes += packet(pid: 0x101, start: true, payload: [0, 0, 1, 0xC0, 0, audioLength, 0x80, 0x80, 5] + pts(time) + [0xFF, 0xF1])
         }
         return bytes
     }
 
     static func packets(count: Int) -> [UInt8] { (0..<count).flatMap { _ in packet(pid: 0x100, start: false, payload: [1, 2, 3]) } }
+
+    /// `stream` with the picture's packets (PID 0x100) all carrying the continuity counter `from`, as a muxer that began
+    /// at another number would send them (a repeated counter passes for a packet sent twice).
+    static func counting(_ stream: [UInt8], from counter: UInt8) -> [UInt8] {
+        var bytes = stream
+        for at in stride(from: 0, to: bytes.count, by: 188) where bytes[at + 1] & 0x1F == 0x01 && bytes[at + 2] == 0x00 {
+            bytes[at + 3] = (bytes[at + 3] & 0xF0) | (counter & 0x0F)
+        }
+        return bytes
+    }
 }

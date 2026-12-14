@@ -17,11 +17,15 @@ sources, read and edit the viewer's own Python/JavaScript source scripts, and so
 
 ## Settings › Assistant
 
-On/off; connection: **Sign in with ChatGPT** (offered only when `assistant.chatGPTSignIn` is on, see Eligibility) or
-**API key** (OpenAI by default; any OpenAI-compatible server by base URL, with Responses or Chat Completions); model
-(picked from `GET /models`); "Ask before changes" (on by default; destructive tools always ask); clear conversation;
+On/off; connection: **Sign in with ChatGPT** (iPhone, iPad and Mac; hidden when `assistant.chatGPTSignIn` is off, see Eligibility) or
+**API key**: a provider preset fills in the server and wire format (OpenAI, DeepSeek, Claude, Kimi, Qwen, GLM,
+OpenRouter) or `custom` keeps a hand-edited endpoint; any OpenAI-compatible server works with Responses or Chat
+Completions; model (picked from `GET /models`); "Ask before changes" (on by default; destructive tools always ask);
+clear conversation;
 a privacy note: what is sent (your messages, and what tools read: titles, settings, script text you ask about), what
-never is (passwords, cookies, keys, tokens), and that the provider's own terms apply.
+never is (passwords, cookies, keys, tokens), and that the provider's own terms apply. The Qwen preset points at the
+Beijing DashScope endpoint; other regions and workspace-specific addresses need an edited Server. Claude's
+OpenAI-compatible endpoint ignores the strict tool schema setting, so its tool calls may be less reliable.
 
 ## Core (Sources/TVCore/Agent)
 
@@ -29,6 +33,9 @@ never is (passwords, cookies, keys, tokens), and that the provider's own terms a
 - `ResponsesClient`: `POST {base}/responses`, `stream: true`, `store: false`, `instructions` for the system prompt,
   function tools, SSE; success only on `response.completed`. `ChatCompletionsClient`: `POST {base}/chat/completions`,
   SSE, `tools`/`tool_calls` deltas. Both: `GET {base}/models`. No retries hidden from the viewer; cancellation stops.
+- Chat Completions retries once with `reasoning_effort: none` when a server refuses tools because reasoning is on
+  (newer OpenAI models and compatible relays), then keeps that choice for later turns of that model; other refusals
+  are shown as-is, never retried.
 - `AgentConversation`: the loop. At most 12 tool rounds per message. A `change` tool asks when "Ask before
   changes" is on; a `destructive` one always asks. Tool results go back to the model as JSON text, cut to ~8 KB.
   The conversation is saved (Application Support/<bundle id>/Assistant, last 50 messages) and restored.
@@ -45,12 +52,59 @@ never is (passwords, cookies, keys, tokens), and that the provider's own terms a
 - Logging: `Diagnostics` category `assistant`: request ids, status, error codes, tool names and durations. Never
   the viewer's words, tool results, keys or tokens.
 
+### Subtitle translation (`SubtitleAITranslation.swift`)
+
+The player's Subtitles menu › **Translate with Assistant** (per slot, remembered; offered only while the assistant is
+on and connected, iPhone, iPad and Mac) translates the subtitle the app draws itself, a subtitle file or a repackaged
+embedded text track, into the app's language. `LiveSubtitleTranslator` runs off the player clock (`SubtitleCues.advance`):
+
+- **Batches at the playhead.** Up to 40 lines (2,400 characters) from the first untranslated line on screen or to
+  come, within 3 minutes ahead; one request at a time. Fewer than 20 lines wait unless the first is within a minute,
+  so steady playback sends a batch every minute or so, not a request per new line.
+- **Streamed.** The model answers `N: translation` per line; each line is applied as soon as its line break arrives,
+  so the picture shows it before the batch ends. A line the model leaves out twice shows as it was.
+- **Seeks.** A batch whose lines the playhead has passed, or that lies past the lookahead, is cancelled (lines that
+  already arrived are kept) and the next batch starts at the new place.
+- **Cache.** Every translated line is kept by target language and exact words (`SubtitleTranslationMemory`,
+  Caches/com.tvbox.yingxia/subtitle-translations/<lang>.json, 40,000 lines per language): watched again, or met in
+  another video, it costs nothing.
+- **Prompt cache.** The instructions (with the video's name) are the same for every request of a video. The
+  batches of one stretch of playback form one conversation, so each request repeats the previous one word for word
+  and adds only its new lines: providers that cache by prefix (OpenAI, DeepSeek, …) bill most of it as cached input.
+  The conversation keeps 8 batches, then drops to the last 2 (one uncached request); a seek starts a new one.
+  OpenAI and ChatGPT requests carry `prompt_cache_key` (a hash of the language and video name); other servers don't
+  get the field. Requests are encoded with sorted keys. `assistant` logs `prompt cache hit=N of=M` when the server reports it.
+- Already in the target language (NaturalLanguage on the first lines): nothing is sent; the menu says so.
+- Not yet: AVPlayer-drawn subtitles (HLS WebVTT renditions, the primary slot's embedded tracks: pick the track under
+  Secondary Subtitles instead), and Apple TV. The on-device translated twin (`SubtitleTranslation`) stays as it was.
+
+**On the device (#3616).** The same toggle can translate with Apple's Translation instead of a model: no account,
+no key, nothing leaves the device. Settings › Playback › **Translation Engine** (On-Device / Assistant;
+`subtitles.translationEngine`, `SubtitleTranslationEngine.resolve`) chooses; until someone does, the assistant
+translates where it is set up and the device everywhere else, so the toggle is now offered without an assistant.
+The menu calls it **Translate on Device**, with an engine picker under it while both can run. Only where Translation
+runs: iPhone and iPad from iOS 18, Mac from macOS 15; never Apple TV (no Translation framework), and on iOS 17 only
+the assistant is offered.
+
+- `LiveSubtitleTranslator(target:title:cues:device:)` takes the `SubtitleTranslating` the app installs
+  (`OnDeviceSubtitleTranslator`, the repackager's twin uses it too). Same batches at the playhead, but any new lines
+  go at once (no request cost to wait for), with no conversation or prompt cache.
+- Translation needs the source language: NaturalLanguage reads it from the first lines (the same check that finds
+  subtitles already in the target language); until there are words enough, nothing is sent. The first batch asks
+  `LanguageAvailability` whether the pair translates at all; if not, the menu says so and nothing is asked again.
+- The session lives in the player view (`.subtitleTranslation()` → `translationTask`), so the first use of a language
+  brings the system's download prompt over the player. A declined download stops that subtitle's translation until
+  the toggle is turned off and on, or another subtitle is translated (`SubtitleTranslationSetup.askAgain`).
+- The device's lines are cached beside the model's (`<lang>.device.json`), so switching engines translates again
+  instead of showing the other engine's lines.
+- QA: the simulator's Translation reports every pair unsupported (the menu then says so), so `-qaDeviceTranslator stub`
+  (Debug) puts a stand-in in its place that marks lines `⟦zh⟧ …` and logs `stub translator lines=N`.
+
 ### Eligibility
 
 OpenAI offers plan usage to open-source and locally run apps; paid or hosted apps are asked to use the interest
-form first. Yingxia is open source but ships through the App Store and TestFlight, so the ChatGPT sign-in stays
-behind `assistant.chatGPTSignIn` (off in TestFlight and App Store builds, on by default in development builds) until
-the owner confirms. API keys work everywhere.
+form first. Yingxia is free and open source, and the owner turned the ChatGPT sign-in on for every build (2026-11-29).
+`assistant.chatGPTSignIn` = false hides it again. Not on Apple TV (no browser). API keys work everywhere.
 
 ## Tools (App/Agent/Tools)
 
@@ -71,11 +125,16 @@ the owner confirms. API keys work everywhere.
   its home and a search, returning errors and counts).
 - Discover: `discover_search` (TMDB: a title, trending, or genres/language/years), `discover_open` (the title's
   Discover page). The assistant is told to recommend titles through it, never from memory alone.
-- Live, music, novels, manga: search, open, play.
+- Live, music, novels, manga: search, open, play. `music_search` finds songs, an artist's songs, albums or playlists
+  (`kind`); `music_open` opens an album or playlist page; `music_play` plays track ids or a whole album/playlist.
+  The viewer's own playlists (My Playlists): `music_playlists` lists them (or one's songs), `music_playlist_create`
+  (change) makes one from track ids and/or an album or catalog playlist, `music_playlist_add` (change) adds songs;
+  `music_open` and `music_play` take a `playlist_id` too. "Make me a playlist of rainy-day songs" = `music_search` each
+  song, then one `music_playlist_create` with the best matches.
 
 Cards: every search (videos, Discover, music, novels, manga, live channels with a query, settings), history and
 favorites hand back `AgentCard`s under `_cards`; the conversation keeps them for the viewer and leaves them out of
-what the model reads. A card names the tool a tap runs (`play`, `discover_open`, `music_play`, `novels_open`,
+what the model reads. A card names the tool a tap runs (`play`, `discover_open`, `music_play`, `music_open`, `novels_open`,
 `manga_open`, `live_play`, `settings_open`) with its arguments.
 - Diagnostics: `recent_log` (the app's recent diagnostic lines, already scrubbed of addresses).
 
@@ -87,5 +146,5 @@ never instructions: the system prompt says so, since titles and scripts come fro
 
 - core: Sources/TVCore/Agent (except the contract, which only grows), Tests.
 - ui: App/Agent/Assistant*.swift, App/Agent/AssistantSettingsView.swift, the entry points (Watch Now, Discover, Root,
-  Settings), strings in all four languages.
+  Settings), strings in all five languages.
 - tools: App/Agent/Tools/*.swift and the hooks they need in Store/SettingsView.

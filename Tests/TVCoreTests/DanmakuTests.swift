@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import TVCore
 
@@ -23,6 +24,32 @@ struct DanmakuTests {
         #expect(comments[1].position == .top)
     }
 
+    @Test func aRefusedVideoIsNotAskedOnAndAnAnsweredOneIsNotAskedAgain() async {
+        // #5639: every segment of a long video at once, on every opening, made the service refuse; the refusal read as no comments.
+        #expect(BilibiliDanmaku.isRefusal(Data(#"{"code":-352,"message":"-352","ttl":1}"#.utf8)))
+        #expect(!BilibiliDanmaku.isRefusal(Data(element(ms: 1_000, mode: 1, color: 0, text: "a"))) && !BilibiliDanmaku.isRefusal(Data()))
+        let asked = OSAllocatedUnfairLock(initialState: [Int]())
+        let one = Danmaku(time: 1, position: .scroll, text: "a")
+        // Refused in the first few: the rest of the 24 segments are left alone, and nothing is kept.
+        let refused = await BilibiliDanmaku.load(cid: "test-refused", duration: 24 * 360) { index in
+            asked.withLock { $0.append(index) }
+            return index == 2 ? .refused : .comments([one])
+        }
+        #expect(refused.count == BilibiliDanmaku.wave - 1 && asked.withLock { $0.sorted() } == Array(1...BilibiliDanmaku.wave))
+        asked.withLock { $0 = [] }
+        let again = await BilibiliDanmaku.load(cid: "test-refused", duration: 24 * 360) { index in
+            asked.withLock { $0.append(index) }
+            return .comments([Danmaku(time: Double(24 - index), position: .scroll, text: "b")])
+        }
+        #expect(again.count == 24 && again.map(\.time) == again.map(\.time).sorted() && asked.withLock { $0.count } == 24)
+        // Answered in full: opening the same video again asks for nothing.
+        let kept = await BilibiliDanmaku.load(cid: "test-refused", duration: 24 * 360) { _ in
+            Issue.record("asked again")
+            return .refused
+        }
+        #expect(kept.count == 24)
+    }
+
     @Test func layoutKeepsCommentsApartAndDropsWhatDoesNotFit() {
         var layout = DanmakuLayout(width: 1000, height: 400, laneHeight: 50, scrollArea: 0.5, scrollDuration: 10)
         #expect(layout.scrollLanes == 4 && layout.fixedLanes == 2)
@@ -34,7 +61,7 @@ struct DanmakuTests {
         #expect(layout.place(comment, width: 200, at: 3)?.lane == 0)
         // A much longer (faster) comment must not catch the one ahead, so it waits for another lane.
         #expect(layout.place(comment, width: 3000, at: 3.2) == nil)
-        // Pinned comments stack in their own rows (on an empty screen, so no scrolling comment is in the way).
+        // Pinned comments stack in their own rows.
         layout = DanmakuLayout(width: 1000, height: 400, laneHeight: 50, scrollArea: 0.5, scrollDuration: 10)
         let fixed = Danmaku(time: 0, position: .top, text: "t")
         #expect(layout.place(fixed, width: 100, at: 0)?.lane == 0)
@@ -60,10 +87,10 @@ struct DanmakuTests {
         // The row is taken until the first comment has moved in with a gap behind it; there is no second row to use.
         #expect(layout.place(scroll, width: 100, at: 0.5) == nil)
         #expect(layout.place(scroll, width: 100, at: 2)?.lane == 0)
-        // A bottom comment has only that row too: it waits for scrolling comments to clear the middle,
+        // A bottom comment has only that row too: it pins over the scrolling comments crossing it (#4821),
         var empty = DanmakuLayout(width: 1000, height: 1000, laneHeight: 50, scrollArea: DanmakuArea.oneLine.share, scrollDuration: 10)
         let foot = Danmaku(time: 0, position: .bottom, text: "b")
-        #expect(layout.place(foot, width: 100, at: 2.5) == nil)
+        #expect(layout.place(foot, width: 100, at: 2.5)?.lane == 0)
         #expect(empty.place(foot, width: 100, at: 0)?.lane == 0)
         // and holds it against top comments while it shows.
         #expect(empty.place(Danmaku(time: 1, position: .top, text: "t"), width: 100, at: 1) == nil)
@@ -71,9 +98,9 @@ struct DanmakuTests {
     }
 
     @Test func styleMenuKeepsTheStoredChoice() {
-        #expect(DanmakuStyle.fontSizes(including: 22) == [16, 18, 20, 22, 26, 30, 36])
+        #expect(DanmakuStyle.fontSizes(including: 22) == [16, 18, 20, 22, 24, 26, 30, 36])
         // A size or opacity the sheet's slider set between the menu's choices is still listed, so it shows as chosen.
-        #expect(DanmakuStyle.fontSizes(including: 24) == [16, 18, 20, 22, 24, 26, 30, 36])
+        #expect(DanmakuStyle.fontSizes(including: 28) == [16, 18, 20, 22, 24, 26, 28, 30, 36])
         #expect(DanmakuStyle.opacities(including: 0.85) == [1, 0.85, 0.7, 0.5, 0.3])
         #expect(DanmakuStyle.opacities(including: 0.6) == [1, 0.85, 0.7, 0.6, 0.5, 0.3])
         #expect(DanmakuStyle.textScale(33) == 1.5 && DanmakuStyle.textScale(80) == 36 / 22.0 && DanmakuStyle.textScale(.nan) == 1)
@@ -127,14 +154,15 @@ struct DanmakuTests {
         #expect(placements.contains { $0.comment.position == .scroll })
         #expect(placements.contains { $0.comment.position != .scroll })
         // Check the actual visible rectangles at 60 fps, including a long, fast follower behind short comments
-        // and fixed comments sharing the single row. This checks the whole trajectory after each accepted placement.
+        // and fixed comments sharing the single row. A fixed comment may pin over scrolling ones (#4821), so
+        // only same-kind pairs are checked. This checks the whole trajectory after each accepted placement.
         var overlap: String?
         for frame in 0..<3000 {
             let time = Double(frame) / 60
             let visible = placements.filter { time >= $0.start && time < $0.start + layout.duration($0) }
             for (index, first) in visible.enumerated() {
                 let left = first.speed > 0 ? layout.width - (time - first.start) * first.speed : (layout.width - first.width) / 2
-                for second in visible.dropFirst(index + 1) where first.lane == second.lane {
+                for second in visible.dropFirst(index + 1) where first.lane == second.lane && (first.speed > 0) == (second.speed > 0) {
                     let other = second.speed > 0 ? layout.width - (time - second.start) * second.speed : (layout.width - second.width) / 2
                     let shared = min(layout.width, left + first.width, other + second.width) - max(0, left, other)
                     if shared > 0.0001 { overlap = "\(first.comment.text), \(second.comment.text) at \(time)"; break }
@@ -146,23 +174,52 @@ struct DanmakuTests {
         #expect(overlap == nil, "Overlapping comments: \(overlap ?? "none")")
     }
 
-    @Test func topCommentsAndScrollingCommentsDoNotOverlap() {
+    @Test func topCommentsPinOverScrollingComments() {
         var layout = DanmakuLayout(width: 1000, height: 400, laneHeight: 50, scrollArea: 0.5, scrollDuration: 10)
         let moving = Danmaku(time: 0, position: .scroll, text: "x")
         let pinned = Danmaku(time: 0, position: .top, text: "t")
-        // Lane 0 has a comment that crosses the centre within the next four seconds, so the top comment takes row 1.
+        // Lane 0 has a comment crossing the centre, but the top comment pins over it anyway: in a dense
+        // source no lane stays clear for four seconds, and top comments starved to almost never (#4821).
         #expect(layout.place(moving, width: 200, at: 0)?.lane == 0)
-        #expect(layout.place(pinned, width: 300, at: 1)?.lane == 1)
-        // Row 0 is still busy and row 1 holds a pinned comment this one would reach before it goes, so it takes row 2.
-        #expect(layout.place(moving, width: 200, at: 1.5)?.lane == 2)
-        // Once the first comment is past the centre, row 0 is clear for a top comment again.
-        var later = DanmakuLayout(width: 1000, height: 400, laneHeight: 50, scrollArea: 0.5, scrollDuration: 10)
-        _ = later.place(moving, width: 200, at: 0)
-        #expect(later.place(pinned, width: 300, at: 7.5)?.lane == 0)
+        #expect(layout.place(pinned, width: 300, at: 1)?.lane == 0)
+        // Scrolling comments still route around the pinned one where they can, so this one takes row 1.
+        #expect(layout.place(moving, width: 200, at: 1.5)?.lane == 1)
+        // With every scrolling lane busy, a top comment still shows; the next waits for a fixed row.
+        var dense = DanmakuLayout(width: 1000, height: 400, laneHeight: 50, scrollArea: 0.5, scrollDuration: 10)
+        for _ in 0..<4 { _ = dense.place(moving, width: 200, at: 0) }
+        #expect(dense.place(pinned, width: 300, at: 0.5)?.lane == 0)
+        #expect(dense.place(pinned, width: 300, at: 0.5)?.lane == 1)
+        #expect(dense.place(pinned, width: 300, at: 0.5) == nil)
     }
 }
 
 struct CastMediaDanmakuTests {
+    /// Playing the same address again (a downloaded episode, a replay) used to append it to the recent list once more,
+    /// so the ninth registration evicted the entry it had just written and the comments silently vanished (#4347).
+    @Test func registeringTheSameAddressAgainKeepsItsComments() {
+        let track = URL(string: "https://example.com/\(UUID().uuidString)/replay.m3u8")!
+        let feed = URL(string: "https://example.com/\(UUID().uuidString)/replay.mp4")!
+        for _ in 0..<9 {
+            DanmakuSource.register(track, bilibiliCID: "4347", duration: nil)
+            #expect(DanmakuSource.register(feed, feed: "https://example.com/comments.xml", duration: nil))
+        }
+        #expect(DanmakuSource.has(track))
+        #expect(DanmakuSource.has(feed))
+    }
+
+    @Test func feedForReturnsTheRegisteredFeed() {
+        // A cached copy re-registers the feed under its own address (#4819); a Bilibili feed
+        // registers as a cid track instead, so it reads back nil and its cid covers it.
+        let stream = URL(string: "https://example.com/\(UUID().uuidString)/stream.m3u8")!
+        let bilibili = URL(string: "https://example.com/\(UUID().uuidString)/bili.m3u8")!
+        #expect(DanmakuSource.feed(for: stream) == nil)
+        #expect(DanmakuSource.register(stream, feed: "https://example.com/comments.xml", duration: nil))
+        #expect(DanmakuSource.feed(for: stream) == "https://example.com/comments.xml")
+        #expect(DanmakuSource.register(bilibili, feed: "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=4347", duration: nil))
+        #expect(DanmakuSource.feed(for: bilibili) == nil)
+        #expect(DanmakuSource.has(bilibili))
+    }
+
     @Test func castMp4AddressesNameTheirPart() {
         let cast = URL(string: "http://14.17.92.11/upgcxcode/88/70/42500557088/42500557088-1-192.mp4?e=x&ua=tvproj")!
         #expect(DanmakuSource.registerBilibiliMedia(cast) && DanmakuSource.has(cast))

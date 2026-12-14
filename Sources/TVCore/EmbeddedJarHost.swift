@@ -14,7 +14,8 @@ private func nativePluginRequest(_ resources: UnsafePointer<CChar>, _ request: U
 /// long-lived desktop JVM (`PluginProcess`), which has a JIT and needs no embedding.
 public actor EmbeddedJarHost {
     public static let shared = EmbeddedJarHost()
-    public static let searchWidth = 5
+    /// Plugin searches at once: the Java lane of `SearchWidths`, 5 unless the viewer changed it.
+    public static var searchWidth: Int { SearchWidths.width(.java) }
     public static var available: Bool {
         #if os(macOS)
         PluginProcess.available
@@ -23,7 +24,7 @@ public actor EmbeddedJarHost {
         #endif
     }
     #if os(macOS)
-    private let worker = SerializedPluginWorker(width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
+    private let worker = SerializedPluginWorker(searchTimeout: 90, width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
         _ = PluginProcess.shared.call(resources: resources, json: EmbeddedJarHost.cancelCommand(id))
     }) { resources, json in
         PluginProcess.shared.call(resources: resources, json: json)
@@ -31,7 +32,7 @@ public actor EmbeddedJarHost {
     /// New cloud-drive cookies apply to spiders created afterwards; restart so every source rereads them.
     public func reloadCloudAccounts() { PluginProcess.shared.restart() }
     #else
-    private let worker = SerializedPluginWorker(width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
+    private let worker = SerializedPluginWorker(searchTimeout: 90, width: EmbeddedJarHost.searchWidth, abandon: { resources, id in
         resources.withCString { resources in
             EmbeddedJarHost.cancelCommand(id).withCString { command in free(nativePluginRequest(resources, command)) }
         }
@@ -89,6 +90,14 @@ public actor EmbeddedJarHost {
         return CloudStreams.Source(url: direct, headers: headers, length: Int(length), name: url.lastPathComponent)
     }
 
+    /// Starts the plugin runtime and opens the source (its spider's init) without asking it anything, on its own
+    /// thread outside the request lanes (`PluginWarmUp`). A request for the source meanwhile waits for this opening
+    /// instead of starting its own.
+    public func warm(site: Site, jarURL: URL, http: HTTPClient, configurationOrigin: URL) async throws {
+        _ = try await request(site: site, jarURL: jarURL, params: [Self.warmParameter: "true"], http: http, configurationOrigin: configurationOrigin)
+    }
+    static let warmParameter = "_warm"
+
     public func request(site: Site, jarURL: URL, params: [String: String], http: HTTPClient, configurationOrigin: URL, progress: PluginPreparation? = nil) async throws -> [String: JSONValue] {
         guard Self.available, let resources = Bundle.main.resourcePath else { throw TVError.unsupported("The on-device plugin runtime is missing from this build.") }
         // Ahead-of-time conversion waits until requests have been quiet for a while.
@@ -119,7 +128,7 @@ public actor EmbeddedJarHost {
         // Plugins read the loaded subscription from the host app's database (see HostDatabase.java).
         input["subscription"] = .string(configurationOrigin.absoluteString)
         // Saved Quark/UC sign-ins; the spider reads them when it is created.
-        input["cloudAccounts"] = .string(CloudDriveAccounts.fileURL.path)
+        input["cloudAccounts"] = .string(CloudDriveAccounts.pluginFileURL.path)
         #if !os(macOS)
         // The embedded JVM cannot restart, so a new sign-in opens a fresh session for the source.
         let accounts = CloudDriveAccounts.revision
@@ -136,11 +145,18 @@ public actor EmbeddedJarHost {
         let json = String(decoding: try encoder.encode(input), as: UTF8.self)
         Diagnostics.shared.record(.info, "jar.request", "source=\(site.key) \(kind)\(params["flag"].map { " flag=\($0)" } ?? "") begin")
         // A drive line may wait for the plugin's own sign-in code to be scanned: the app shows it meanwhile.
-        let signIn = params["wd"] == nil ? PluginSignIn.watch(folder: job, source: site.name) : nil
+        let signIn = params["wd"] == nil && kind != "warm" ? PluginSignIn.watch(folder: job, source: site.name) : nil
         var response: String
         do {
-            response = try await worker.request(resources: resources, json: json, search: params["wd"] != nil) {
-                progress?.report(PluginPreparation.runtimeReady ? .loading : .preparing)
+            if kind == "warm" {
+                // At a request's own priority, though nobody waits on it yet: threads the spider starts in its init
+                // inherit it for good, and a viewer opening the source meanwhile waits for this opening. At utility,
+                // a tap during it still waited up to 9 s, as long as without the warm-up.
+                response = try await worker.background(resources: resources, json: json, priority: .userInitiated)
+            } else {
+                response = try await worker.request(resources: resources, json: json, search: params["wd"] != nil) {
+                    progress?.report(PluginPreparation.runtimeReady ? .loading : .preparing)
+                }
             }
             await signIn?.end()
         } catch {
@@ -227,6 +243,7 @@ public actor EmbeddedJarHost {
             "limit": .number(Double(limit)), "batch": .number(Double(batch)),
         ]
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        conversionAheadRan = true
         let response = try await worker.background(resources: resources, json: String(decoding: try encoder.encode(input), as: UTF8.self))
         let envelope = try JSONDecoder().decode([String: JSONValue].self, from: Data(response.utf8))
         guard case .object(let result)? = envelope["result"] else { throw TVError.unsupported(envelope["error"]?.string ?? "The plugin runtime returned no response.") }
@@ -235,10 +252,19 @@ public actor EmbeddedJarHost {
                                done: result["done"] == .bool(true), stopped: result["stopped"]?.string ?? "")
     }
 
-    /// Drops the index of the archive ahead-of-time conversion was working on.
-    func releaseConversionAhead() async {
-        guard Self.available, let resources = Bundle.main.resourcePath else { return }
+    /// A `convertAhead` batch went to the runtime since the last release, so it may hold an archive's index.
+    private var conversionAheadRan = false
+
+    /// Drops the index of the archive ahead-of-time conversion was working on; true when the command went to the runtime.
+    /// Only after a batch ran: any command starts the runtime, so a launch whose archives were all prepared already (or
+    /// whose archive downloads failed) started the JVM, about 50 MB and seconds of CPU, only to release nothing, a
+    /// minute after launch while the viewer browsed.
+    @discardableResult func releaseConversionAhead() async -> Bool {
+        guard conversionAheadRan else { return false }
+        conversionAheadRan = false
+        guard Self.available, let resources = Bundle.main.resourcePath else { return false }
         _ = try? await worker.background(resources: resources, json: "{\"command\":\"convertAhead\",\"action\":\"release\"}")
+        return true
     }
 
     static func adoptPluginAccounts(in folder: URL) {
@@ -258,7 +284,7 @@ public actor EmbeddedJarHost {
     }
 
     static func kind(_ params: [String: String]) -> String {
-        params["proxy"] != nil ? "proxy" : params["spiderAction"] != nil ? "action" : params["spiderUI"] != nil ? "window" : params["catLogin"] != nil ? "sign-in" : params["catDanmaku"] != nil ? "danmaku" : params["play"] != nil ? "play" : params["ids"] != nil ? "detail" : params["wd"] != nil ? "search" : params["t"] != nil ? "category" : "home"
+        params[warmParameter] != nil ? "warm" : params["proxy"] != nil ? "proxy" : params["spiderAction"] != nil ? "action" : params["spiderUI"] != nil ? "window" : params["catLogin"] != nil ? "sign-in" : params["catDanmaku"] != nil ? "danmaku" : params["play"] != nil ? "play" : params["ids"] != nil ? "detail" : params["wd"] != nil ? "search" : params["t"] != nil ? "category" : "home"
     }
 
     /// Seconds a spider may work on a request. Generous: drive sources list many shares for a

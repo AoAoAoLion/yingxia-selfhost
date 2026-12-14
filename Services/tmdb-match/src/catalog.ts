@@ -11,7 +11,10 @@ export const catalogFeeds = {
   topMovies: { path: "/movie/top_rated", type: "movie" },
   topTelevision: { path: "/tv/top_rated", type: "tv" },
   animation: { path: "/discover/tv", type: "tv", params: { with_genres: 16, sort_by: "popularity.desc" } },
-  chinese: { path: "/discover/tv", type: "tv", params: { with_original_language: "zh", sort_by: "popularity.desc" } },
+  // Chinese dramas: Chinese-language series without the reality and talk shows that make up `variety` and
+  // without animation, which has its own row; both otherwise lead this list too, so Discover's rows showed
+  // the same shows twice (#1547, #4596).
+  chinese: { path: "/discover/tv", type: "tv", params: { with_original_language: "zh", without_genres: "10764,10767,16", sort_by: "popularity.desc" } },
   korean: { path: "/discover/tv", type: "tv", params: { with_original_language: "ko", sort_by: "popularity.desc" } },
   variety: { path: "/discover/tv", type: "tv", params: { with_genres: "10764|10767", with_original_language: "zh", sort_by: "popularity.desc" } },
   family: { path: "/discover/movie", type: "movie", params: { with_genres: 10751, sort_by: "popularity.desc" } },
@@ -54,6 +57,8 @@ export function catalogItems(body: any, fallbackType?: MediaType) {
       poster: image(item.poster_path, "w500"),
       backdrop: image(item.backdrop_path, "w1280"),
       rating: item.vote_count > 0 && typeof item.vote_average === "number" && Number.isFinite(item.vote_average) ? item.vote_average : null,
+      // The app shows TMDB's score from 10 votes.
+      votes: Number.isSafeInteger(item.vote_count) && item.vote_count >= 0 ? item.vote_count : null,
       genreIDs: Array.isArray(item.genre_ids) ? item.genre_ids.filter((id: unknown) => Number.isSafeInteger(id)) : [],
     }];
   });

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Feedback written in Settings, posted as an issue on the app's public GitHub repository by the
@@ -20,6 +21,10 @@ public enum Feedback {
     public struct Issue: Decodable, Equatable, Sendable {
         public let number: Int
         public let url: URL
+        /// "pro" or "core": sent by a Pro member (paid) or a Core member (given Pro's feedback perks by the developer),
+        /// so it is taken first and the server labels it so. Nil for everyone else, and from a server from before.
+        public var tier: String?
+        public init(number: Int, url: URL, tier: String? = nil) { self.number = number; self.url = url; self.tier = tier }
     }
 
     public enum Failure: LocalizedError, Equatable {
@@ -171,6 +176,8 @@ public enum Feedback {
     /// (0...1), then posts the message with them.
     public static func send(_ message: String, kind: Kind, attachments: [Attachment] = [], defaults: UserDefaults = .standard,
                             progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> Issue {
+        // An identical message sent again within minutes opens nothing new: it is the issue it already opened (#2322).
+        if let existing = duplicate(of: message, defaults: defaults) { return Issue(number: existing.number, url: existing.url, tier: existing.tier) }
         #if DEBUG
         // Debug builds and simulators only send with `-qaFeedback <url>` (e.g. a local `wrangler dev`).
         guard let address = defaults.string(forKey: "qaFeedback").flatMap(URL.init(string:)) else { throw Failure.failed }
@@ -227,8 +234,13 @@ public enum Feedback {
         public let title: String
         public let kind: Kind
         public let date: Date
+        /// A stable hash of the message as sent, so an identical message sent again is recognised (#2322).
+        /// Nil in entries saved before hashes were kept.
+        public var hash: String?
         /// How many replies the viewer has read, so newer ones can be marked.
         public var seen = 0
+        /// "pro" or "core" (`Issue.tier`), as the server said when it was sent; `Status.tier` is newer when there is one.
+        public var tier: String?
         public var id: Int { number }
     }
 
@@ -247,8 +259,22 @@ public enum Feedback {
     }
 
     static func remember(_ issue: Issue, message: String, kind: Kind, date: Date = Date(), defaults: UserDefaults) {
-        let sent = Sent(number: issue.number, url: issue.url, title: title(message), kind: kind, date: date)
+        let sent = Sent(number: issue.number, url: issue.url, title: title(message), kind: kind, date: date, hash: hash(message), tier: issue.tier)
         save([sent] + self.sent(defaults: defaults).filter { $0.number != issue.number }, defaults: defaults)
+    }
+
+    /// A stable hash of the message as sent. Normalised — trimmed, case-folded, runs of whitespace
+    /// collapsed — so a retyped copy counts as the same message.
+    public static func hash(_ message: String) -> String {
+        let normalized = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The issue an identical message already opened within `seconds`, if any (#2322).
+    public static func duplicate(of message: String, within seconds: TimeInterval = 600, defaults: UserDefaults = .standard) -> Sent? {
+        let hash = hash(message)
+        return sent(defaults: defaults).first { $0.hash == hash && Date().timeIntervalSince($0.date) < seconds }
     }
 
     /// The viewer has read an issue's first `replies` replies.
@@ -276,6 +302,8 @@ public enum Feedback {
         public let number: Int
         public let state: State
         public let replies: [Reply]
+        /// "pro" or "core": has that label (a Pro or Core member's, taken first). Nil for neither, and from a server from before.
+        public let tier: String?
     }
 
     /// The newest issues' statuses by number. Ones that are gone, or no longer feedback, are left out.

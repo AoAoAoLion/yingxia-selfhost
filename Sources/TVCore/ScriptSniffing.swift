@@ -1,21 +1,30 @@
 import Foundation
 
 extension Site {
-    /// A type 3 api that is a web address naming no `.js` or `.py` file, such as a short link.
-    /// A JAR class name is never an address, so what the address serves decides how it runs.
+    /// A type 3 api that is a web address naming no `.js` or `.py` file, such as a short link or a
+    /// script server's `?id=` address. A JAR class name is never an address, so what the address
+    /// serves decides how it runs.
     var needsSniffing: Bool {
         guard type == 3, detectedRuntime == nil, runtime == .jar else { return false }
         let scheme = URL(string: api.trimmingCharacters(in: .whitespacesAndNewlines))?.scheme?.lowercased()
         return scheme == "http" || scheme == "https"
     }
 
-    /// What a downloaded spider is, when its content says so. Python spiders all build on the
-    /// shell's `base.spider` module.
+    /// What a downloaded spider is, when its content says so, whatever its address is called.
+    /// Python spiders build on the shell's `base.spider` module, or declare a `class Spider` of their
+    /// own with the CatVod methods (#2156); a JavaScript spider hands the host a spider object
+    /// (`isJavaScriptSpider`); a private script names its language.
     static func sniffedRuntime(_ data: Data) -> SourceRuntime? {
         guard !data.starts(with: Data("PK".utf8)) else { return nil }
+        if let sealed = PrivateScript.header(of: data) { return sealed.runtime }
         let text = String(decoding: data.prefix(256 * 1024), as: UTF8.self)
         let python = #/(?m)^[ \t]*(from[ \t]+base(\.spider)?[ \t]+import|import[ \t]+base\.spider)\b/#
-        return text.contains(python) ? .python : nil
+        if text.contains(python) { return .python }
+        let page = text.first(where: { !$0.isWhitespace && $0 != "\u{FEFF}" }) == "<"
+        let spiderClass = #/(?m)^class[ \t]+Spider\b/#
+        let method = #/(?m)^[ \t]+def[ \t]+(homeContent|categoryContent|detailContent|searchContent|playerContent)[ \t]*\([ \t]*self\b/#
+        if !page, text.contains(spiderClass), text.contains(method) { return .python }
+        return isJavaScriptSpider(data) ? .javascript : nil
     }
 }
 
@@ -23,8 +32,6 @@ extension Subscription {
     /// Downloads each source `Site.needsSniffing` names and records what it turned out to be.
     /// One that fails to download or isn't recognized stays a JAR class, as TVBox reads it.
     func sniffingScripts(http: HTTPClient) async -> Subscription {
-        // Bind the copy before the closure: Swift 6.3 resolves a later local `sites` as the capture,
-        // which fails with "closure captures 'sites' before it is declared".
         var sites = sites
         let pending = sites.indices.filter { sites[$0].needsSniffing }
         guard !pending.isEmpty else { return self }
@@ -33,7 +40,7 @@ extension Subscription {
                 let site = sites[index], origin = origin
                 group.addTask {
                     guard let url = try? site.scriptURL(origin: origin),
-                          let (data, _) = try? await http.get(url) else { return (index, nil) }
+                          let (data, _) = try? await http.get(url, limit: HTTPClient.subscriptionLimit) else { return (index, nil) }
                     return (index, Site.sniffedRuntime(data))
                 }
             }

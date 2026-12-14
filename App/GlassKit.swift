@@ -91,21 +91,111 @@ extension View {
     /// A row of player buttons in one glass capsule, as a toolbar groups its items. A glass circle for each button
     /// read as a string of loose bubbles.
     func chromeGroup(inset: CGFloat = 0) -> some View {
-        padding(inset).glassSurface(.regular, in: Capsule()).environment(\.chromeGrouped, true)
+        padding(inset).modifier(ChromeGroupSurface()).environment(\.chromeGrouped, true)
+    }
+}
+
+/// The group's capsule. On iPhone and iPad the glass is drawn behind the buttons rather than around them: a menu
+/// opened from a button inside the glass grew out of the whole capsule and shrank back into it, which showed for a
+/// moment as a long white bar over the picture with the buttons gone (#4883, #5829). Behind them, each menu opens
+/// from and closes into its own button. Classic controls keep their shadow on the symbols themselves.
+private struct ChromeGroupSurface: ViewModifier {
+    @Environment(\.classicPlayerControls) private var classic
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if classic {
+            content.playerSurface(.regular, in: Capsule())
+        } else {
+            content.background { Capsule().fill(.clear).playerSurface(.regular, in: Capsule()) }
+        }
+        #else
+        content.playerSurface(.regular, in: Capsule())
+        #endif
     }
 }
 #endif
+
+/// Settings › Playback › Controls Style: the player's buttons and labels on Liquid Glass, or Classic, with no glass at
+/// all: bare white symbols and text over the controls' dark shading, as players drew them before glass (#3453).
+/// Liquid Glass unless chosen. iPhone, iPad and Mac; Apple TV's controls are AVKit's own.
+enum PlayerControlsStyle: String, CaseIterable, Identifiable {
+    case glass, classic
+    static let key = "player.controlsStyle"
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .glass: L10n.text("Liquid Glass")
+        case .classic: L10n.text("Classic")
+        }
+    }
+}
+
+extension EnvironmentValues {
+    /// Classic player controls (`PlayerControlsStyle`): set by the player for everything in it.
+    @Entry var classicPlayerControls = false
+}
+
+extension View {
+    /// The glass behind a player's button or label, or none with Classic controls. `backed`: a label shown over the
+    /// picture on its own (the volume, a skip, a failure), which in Classic keeps a dark plate so it reads over a
+    /// bright picture; the controls themselves have the controls' shading behind them and only cast a soft shadow.
+    func playerSurface(_ style: GlassStyle = .regular, in shape: some Shape, backed: Bool = false) -> some View {
+        modifier(PlayerSurface(style: style, shape: shape, backed: backed))
+    }
+
+    /// Passes the chosen `PlayerControlsStyle` down to the player's controls.
+    func playerControlsStyle() -> some View { modifier(PlayerControlsStyleReader()) }
+}
+
+private struct PlayerSurface<S: Shape>: ViewModifier {
+    let style: GlassStyle
+    let shape: S
+    let backed: Bool
+    @Environment(\.classicPlayerControls) private var classic
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if !classic {
+            content.glassSurface(style, in: shape)
+        } else if !style.isVisible {
+            // Inside a group, whose own surface casts the shadow.
+            content
+        } else if backed {
+            content.background(.black.opacity(0.55), in: shape)
+        } else {
+            content.shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+        }
+    }
+}
+
+private struct PlayerControlsStyleReader: ViewModifier {
+    @StoredSetting(PlayerControlsStyle.key) private var style = PlayerControlsStyle.glass.rawValue
+    @Environment(\.glassControls) private var glassControls
+    func body(content: Content) -> some View {
+        let classic = style == PlayerControlsStyle.classic.rawValue
+        // The player's own buttons (Try Again, Switch Line) flat too; its sheets set their own.
+        content.environment(\.classicPlayerControls, classic).environment(\.glassControls, classic ? false : glassControls)
+    }
+}
 
 #if os(macOS)
 /// `chromeButton()` on the Mac: the bordered glass circle alone, or a plain button in a group's capsule.
 private struct MacChromeButton: ViewModifier {
     @Environment(\.chromeGrouped) private var grouped
+    @Environment(\.classicPlayerControls) private var classic
     @ViewBuilder func body(content: Content) -> some View {
         if grouped {
             content.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
                 .fixedSize()
                 .frame(width: 34, height: 34)
                 .playerBarButton()
+        } else if classic {
+            // Classic controls (`PlayerControlsStyle`): the bare symbol, with the hover circle a grouped one has.
+            content.menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .fixedSize()
+                .frame(width: 34, height: 34)
+                .playerBarButton()
+                .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
         } else {
             content.controlButton().buttonBorderShape(.circle).appControlSize(.large)
         }
@@ -141,6 +231,12 @@ extension View {
         #else
         liveGlassSurface(style, in: shape)
         #endif
+    }
+
+    /// The frosted material `glassSurface` draws before OS 26, on every OS: for a surface drawn in pieces, such as the
+    /// rows of a Settings card, where real glass would light the edge of every piece (#4506).
+    func frostedSurface(in shape: some Shape) -> some View {
+        background { shape.fill(.ultraThinMaterial) }
     }
 
     @ViewBuilder fileprivate func liveGlassSurface(_ style: GlassStyle, in shape: some Shape) -> some View {
@@ -213,6 +309,17 @@ extension View {
     }
     #endif
 
+    /// Before iOS 26 the tab bar is a band of the system's grey chrome material, which clashed with the theme's canvas
+    /// under it (#3863); iOS 26's glass floats over the page instead. Here it takes the canvas's own colour.
+    /// The tab bar reads this from the page on top of a tab's stack, so every stack's root and pushed pages get it.
+    @ViewBuilder func blendingTabBar() -> some View {
+        #if os(iOS)
+        if #available(iOS 26, *) { self } else { toolbarBackground(Backdrop.foot, for: .tabBar) }
+        #else
+        self
+        #endif
+    }
+
     // iOS 17 and tvOS 17 stand-ins for iOS 18 and tvOS 18 APIs. macOS 15 always takes the first branch.
 
     /// Calls `action` when someone starts scrolling by hand. Before iOS 18 there is no scroll phase,
@@ -248,7 +355,7 @@ extension View {
     /// `searchFocused`; before iOS 18 a search field can't be focused from code, so it keeps the viewer's focus.
     @ViewBuilder func searchFieldFocused(_ focused: FocusState<Bool>.Binding) -> some View {
         #if os(macOS)
-        environment(\.pageSearchFocus, focused)
+        searchFocused(focused)
         #else
         if #available(iOS 18, *) { searchFocused(focused) } else { self }
         #endif
@@ -562,6 +669,10 @@ enum Layout {
     static var posterColumns: [GridItem] {
         [GridItem(.adaptive(minimum: posterMin), spacing: gridSpacing, alignment: .top)]
     }
+    /// A grid of covers of this shape (width over height): posters, or for wide covers fewer, wider cards (#3622).
+    static func coverColumns(_ ratio: Double) -> [GridItem] {
+        ratio > 1 ? [GridItem(.adaptive(minimum: tileMin), spacing: gridSpacing, alignment: .top)] : posterColumns
+    }
     #if os(tvOS)
     static let maxWidth: CGFloat = 1800
     static let settingsWidth: CGFloat = 1200
@@ -574,6 +685,13 @@ enum Layout {
 /// Shared opaque surfaces keep content and controls legible in both appearances.
 struct Backdrop: View {
     @Environment(\.colorScheme) private var scheme
+    /// The canvas along the foot of the screen, where the tab bar sits: a one-colour theme's canvas, the end of a mixed
+    /// theme's gradient.
+    static var foot: Color {
+        let palette = ColorThemes.shared.current.palette
+        guard let regions = palette.regions, let light = regions.canvasLight.last, let dark = regions.canvasDark.last else { return palette.canvas }
+        return Color(light: light, dark: dark)
+    }
     var body: some View {
         // Flat canvas in the colour theme (Classic: navy / cool white); artwork supplies the rest of the colour.
         ThemeCanvas(palette: ColorThemes.shared.current.palette, dark: scheme == .dark).ignoresSafeArea()
@@ -719,6 +837,14 @@ extension View {
 }
 
 private struct InCardButtonKey: EnvironmentKey { static let defaultValue = false }
+private struct IconActiveKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    /// Inside a button that's pressed or under the pointer, for icons that move then (`GlyphTile`'s Kubai artwork).
+    var iconActive: Bool {
+        get { self[IconActiveKey.self] }
+        set { self[IconActiveKey.self] = newValue }
+    }
+}
 extension EnvironmentValues {
     /// Inside a `cardButton` on Apple TV.
     var inCardButton: Bool {
@@ -854,6 +980,7 @@ struct LiftButtonStyle: ButtonStyle {
         @State private var hovering = false
         var body: some View {
             configuration.label
+                .environment(\.iconActive, configuration.isPressed || hovering)
                 .opacity(configuration.isPressed ? 0.72 : (hovering ? 0.88 : 1))
                 .animation(.smooth(duration: 0.22), value: hovering)
                 .animation(.smooth(duration: 0.15), value: configuration.isPressed)
@@ -996,6 +1123,8 @@ extension EnvironmentValues { @Entry var glassControls = true }
 /// A horizontal chip row: a `ScrollStrip` (drag and arrows on Mac), or a plain focus-driven
 /// scroll view on tvOS.
 struct ChipRow<Content: View>: View {
+    /// The chip the strip keeps in view, such as the selection or a freshly pinned one.
+    var scrollTo: String? = nil
     @ViewBuilder let content: Content
     var body: some View {
         #if os(tvOS)
@@ -1004,8 +1133,45 @@ struct ChipRow<Content: View>: View {
         #else
         // Room inside the strip's clip for the glass chips' edges and hover growth, given back
         // outside so the first chip still lines up with the page.
-        ScrollStrip { content.padding(.horizontal, 6) }.padding(.horizontal, -6)
+        ScrollStrip(scrollTo: scrollTo) { content.padding(.horizontal, 6) }.padding(.horizontal, -6)
         #endif
+    }
+}
+
+/// The Pin/Unpin action of a category chip's long-press menu, shared by `pinTabMenu` and the plain strips' `actions`.
+struct PinTabButton: View {
+    let pinned: Bool
+    let toggle: () -> Void
+    var body: some View {
+        Button(action: toggle) {
+            Label(L10n.text(pinned ? "Unpin" : "Pin to Top"), systemImage: pinned ? "pin.slash" : "pin")
+        }
+    }
+}
+
+extension View {
+    /// A category chip's long-press menu (right-click on the Mac): pin the tab at its row's front, so one far
+    /// to the right stops needing the scroll every time the page opens. Pinned chips lead with `pin.fill`.
+    func pinTabMenu(pinned: Bool, toggle: @escaping () -> Void) -> some View {
+        contextMenu { PinTabButton(pinned: pinned, toggle: toggle) }
+    }
+
+    /// A source category chip's long-press menu (#4157): pin it, move it one place either way, or
+    /// hide it. A move past either end is left out rather than shown dead.
+    func tabLayoutMenu(pinned: Bool, canMoveLeft: Bool, canMoveRight: Bool,
+                       pin: @escaping () -> Void, move: @escaping (Int) -> Void, hide: @escaping () -> Void) -> some View {
+        contextMenu {
+            PinTabButton(pinned: pinned, toggle: pin)
+            if canMoveLeft {
+                Button { move(-1) } label: { Label(L10n.text("Move Left"), systemImage: "arrow.left") }
+            }
+            if canMoveRight {
+                Button { move(1) } label: { Label(L10n.text("Move Right"), systemImage: "arrow.right") }
+            }
+            Button(role: .destructive, action: hide) {
+                Label(L10n.text("Hide"), systemImage: "eye.slash")
+            }
+        }
     }
 }
 
@@ -1015,10 +1181,12 @@ struct Chip: View {
     var fill = false
     /// Leads with the Bilibili mark.
     var mark = false
+    /// Leads with this SF Symbol, such as a filter's kind.
+    var symbol: String? = nil
     /// A status dot after the title, such as a source's health.
     var dot: Color? = nil
-    /// A small line under the title, such as an episode's file (4K · 5.2G).
-    var subtitle: String? = nil
+    /// A small line under the title: an episode's file (4K · 5.2G, or its media badges).
+    var subtitle: EpisodeFileInfo.Detail? = nil
     /// Finished, such as a comic chapter read to the end: a small checkmark, and a dimmed title unless selected.
     var read = false
     let action: () -> Void
@@ -1028,8 +1196,9 @@ struct Chip: View {
             HStack(spacing: 5) {
                 if mark { BilibiliGlyph(size: 22).foregroundStyle(selected ? AnyShapeStyle(.primary) : AnyShapeStyle(BilibiliMark.blue)) }
                 if read { Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)) }
+                if let symbol { Image(systemName: symbol).imageScale(.medium) }
                 if let subtitle {
-                    VStack(spacing: 0) { Text(title).lineLimit(1); EpisodeFileDetail(text: subtitle) }
+                    VStack(spacing: 0) { Text(title).lineLimit(1); EpisodeFileDetail(detail: subtitle) }
                 } else {
                     Text(title).lineLimit(1).opacity(read && !selected ? 0.6 : 1)
                 }
@@ -1042,6 +1211,87 @@ struct Chip: View {
         button.buttonStyle(FilterChipStyle(selected: selected))
         #endif
     }
+}
+
+/// A page's past searches (`SearchHistory`), one tap each, under "Recent Searches" with Clear: Music's (#1362), a
+/// source's page (#3854) and Live TV (#3864). Nothing shows without any.
+struct RecentSearches: View {
+    let history: [String]
+    let clear: () -> Void
+    /// Forgetting one of them from its long-press menu, when the place has an answer for it (#5526).
+    var remove: ((String) -> Void)? = nil
+    let pick: (String) -> Void
+    var body: some View {
+        if !history.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(L10n.text("Recent Searches")).font(.headline)
+                    Spacer()
+                    Button(L10n.text("Clear"), action: clear)
+                        .buttonStyle(.plain).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                }
+                ChipRow {
+                    GlassGroup(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ForEach(history.prefix(8), id: \.self) { item in chip(item) }
+                        }
+                    }.padding(.vertical, 4)
+                }
+            }
+            .tvFocusSection()
+            .padding(.bottom, 8)
+        }
+    }
+
+    /// One past search: a tap runs it again; a long press offers to forget just that one.
+    @ViewBuilder private func chip(_ item: String) -> some View {
+        if let remove {
+            Chip(title: item) { pick(item) }
+                .contextMenu {
+                    Button(role: .destructive) { remove(item) } label: { Label(L10n.text("Delete"), systemImage: "trash") }
+                }
+        } else {
+            Chip(title: item) { pick(item) }
+        }
+    }
+}
+
+/// The height of the tallest poster title in each row of a grid, by the row's top edge in the grid's own space.
+struct PosterTitleRows: PreferenceKey {
+    static let space = "posterTitleRows"
+    static let defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { max($0, $1) }
+    }
+}
+
+private struct PosterTitleRowsEnvironmentKey: EnvironmentKey {
+    static let defaultValue: [Int: CGFloat]? = nil
+}
+
+extension EnvironmentValues {
+    /// Nil outside a grid that levels its poster titles.
+    var posterTitleRows: [Int: CGFloat]? {
+        get { self[PosterTitleRowsEnvironmentKey.self] }
+        set { self[PosterTitleRowsEnvironmentKey.self] = newValue }
+    }
+}
+
+private struct LevelsPosterTitles: ViewModifier {
+    @State private var rows: [Int: CGFloat] = [:]
+    func body(content: Content) -> some View {
+        content
+            .coordinateSpace(name: PosterTitleRows.space)
+            .onPreferenceChange(PosterTitleRows.self) { new in if new != rows { rows = new } }
+            .environment(\.posterTitleRows, rows)
+    }
+}
+
+extension View {
+    /// On a grid of `PosterCard`s: the cards of one row give their titles the same height, the tallest title's, so a
+    /// title that wraps to two lines doesn't leave its neighbours' captions a line higher. A row whose titles all fit
+    /// one line stays one line tall.
+    func levelsPosterTitles() -> some View { modifier(LevelsPosterTitles()) }
 }
 
 /// Two-line card title that always takes two lines of height (so cards in a grid row match)
@@ -1147,6 +1397,17 @@ enum PosterPalette {
         try? await PosterLoader.shared.load(PosterResource(url: url, headers: headers)).image
     }
 
+    /// The cover at most `pixels` on its longer side, from the same cache: the widgets' thumbnails (App/WidgetPublisher.swift).
+    static func image(_ url: URL, headers: [String: String] = [:], pixels: Int) async -> CGImage? {
+        try? await PosterLoader.shared.load(PosterResource(url: url, headers: headers), pixels: pixels).image
+    }
+
+    /// Decodes a cover into memory ahead of showing it, so a `PosterImage` given it draws it in its first frame rather
+    /// than going blank while it loads. False when it couldn't be loaded.
+    static func preload(_ url: URL, pixels: Int = PosterLoader.standardPixels) async -> Bool {
+        (try? await PosterLoader.shared.load(PosterResource(url: url), pixels: pixels)) != nil
+    }
+
     /// The cover if it is already decoded in memory, read at once, so a view made again can draw it in its first frame.
     static func cachedImage(_ url: URL, headers: [String: String] = [:]) -> CGImage? {
         PosterLoader.shared.cached(PosterResource(url: url, headers: headers))?.image
@@ -1155,58 +1416,127 @@ enum PosterPalette {
 
 private final class PosterBitmap: @unchecked Sendable {
     let image: CGImage
-    init(_ image: CGImage) { self.image = image }
+    /// The cover's own width over height: `image`'s, unless that is the cover fitted whole to a frame's shape.
+    let aspect: CGFloat
+    init(_ image: CGImage, aspect: CGFloat? = nil) {
+        self.image = image
+        self.aspect = aspect ?? CGFloat(image.width) / CGFloat(max(image.height, 1))
+    }
 }
 
 private actor PosterLoader {
     static let shared = PosterLoader()
     /// NSCache is safe to use from any thread, which `cached` does.
     private nonisolated(unsafe) let cache = NSCache<NSString, PosterBitmap>()
-    private var pending: [PosterResource: Task<PosterBitmap, Error>] = [:]
+    private var pending: [String: Task<PosterBitmap, Error>] = [:]
     private var revision = MediaCache.shared.revision
-    init() { cache.countLimit = 96; cache.totalCostLimit = 48 * 1024 * 1024 }
+    init() {
+        cache.countLimit = 96; cache.totalCostLimit = 48 * 1024 * 1024
+        #if DEBUG
+        // `-qaPosterCacheLimit <n>`: a small memory cache, so covers leave it while their cards are still on screen (#6213).
+        let limit = UserDefaults.standard.integer(forKey: "qaPosterCacheLimit")
+        if limit > 0 { cache.countLimit = limit }
+        #endif
+    }
+
+    /// The longest side posters are decoded at. A view drawn larger asks for more (`PosterImage.pixels`): music's
+    /// Now Playing cover is 1000 pixels and more on a phone, and soft at 720 (#3184).
+    static let standardPixels = 720
+
+    /// The User-Agent poster fetches send: some image hosts' firewalls answer 403 to the app's short desktop one
+    /// (`HTTPClient.userAgent`), and their covers stayed black placeholders.
+    static let mobileUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     /// A cover already decoded in memory, read at once: a view made again for a cover it showed before draws it in its
     /// first frame, instead of the placeholder until `load` answers.
-    nonisolated func cached(_ resource: PosterResource) -> PosterBitmap? { cache.object(forKey: resource.cacheKey as NSString) }
+    nonisolated func cached(_ resource: PosterResource, pixels: Int = standardPixels, shape: CGFloat? = nil) -> PosterBitmap? {
+        cache.object(forKey: Self.key(resource, pixels, shape: shape) as NSString)
+    }
 
-    func load(_ resource: PosterResource) async throws -> PosterBitmap {
+    private static func key(_ resource: PosterResource, _ pixels: Int, shape: CGFloat?) -> String {
+        shape.map { key(resource, pixels) + "\n@\($0)" } ?? key(resource, pixels)
+    }
+
+    /// The cover fitted to a frame of `shape` (width over height): itself when it is about as wide, else
+    /// `PosterImage.whole`. Kept beside the plain one, so a card made again draws it in its first frame.
+    func load(_ resource: PosterResource, pixels: Int = standardPixels, shape: CGFloat?) async throws -> PosterBitmap {
+        guard let shape else { return try await load(resource, pixels: pixels) }
+        let key = Self.key(resource, pixels, shape: shape) as NSString
+        if let image = cache.object(forKey: key) { return image }
+        let plain = try await load(resource, pixels: pixels)
+        guard let whole = PosterImage.whole(plain.image, shape: shape) else { return plain }
+        // Its own shape stays the cover's: a list working out its covers' shape (`CoverSampler`, #3622) must still see a
+        // wide one as wide, not as the poster frame it was fitted into.
+        let bitmap = PosterBitmap(whole, aspect: plain.aspect)
+        cache.setObject(bitmap, forKey: key, cost: whole.bytesPerRow * whole.height)
+        return bitmap
+    }
+
+    private static func key(_ resource: PosterResource, _ pixels: Int) -> String {
+        pixels == standardPixels ? resource.cacheKey : resource.cacheKey + "\n#\(pixels)"
+    }
+
+    func load(_ resource: PosterResource, pixels: Int = standardPixels) async throws -> PosterBitmap {
         let current = MediaCache.shared.revision
         if revision != current { cache.removeAllObjects(); revision = current }
-        let key = resource.cacheKey as NSString
+        let id = Self.key(resource, pixels), key = id as NSString
         if let image = cache.object(forKey: key) { return image }
-        if let task = pending[resource] { return try await task.value }
+        if let task = pending[id] { return try await task.value }
         let task = Task {
             let disk = MediaCache.shared
             let ticket = disk.ticket()
-            let scope = PosterResource.artworkScope(resource.url)
-            let cached = disk.data(for: resource.cacheKey, kind: .artwork, scope: scope)
+            // An inline cover (`data:`) is its own data: it stays out of the disk cache, whose index would keep all of it
+            // as the entry's scope (#4449).
+            let inline = PosterResource.isInline(resource.url)
+            let scope = inline ? "" : PosterResource.artworkScope(resource.url)
+            let cached = inline ? nil : disk.data(for: resource.cacheKey, kind: .artwork, scope: scope)
             let data: Data
             if let cached { data = cached }
+            else if inline { data = try await HTTPClient().get(resource.url).0 }
             // Saved songs keep their covers, for listening with no connection.
             else if let saved = try? Data(contentsOf: MusicDownloadLibrary.artworkFile(for: resource.url)) { data = saved }
-            else { data = try await HTTPClient().get(resource.url, headers: resource.headers).0 }
+            // A cover from the listener's own server (signed in here, never in the address) or from a local file.
+            else if MusicOwnArtwork.handles(resource.url) {
+                guard let own = await MusicOwnArtwork.data(for: resource.url, side: Int(pixels)) else { throw URLError(.fileDoesNotExist) }
+                data = own
+            }
+            // A JavaScript source's own proxy address (`getProxy()`): its script fetches the picture, and decrypts an
+            // encrypted site's, only now that it is shown; cached on disk like any other cover after (SpiderProxy).
+            else if let answered = try await SpiderProxy.data(for: resource.url) { data = answered }
+            else {
+                // An Emby, Jellyfin or Plex poster gets its server's token here, as a header: never in the address.
+                let token = await MediaServerArtwork.headers(for: resource.url)
+                var headers = resource.headers.merging(token) { own, _ in own }
+                // A mobile Safari one (`mobileUserAgent`), unless the resource names its own.
+                if !headers.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
+                    headers["User-Agent"] = Self.mobileUserAgent
+                }
+                // TMDB and Douban covers through Yingxia's Worker (MetadataProxy), from their own host when it fails.
+                let routed = MetadataProxy.route(resource.url)
+                if routed != resource.url, let proxied = try? await HTTPClient().get(routed, headers: headers).0 { data = proxied }
+                else { data = try await HTTPClient().get(resource.url, headers: headers).0 }
+            }
             guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
                   let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 720,
+                    kCGImageSourceThumbnailMaxPixelSize: pixels,
                     kCGImageSourceShouldCacheImmediately: true
                   ] as CFDictionary) else {
                 throw NSError(domain: "PosterLoader", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid poster image"])
             }
-            if cached == nil {
+            if cached == nil, !inline {
                 disk.store(data, for: resource.cacheKey, kind: .artwork, scope: scope, ttl: 30 * 86400, ticket: ticket)
             }
             return PosterBitmap(image)
         }
-        pending[resource] = task
+        pending[id] = task
         do {
             let bitmap = try await task.value
-            pending[resource] = nil
+            pending[id] = nil
             if current == MediaCache.shared.revision { cache.setObject(bitmap, forKey: key, cost: bitmap.image.bytesPerRow * bitmap.image.height) }
             return bitmap
-        } catch { pending[resource] = nil; throw error }
+        } catch { pending[id] = nil; throw error }
     }
 }
 
@@ -1215,8 +1545,15 @@ struct PosterImage: View {
     var headers: [String: String] = [:]
     /// Shown until the image loads, and when there is none.
     var symbol = "film"
-    /// Receives the loaded image's width over height, for a frame that shows the whole cover.
+    /// Receives the loaded cover's own width over height (not the frame's when fitted to `shape`), for a frame that shows
+    /// the whole cover and for a list working out its covers' shape.
     var aspect: Binding<CGFloat?>? = nil
+    /// The longest side to decode, for an image drawn larger than posters are (`PosterLoader.standardPixels`).
+    var pixels = PosterLoader.standardPixels
+    /// The frame's width over height, for a cover that may not fit it: one much narrower (a portrait poster on a
+    /// landscape card) or much wider (a wide logo on a poster card, #4150) stands whole over a blurred, dimmed fill
+    /// of itself instead of being cropped to its middle band.
+    var shape: CGFloat? = nil
     @State private var bitmap: PosterBitmap?
     #if os(tvOS)
     @Environment(\.coverOverlays) private var overlays
@@ -1227,14 +1564,38 @@ struct PosterImage: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #endif
     private var resource: PosterResource? { url.map { PosterResource(url: $0, headers: headers) } }
+    /// The cover the loader held when the task ran, kept here without drawing the view again. The loader's memory
+    /// cache lets covers go (96 at most, and all of them when memory runs low or the app leaves the screen); a card
+    /// that only read its cover there showed the placeholder from its next redraw on, since its task doesn't run
+    /// again: Recent Plays and Discover rails lost covers after a detail page and back (#6213, #6233).
+    @State private var kept = Kept()
     /// The loaded image or, until it arrives, the one the loader already holds for this address (#857).
-    private var shown: PosterBitmap? { bitmap ?? resource.flatMap { PosterLoader.shared.cached($0) } }
+    private var shown: PosterBitmap? {
+        bitmap ?? kept.bitmap(for: request) ?? resource.flatMap { PosterLoader.shared.cached($0, pixels: pixels, shape: shape) }
+    }
+    private struct Request: Hashable { let resource: PosterResource?, pixels: Int, shape: CGFloat? }
+    private var request: Request { Request(resource: resource, pixels: pixels, shape: shape) }
+    /// A reference the view holds on to; writing it redraws nothing.
+    private final class Kept {
+        private var request: Request?
+        private var bitmap: PosterBitmap?
+        func keep(_ bitmap: PosterBitmap, for request: Request) { self.request = request; self.bitmap = bitmap }
+        func bitmap(for request: Request) -> PosterBitmap? { self.request == request ? bitmap : nil }
+    }
     var body: some View {
         artwork(shown)
         .contentShape(.rect)
-        .task(id: resource) {
-            bitmap = nil
+        .task(id: request) {
+            // Only real changes: each write here evaluates the cover again, and a rail's cards all appear at once.
+            if bitmap != nil { bitmap = nil }
             guard let resource else { return }
+            // The loader already holds it, and `shown` drew it in the first frame: nothing to load or to set, only a
+            // reference to keep, as the loader may let it go.
+            if let cached = PosterLoader.shared.cached(resource, pixels: pixels, shape: shape) {
+                kept.keep(cached, for: request)
+                if let aspect, aspect.wrappedValue != cached.aspect { aspect.wrappedValue = cached.aspect }
+                return
+            }
             // A cover that failed once usually loads on a second try: the CDN hiccuped, or the card came on
             // screen before its source was ready. Ask again after a moment, once, instead of leaving the
             // placeholder until the viewer scrolls away and back (#1432).
@@ -1243,12 +1604,52 @@ struct PosterImage: View {
                     try? await Task.sleep(for: .seconds(2))
                     if Task.isCancelled { return }
                 }
-                guard let image = try? await PosterLoader.shared.load(resource), !Task.isCancelled else { continue }
+                guard let image = try? await PosterLoader.shared.load(resource, pixels: pixels, shape: shape), !Task.isCancelled else { continue }
                 bitmap = image
-                aspect?.wrappedValue = CGFloat(image.image.width) / CGFloat(max(image.image.height, 1))
+                aspect?.wrappedValue = image.aspect
                 return
             }
         }
+    }
+
+    /// A cover much narrower than the frame (`shape`, width over height) drawn whole in the middle of a frame-shaped
+    /// image, over a blurred and dimmed fill of itself. Nil when the cover is near enough the shape to be cropped.
+    /// A cover much wider than the frame (a wide logo on a square canvas, an IPTV channel lockup at ~1.0 in a 2:3
+    /// poster frame, #4150) is treated the same way, so its sides survive instead of being cropped to a middle strip.
+    nonisolated static func whole(_ image: CGImage, shape: CGFloat) -> CGImage? {
+        let width = CGFloat(image.width), height = CGFloat(image.height)
+        guard width > 0, height > 0, shape > 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        if width / height < shape * 0.8 {
+            // The fill: the cover's middle band at the frame's shape, blurred as Discover's backdrops are (no Core Image).
+            let band = CGRect(x: 0, y: ((height - width / shape) / 2).rounded(), width: width, height: (width / shape).rounded())
+            guard let middle = image.cropping(to: band), let blur = DiscoverPainter.blurred(middle, sigma: 0.06, space: space) else { return nil }
+            let outWidth = Int((height * shape).rounded()), outHeight = Int(height)
+            guard let output = CGContext(data: nil, width: outWidth, height: outHeight, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            output.interpolationQuality = .high
+            let frame = CGRect(x: 0, y: 0, width: outWidth, height: outHeight)
+            output.draw(blur, in: frame)
+            output.setFillColor(CGColor(gray: 0, alpha: 0.3))
+            output.fill(frame)
+            output.draw(image, in: CGRect(x: (CGFloat(outWidth) - width) / 2, y: 0, width: width, height: height))
+            return output.makeImage()
+        }
+        // The wide mirror: the fill is the cover's middle band at the frame's shape, blurred the same way, and the
+        // whole cover sits centred over it. The 1.25 threshold mirrors the narrow side's 0.8 (1 / 0.8).
+        guard width / height > shape * 1.25 else { return nil }
+        let band = CGRect(x: ((width - height * shape) / 2).rounded(), y: 0, width: (height * shape).rounded(), height: height)
+        guard let middle = image.cropping(to: band), let blur = DiscoverPainter.blurred(middle, sigma: 0.06, space: space) else { return nil }
+        let outWidth = Int(width), outHeight = Int((width / shape).rounded())
+        guard let output = CGContext(data: nil, width: outWidth, height: outHeight, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        output.interpolationQuality = .high
+        let frame = CGRect(x: 0, y: 0, width: outWidth, height: outHeight)
+        output.draw(blur, in: frame)
+        output.setFillColor(CGColor(gray: 0, alpha: 0.3))
+        output.fill(frame)
+        output.draw(image, in: CGRect(x: 0, y: (CGFloat(outHeight) - height) / 2, width: width, height: height))
+        return output.makeImage()
     }
 
     #if os(tvOS)
@@ -1312,32 +1713,72 @@ struct PosterCard: View {
     let remarks: String
     /// Shown while there is no cover.
     var symbol = "film"
-    init(name: String, poster: URL?, headers: [String: String] = [:], remarks: String = "", symbol: String = "film") {
+    /// A drive file's media badges (4K, Dolby Vision): its caption is the title its name gives, without them.
+    var badges: [MediaBadge] = []
+    /// The cover's shape, width over height: a poster unless the list's covers are another shape (#3622).
+    var shape: Double = CoverShape.poster
+    /// Told the loaded cover's own shape, for a list that works out its covers' shape from them.
+    var measured: ((Double) -> Void)? = nil
+    init(name: String, poster: URL?, headers: [String: String] = [:], remarks: String = "", symbol: String = "film",
+         badges: [MediaBadge] = [], shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
         self.name = name; self.poster = poster; self.headers = headers; self.remarks = remarks; self.symbol = symbol
+        self.badges = badges; self.shape = shape; self.measured = measured
     }
-    init(video: Video) {
-        name = video.name; poster = video.poster; headers = video.posterHeaders; remarks = video.remarks
+    init(video: Video, shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
+        name = video.displayName; poster = video.poster; headers = video.posterHeaders; remarks = video.displayRemarks
+        self.shape = shape; self.measured = measured
     }
-    init(recommendation: Recommendation) {
-        name = recommendation.name; poster = recommendation.poster?.url
-        headers = recommendation.poster?.headers ?? [:]; remarks = recommendation.remarks
+    init(recommendation: Recommendation, shape: Double = CoverShape.poster, measured: ((Double) -> Void)? = nil) {
+        name = ContentText.display(recommendation.name); poster = recommendation.poster?.url
+        headers = recommendation.poster?.headers ?? [:]; remarks = ContentText.display(recommendation.remarks)
+        self.shape = shape; self.measured = measured
     }
+    /// The title heights of the grid's rows, when the grid levels them (`levelsPosterTitles`), and this card's row.
+    @Environment(\.posterTitleRows) private var titleRows
+    @State private var titleRow: Int?
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay { PosterImage(url: poster, headers: headers, symbol: symbol) }
+            Color.clear.aspectRatio(shape, contentMode: .fit)
+                .overlay { PosterImage(url: poster, headers: headers, symbol: symbol, aspect: measuredAspect, shape: shape) }
                 .posterClip(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .coverOverlay(alignment: .bottomLeading) {
                     if !remarks.isEmpty {
-                        Text(remarks).font(.caption2.weight(.semibold)).lineLimit(1)
+                        // Two lines, not one: the badge usually holds a rating, but some sources put
+                        // a longer field here, and one line cut it off with no way to read it (#3384).
+                        Text(remarks).font(.caption2.weight(.semibold)).lineLimit(2)
                             .foregroundStyle(.white).padding(.horizontal, 6).padding(.vertical, 3)
                             .glassSurface(.regular.tint(.black.opacity(0.45)), in: Capsule()).padding(8)
                     }
                 }
-            // One line, cut with an ellipsis: a title that wrapped made its card taller than the rest of the row.
+                // Two at most, the resolution and the range, as posters' quality corners do (Kometa, Emby's overlays).
+                .coverOverlay(alignment: .topLeading) {
+                    if !badges.isEmpty { MediaBadgeRow(badges: badges, size: MediaBadgeMetrics.poster, onPicture: true, limit: 2).padding(8) }
+                }
+            // Up to two lines: a long title wraps instead of being cut on one line (#4233), and a row whose titles all
+            // fit one line takes one line, with nothing held open under it. In a grid that levels its titles, every
+            // card of a row takes the height of the row's tallest title, so what is under the titles stays level. A
+            // title too long for two lines is still cut in the middle, not at the tail: the season number usually sits
+            // at the end of the title (#3244). Leading, because a button centres its label's wrapped lines.
             Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                .lineLimit(1).truncationMode(.tail).cardCaption()
+                .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.leading).cardCaption()
+                .background {
+                    if titleRows != nil {
+                        GeometryReader { proxy in
+                            // No row while the place is not a number: iOS 17 gives one that is not finite before the
+                            // grid is laid out, and `Int` of that stops the app (#5622, #5635).
+                            if let row = Int(exactly: proxy.frame(in: .named(PosterTitleRows.space)).minY.rounded()) {
+                                Color.clear.preference(key: PosterTitleRows.self, value: [row: proxy.size.height])
+                                    .onAppear { titleRow = row }
+                                    .onChange(of: row) { _, row in titleRow = row }
+                            }
+                        }
+                    }
+                }
+                .frame(minHeight: titleRow.flatMap { titleRows?[$0] }, alignment: .top)
         }
+    }
+    private var measuredAspect: Binding<CGFloat?>? {
+        measured.map { tell in Binding(get: { nil }, set: { if let aspect = $0 { tell(Double(aspect)) } }) }
     }
 }
 
@@ -1426,11 +1867,15 @@ struct ChannelSkeletonGrid: View {
 
 struct ChipSkeletonRow: View {
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach([64, 88, 72, 100, 76, 84], id: \.self) { width in
-                SkeletonBlock(cornerRadius: 18).frame(width: CGFloat(width), height: 36)
+        // Scrolls like the real ChipRow it stands in for: the placeholder pills are fixed-width and together wider
+        // than a phone, and an HStack that could not shrink stretched the page's column past the screen, so the
+        // loading card beside it bled off both edges until the categories arrived (#3931).
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach([64, 88, 72, 100, 76, 84], id: \.self) { width in
+                    SkeletonBlock(cornerRadius: 18).frame(width: CGFloat(width), height: 36)
+                }
             }
-            Spacer(minLength: 0)
         }
         .padding(.vertical, 4).accessibilityHidden(true)
     }
@@ -1537,6 +1982,11 @@ struct LoadingCard: View {
     /// Hides the card for waits shorter than this, such as the brief stall after every seek.
     var appearAfter: TimeInterval = 0
     var maxWidth: CGFloat = .infinity
+    /// The player's card: breathing dots (`BreathingDots`) in place of the spinners.
+    var breathing = false
+    /// The bare spinner before the card. Off where something on the page already spins for the wait (the Mac video
+    /// page's Play button), so nothing shows until the card has something to say.
+    var spinsFirst = true
     let progress: () -> LoadingProgress
     @State private var started = Date()
 
@@ -1547,8 +1997,9 @@ struct LoadingCard: View {
             Group {
                 if speaks {
                     card(progress(), elapsed: Int(elapsed)).transition(.opacity)
-                } else if elapsed >= appearAfter {
-                    ProgressView().frame(maxWidth: maxWidth).padding(.vertical, 14).transition(.opacity)
+                } else if spinsFirst, elapsed >= appearAfter {
+                    Group { if breathing && !LoadingStyle.isClassic { BreathingDots(size: 24) } else { ProgressView() } }
+                        .frame(maxWidth: maxWidth).padding(.vertical, 14).transition(.opacity)
                 }
             }
             .animation(.smooth(duration: 0.3), value: speaks)
@@ -1559,7 +2010,7 @@ struct LoadingCard: View {
         let explains = Double(elapsed) >= Self.patience && state.reason != nil
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
-                ProgressView().appControlSize(.small)
+                if breathing && !LoadingStyle.isClassic { BreathingDots(size: 18) } else { ProgressView().appControlSize(.small) }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.title).font(.callout.weight(.semibold)).lineLimit(1)
                     if let detail = state.detail {
@@ -1608,6 +2059,7 @@ private struct TVTileStyle: ButtonStyle {
         @Environment(\.isFocused) private var focused
         var body: some View {
             configuration.label
+                .environment(\.iconActive, focused || configuration.isPressed)
                 .scaleEffect(configuration.isPressed ? 0.98 : focused ? 1.05 : 1)
                 .shadow(color: .black.opacity(focused ? 0.5 : 0), radius: 24, y: 14)
                 .animation(.easeOut(duration: 0.18), value: focused)
@@ -1745,13 +2197,14 @@ private struct ChromeButtonStyle: ButtonStyle {
     var reach: CGFloat = 0
     @Environment(\.isEnabled) private var enabled
     @Environment(\.chromeGrouped) private var grouped
+    @Environment(\.classicPlayerControls) private var classic
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.headline).foregroundStyle(.white)
             .frame(width: 44, height: 44)
             // In a button group the group's capsule is the glass; a pressed button lights up inside it.
-            .background { if grouped { Circle().fill(.white.opacity(configuration.isPressed ? 0.2 : 0)) } }
-            .glassSurface(grouped ? .identity : .regular.interactive(), in: Circle())
+            .background { if grouped || classic { Circle().fill(.white.opacity(configuration.isPressed ? 0.2 : 0)) } }
+            .playerSurface(grouped ? .identity : .regular.interactive(), in: Circle())
             .padding(reach)
             .contentShape(reach > 0 ? AnyShape(Rectangle()) : AnyShape(Circle()))
             .padding(-reach)
@@ -1807,86 +2260,150 @@ extension Color {
 }
 
 extension View {
-    /// A page's search field. iPhone, iPad and Apple TV: the system's (`searchable`). Mac: `PageSearchField`, an item of
-    /// the page's own toolbar. The system's always goes to the window's trailing end, whatever placement it is given,
-    /// and that is over the assistant's panel when it is open.
+    /// A page's search field: the system's (`searchable`) on every platform, in the window's toolbar on the Mac.
+    /// A field of our own in a `ToolbarItem` hung the Mac: SwiftUI 26 hosts a toolbar item's content in
+    /// `AppKitToolbarItem`, and its `updateGlassBehavior` re-enters `NSRunLoop.addObserver` whenever that item — the
+    /// one holding the keyboard — is torn down. A Chinese IME is deactivated on the way out
+    /// (`IMKInputSession deactivate`), which waits for its reply inside a nested RunLoop; that RunLoop then runs the
+    /// observer just added, which calls back in, and the main thread spins there for good. It took one pinyin word and
+    /// then Back to wedge the window (#3921, #3927). The system's field is an `NSSearchToolbarItem` AppKit builds and
+    /// tears down itself, so none of that code is on the way.
     @ViewBuilder func pageSearchable(text: Binding<String>, isPresented: Binding<Bool>? = nil, placement: SearchFieldPlacement = .automatic,
                                      prompt: String) -> some View {
-        #if os(macOS)
-        toolbar {
-            ToolbarItem(placement: .primaryAction) { PageSearchField(text: text, prompt: prompt, presented: isPresented) }
-        }
-        #elseif os(tvOS)
+        #if os(tvOS)
         // tvOS has no `isPresented` form.
         searchable(text: text, placement: placement, prompt: Text(prompt))
         #else
         if let isPresented {
             searchable(text: text, isPresented: isPresented, placement: placement, prompt: Text(prompt))
+                .searchFieldWidth()
         } else {
             searchable(text: text, placement: placement, prompt: Text(prompt))
+                .searchFieldWidth()
         }
         #endif
     }
 
-    /// Return in the page's search field: `onSubmit(of: .search)`, and on the Mac `PageSearchField`'s Return.
-    func onSearchSubmit(_ action: @escaping () -> Void) -> some View {
-        onSubmit(of: .search, action).environment(\.pageSearchSubmit, action)
-    }
-}
-
-extension EnvironmentValues {
-    @Entry var pageSearchSubmit: (() -> Void)? = nil
     #if os(macOS)
-    @Entry var pageSearchFocus: FocusState<Bool>.Binding? = nil
+    /// Keeps the window's search field the size of the one we used to draw (`PageSearchField` was 220 × 28), instead of
+    /// the width macOS 26 gives it on its own. There the field takes every point the toolbar has left over: a 900 pt
+    /// window left it 325 pt wide, which reads as a second title bar rather than a search box. `NSSearchToolbarItem`
+    /// says the field's width constraint "could be updated after assigned", so it is a constraint of ours, not a hack
+    /// on the glass platter. Height stays as AppKit draws it: the platter is the toolbar's own control height, and
+    /// pinning it makes the glass capsule clip the field.
+    func searchFieldWidth(_ width: CGFloat = 200) -> some View {
+        background(SearchFieldWidthAnchor(width: width))
+            .background {
+                // ⌘F went to the field this replaced; the system's search field has no shortcut of its own.
+                Button("") { SearchFieldWidthAnchor.focusField() }
+                    .keyboardShortcut("f", modifiers: .command)
+                    .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
+            }
+    }
+    #else
+    func searchFieldWidth(_ width: CGFloat = 200) -> some View { self }
     #endif
+
+    #if os(macOS)
+    /// A section page showing its search results in place (Live TV, Music, Global Search): there is no page under them for
+    /// the window's back button, and only the field's × led back to where the search started (#3690). While `active`, a
+    /// Back button in the toolbar's leading place runs `back`, which clears the search.
+    func searchBackButton(_ active: Bool, back: @escaping () -> Void) -> some View {
+        toolbar {
+            if active {
+                ToolbarItem(placement: .navigation) {
+                    Button(action: back) { Label(L10n.text("Back"), systemImage: "chevron.left") }
+                        .help(L10n.text("Back"))
+                        .accessibilityIdentifier("search.clear.back")
+                }
+            }
+        }
+    }
+    #endif
+
+    /// Return in the page's search field: Return or the keyboard's Search key.
+    func onSearchSubmit(_ action: @escaping () -> Void) -> some View {
+        onSubmit(of: .search, action)
+    }
 }
 
 #if os(macOS)
-/// The Mac's search field for a page, at the trailing end of the page's part of the title bar. Return submits
-/// (`onSearchSubmit`), Escape clears it and then leaves it, ⌘F goes to it.
-private struct PageSearchField: View {
-    @Binding var text: String
-    let prompt: String
-    /// Set while the field has the keyboard, as `searchable`'s `isPresented`; setting it false leaves the field.
-    var presented: Binding<Bool>?
-    @Environment(\.pageSearchSubmit) private var submit
-    @Environment(\.pageSearchFocus) private var pageFocus
-    @FocusState private var ownFocus: Bool
-    private var focus: FocusState<Bool>.Binding { pageFocus ?? $ownFocus }
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField(prompt, text: $text)
-                .textFieldStyle(.plain)
-                .focused(focus)
-                .onSubmit { submit?() }
-                .onExitCommand { if text.isEmpty { focus.wrappedValue = false } else { text = "" } }
-            if !text.isEmpty {
-                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel(L10n.text("Clear Search"))
+/// The constraint `searchFieldWidth` puts on the window's search field, and when to put it there.
+private struct SearchFieldWidthAnchor: NSViewRepresentable {
+    let width: CGFloat
+
+    func makeNSView(context: Context) -> Anchor { Anchor(width: width) }
+    func updateNSView(_ view: Anchor, context: Context) { view.width = width; view.syncSoon() }
+    static func dismantleNSView(_ view: Anchor, coordinator: ()) { view.stop() }
+
+    /// Focuses the window's search field, as ⌘F did for the field `searchFieldWidth` replaced.
+    static func focusField() {
+        guard let window = NSApp.keyWindow,
+              let item = window.toolbar?.items.compactMap({ $0 as? NSSearchToolbarItem }).first else { return }
+        window.makeFirstResponder(item.searchField)
+    }
+
+    final class Anchor: NSView {
+        static let constraintID = "yingxia.searchFieldWidth"
+        var width: CGFloat
+        private var retries: [DispatchWorkItem] = []
+        private weak var trackedWindow: NSWindow?
+
+        init(width: CGFloat) {
+            self.width = width
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            trackedWindow = window
+            syncSoon()
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil { stop() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        func stop() {
+            cancelRetries()
+            trackedWindow = nil
+        }
+
+        /// The toolbar's search item is made some time after the page's view joins the window, and again whenever a page
+        /// replaces this one, so look now and a few run loops later.
+        func syncSoon() {
+            cancelRetries()
+            sync()
+            for delay in [0.05, 0.2, 0.6] {
+                let work = DispatchWorkItem { [weak self] in self?.sync() }
+                retries.append(work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(width: 220, height: 28)
-        .modifier(PageSearchFieldPlate())
-        .background {
-            Button("") { focus.wrappedValue = true }
-                .keyboardShortcut("f", modifiers: .command)
-                .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
-        }
-        .onChange(of: focus.wrappedValue) { _, focused in if presented?.wrappedValue != focused { presented?.wrappedValue = focused } }
-        .onChange(of: presented?.wrappedValue) { _, shown in if let shown, shown != focus.wrappedValue { focus.wrappedValue = shown } }
-    }
-}
 
-/// macOS 26 draws the toolbar item's glass capsule around the field; before, a plain rounded plate.
-private struct PageSearchFieldPlate: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26, *) {
-            content
-        } else {
-            content.background(.quaternary, in: Capsule())
+        func sync() {
+            guard let window = trackedWindow ?? self.window, let items = window.toolbar?.items else { return }
+            for item in items {
+                guard let search = item as? NSSearchToolbarItem else { continue }
+                if search.preferredWidthForSearchField != width { search.preferredWidthForSearchField = width }
+                let field = search.searchField
+                if let existing = field.constraints.first(where: { $0.identifier == Self.constraintID }) {
+                    if existing.constant != width { existing.constant = width }
+                } else {
+                    let constraint = field.widthAnchor.constraint(equalToConstant: width)
+                    constraint.identifier = Self.constraintID
+                    // Under SwiftUI's own constraints: the field still takes the width when its item is focused.
+                    constraint.priority = .init(999)
+                    constraint.isActive = true
+                }
+            }
+        }
+
+        private func cancelRetries() {
+            retries.forEach { $0.cancel() }
+            retries = []
         }
     }
 }

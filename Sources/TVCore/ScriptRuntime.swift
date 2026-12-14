@@ -12,10 +12,17 @@ public actor ScriptRuntime {
     private var recent: [String] = []
     /// The script each session runs, by session key, so `forget` finds them.
     private var scripts: [String: String] = [:]
+    /// A local script's modification date and size when its sessions started, by address (#3118).
+    private var fingerprints: [String: String] = [:]
     private static let maximumSessions = 10
+    /// Calls using each session, by session key. A session in use is never closed to make room: closing it would
+    /// cancel its call. A search wider than `maximumSessions` (`SearchWidths`) holds more for a while; they close as
+    /// their calls end.
+    private var busy: [String: Int] = [:]
 
     /// Closes the sessions that run the script at `scriptURL`, so its next request loads the script again. Sessions
-    /// are kept by address, not content: the viewer's own file, edited in place (the assistant's `script_write`), kept
+    /// are kept by address, not content, except that a local file's session key also folds in its modification date
+    /// and size (#3118): the viewer's own file, edited in place (the assistant's `script_write`), kept
     /// running its old code until the app restarted.
     public func forget(scriptURL: URL) {
         let address = scriptURL.absoluteString
@@ -26,10 +33,21 @@ public actor ScriptRuntime {
         }
     }
 
+    /// Closes every session whose script comes from `root` (`http://host:port`): a development server's files changed.
+    public func forget(under root: String) {
+        for (key, script) in scripts where script.hasPrefix(root + "/") {
+            sessions.removeValue(forKey: key)?.close()
+            recent.removeAll { $0 == key }
+            scripts[key] = nil
+        }
+    }
+
     public func request(site: Site, scriptURL: URL, params: [String: String], http: HTTPClient, origin: URL) async throws -> [String: JSONValue] {
         let started = ContinuousClock.now
-        let session = try await self.session(site: site, scriptURL: scriptURL, origin: origin, http: http)
-        let envelope = try await session.call(params)
+        let (key, session) = try await self.session(site: site, scriptURL: scriptURL, origin: origin, http: http)
+        defer { release(key) }
+        let envelope = try await session.call(params, drives: DriveAccess.call?.payload ?? .object([:]))
+        DriveAccess.call?.absorb(envelope)
         if let message = PluginFailure.message(envelope) {
             Diagnostics.shared.record(.error, "script.request", PluginFailure.diagnostic(source: site.key, envelope))
             throw TVError.unsupported(message)
@@ -41,30 +59,75 @@ public actor ScriptRuntime {
         return try JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8))
     }
 
-    private func session(site: Site, scriptURL: URL, origin: URL, http: HTTPClient) async throws -> ScriptSession {
-        var ext: String
-        if let value = try site.pluginExtension(origin: origin) {
-            ext = try value.string ?? String(decoding: JSONEncoder().encode(value), as: UTF8.self)
-        } else { ext = "" }
+    /// The source's ext as the script receives it. The text is also part of the session key, so the same ext must
+    /// always give the same text: keys sorted, because a dictionary's order changes from one copy to the next.
+    /// A built-in source's ext is built afresh on every request (lang, decodes, cookie), and unsorted it often came
+    /// out in another order, so the request started a new session and the script lost what it kept between calls:
+    /// Bilibili's following feed lost its next page's cursor and stopped after 20 videos (#3512).
+    static func extensionText(site: Site, origin: URL) throws -> String {
+        guard let value = try site.pluginExtension(origin: origin) else { return "" }
+        if let text = value.string { return text }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
+    /// The source's session, counted as in use until `release(key)`.
+    private func session(site: Site, scriptURL: URL, origin: URL, http: HTTPClient) async throws -> (String, ScriptSession) {
+        var ext = try Self.extensionText(site: site, origin: origin)
         // JavaScript ext names a rule script, resolved like the source's own address. A lite port's ext is
         // its JAR spider's configuration (possibly encrypted text), so it reaches the port unchanged.
         if !ext.isEmpty, !ext.hasPrefix("{"), site.liteScript == nil { ext = (try? WebAddress.resolve(ext, relativeTo: origin).absoluteString) ?? ext }
-        let key = PluginChecksum.sha256(Data((scriptURL.absoluteString + "\n" + site.key + "\n" + ext).utf8))
+        // A local file edited in place keeps its address, so its session key would never change
+        // (#3118): fold the file's modification date and size into the key, so an edit starts a
+        // fresh session instead of running the old code until the app restarts. Remote scripts
+        // keep the old key (their address already changes with a new version).
+        var fingerprint = ""
+        if scriptURL.isFileURL,
+           let values = try? scriptURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+           let modified = values.contentModificationDate {
+            fingerprint = "\n\(modified.timeIntervalSinceReferenceDate)\n\(values.fileSize ?? 0)"
+        }
+        let key = PluginChecksum.sha256(Data((scriptURL.absoluteString + "\n" + site.key + "\n" + ext + fingerprint).utf8))
         if let existing = sessions[key] {
             recent.removeAll { $0 == key }; recent.append(key)
-            return existing
+            busy[key, default: 0] += 1
+            return (key, existing)
+        }
+        // A local file whose fingerprint changed: every site's session for it runs the old code, so close them like
+        // `forget` does. A miss for another site of the same script (one file shared by many sites, each with its
+        // own ext) is not an edit, and keeps theirs running.
+        if !fingerprint.isEmpty {
+            let address = scriptURL.absoluteString
+            if let last = fingerprints[address], last != fingerprint { forget(scriptURL: scriptURL) }
+            fingerprints[address] = fingerprint
         }
         let profile = ScriptAssets.profiles.appendingPathComponent(PluginChecksum.sha256(Data((site.key + "\n" + origin.absoluteString).utf8)), isDirectory: true)
         let session = try await ScriptSession.start(api: scriptURL.absoluteString, key: site.sourceKey, ext: ext, profile: profile, label: site.key)
         sessions[key] = session
         scripts[key] = scriptURL.absoluteString
         recent.append(key)
-        while recent.count > Self.maximumSessions {
-            let evicted = recent.removeFirst()
-            sessions.removeValue(forKey: evicted)?.close()
-            scripts[evicted] = nil
+        busy[key, default: 0] += 1
+        trim()
+        return (key, session)
+    }
+
+    private func release(_ key: String) {
+        let left = busy[key, default: 1] - 1
+        busy[key] = left > 0 ? left : nil
+        trim()
+    }
+
+    /// Closes the least recently used idle sessions past `maximumSessions`.
+    private func trim() {
+        var index = 0
+        while recent.count > Self.maximumSessions, index < recent.count {
+            let key = recent[index]
+            if busy[key] != nil { index += 1; continue }
+            recent.remove(at: index)
+            sessions.removeValue(forKey: key)?.close()
+            scripts[key] = nil
         }
-        return session
     }
 }
 
@@ -101,6 +164,60 @@ enum ScriptAssets {
     }
 }
 
+/// Script modules downloaded from the network (`ScriptBridge.module`), one file per address. A copy is used for five
+/// minutes, then downloaded again. When that fails the copy stands in, however old: module hosts can be out of reach
+/// for months on some networks, and the copy keeps the source working. A copy's date is its last download or last use
+/// as a stand-in, and the least recent beyond the file and size limits are deleted (#3456).
+enum ScriptModuleCache {
+    static let fresh: TimeInterval = 300
+    static let fileLimit = 300
+    static let byteLimit = 64 << 20
+    static let folder = ScriptAssets.cache.appendingPathComponent("Modules", isDirectory: true)
+    /// The first module a launch loads trims what earlier launches left.
+    static let trimmedAtLaunch: Void = trim(folder)
+
+    static func file(for address: String, in folder: URL = folder) -> URL {
+        folder.appendingPathComponent(PluginChecksum.sha256(Data(address.utf8)) + ".js")
+    }
+    /// The stored copy, when it was downloaded less than `age` ago.
+    static func source(_ file: URL, within age: TimeInterval, now: Date = Date()) -> String? {
+        guard let saved = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              now.timeIntervalSince(saved) < age else { return nil }
+        return try? String(contentsOf: file, encoding: .utf8)
+    }
+    /// The stored copy, of any age, standing in for a download that failed. Using it dates it now, so that a module
+    /// still in use isn't the first to go when the cache is trimmed; it then also counts as fresh for five minutes,
+    /// which spares each load the wait for a host that is out of reach.
+    static func fallback(_ file: URL, now: Date = Date()) -> String? {
+        guard let source = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        return source
+    }
+    static func save(_ source: String, to file: URL) {
+        let folder = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? Data(source.utf8).write(to: file, options: .atomic)
+        trim(folder)
+    }
+    /// Deletes the least recently downloaded or used copies beyond `fileLimit` files or `byteLimit` bytes.
+    static func trim(_ folder: URL, fileLimit: Int = fileLimit, byteLimit: Int = byteLimit) {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys) else { return }
+        let entries = files.map { file -> (file: URL, saved: Date, size: Int) in
+            let values = try? file.resourceValues(forKeys: Set(keys))
+            return (file, values?.contentModificationDate ?? .distantPast, values?.fileSize ?? 0)
+        }.sorted { $0.saved > $1.saved }
+        var count = 0, bytes = 0
+        for entry in entries {
+            if count + 1 > fileLimit || bytes + entry.size > byteLimit {
+                try? FileManager.default.removeItem(at: entry.file)
+            } else {
+                count += 1; bytes += entry.size
+            }
+        }
+    }
+}
+
 /// One QuickJS runtime pinned to one thread. Cancellation retains the native execution fence.
 final class ScriptSession: @unchecked Sendable {
     private let thread: ScriptThread
@@ -110,15 +227,23 @@ final class ScriptSession: @unchecked Sendable {
     private var closed = false
     private var operations: [UUID: (ScriptCancellation, ScriptRequestScope)] = [:]
 
-    private init(thread: ScriptThread, bridge: ScriptBridge) { self.thread = thread; self.bridge = bridge }
+    private let memoryLimit: Int
 
-    static func start(api: String, key: String, ext: String, profile: URL, label: String, source: String? = nil) async throws -> ScriptSession {
+    private init(thread: ScriptThread, bridge: ScriptBridge, memoryLimit: Int = ScriptSession.heapLimit) {
+        self.thread = thread; self.bridge = bridge; self.memoryLimit = memoryLimit
+    }
+
+    static func start(api: String, key: String, ext: String, profile: URL, label: String, source: String? = nil,
+                      memoryLimit: Int = ScriptSession.heapLimit) async throws -> ScriptSession {
         try Task.checkCancellation()
-        let session = ScriptSession(thread: ScriptThread(label: label), bridge: ScriptBridge(profile: profile, label: label, supplied: source.map { [api: $0] } ?? [:]))
+        let session = ScriptSession(thread: ScriptThread(label: label), bridge: ScriptBridge(profile: profile, label: label, supplied: source.map { [api: $0] } ?? [:]),
+                                    memoryLimit: memoryLimit)
         session.thread.start()
+        // The sign-ins the starting call may read: a spider's init() may read `ENV` too.
+        let drives = DriveAccess.call?.values ?? [:]
         let failure: String? = await session.perform(seconds: 60, stopped: "The script runtime stopped") { token in
             if let failure = session.boot(token) { return failure }
-            let input = (try? String(decoding: JSONSerialization.data(withJSONObject: ["api": api, "key": key, "ext": ext]), as: UTF8.self)) ?? "{}"
+            let input = (try? String(decoding: JSONSerialization.data(withJSONObject: ["api": api, "key": key, "ext": ext, "drives": drives] as [String: Any]), as: UTF8.self)) ?? "{}"
             guard let envelope = session.evaluate("__tvbox.init(\(input))", seconds: 60, token: token) else { return "The script runtime stopped" }
             if envelope["value"]?.object?["ready"] != nil { return nil }
             return envelope["value"]?.object?["error"]?.string ?? envelope["error"]?.string ?? "The script did not start"
@@ -182,19 +307,32 @@ final class ScriptSession: @unchecked Sendable {
         } onCancel: { if token.cancel() { scope.cancel() } }
     }
 
+    /// The most JavaScript heap one runtime may hold (#3781). Past it an allocation fails and the script gets an
+    /// "out of memory" error, as for any other failure; the app goes on. It is a ceiling, not an allocation, and freed
+    /// memory goes back as a call ends, but many runtimes can be alive at once (`ScriptRuntime.maximumSessions` sources,
+    /// more while a search asks up to `SearchWidths` of them at once, plus music extensions): the cap follows the device's memory, 1/16 of it between 128 MB (a 2 GB Apple TV
+    /// HD) and 256 MB (4 GB and up). Parsing a page with cheerio takes about 100 times the page's size: 128 MB parses a
+    /// 1 MB page.
+    static let heapLimit = heapLimit(physicalMemory: ProcessInfo.processInfo.physicalMemory)
+    static func heapLimit(physicalMemory: UInt64) -> Int {
+        Int(min(max(physicalMemory / 16, 128 << 20), 256 << 20))
+    }
+
     private func boot(_ token: ScriptCancellation) -> String? {
         let opaque = Unmanaged.passUnretained(bridge).toOpaque()
-        guard let script = tv_script_create(opaque, scriptHost, 256 << 20, 12 << 20) else { return "QuickJS could not start" }
+        guard let script = tv_script_create(opaque, scriptHost, memoryLimit, 12 << 20) else { return "QuickJS could not start" }
         self.script = script
         guard let prelude = ScriptAssets.bundled("assets://tvbox/prelude.js") else { return "The script prelude is missing from this build" }
         if let error = tv_script_module_cancellable(script, "assets://tvbox/prelude.js", prelude, 60, token.pointer) { defer { free(error) }; return String(cString: error) }
         return nil
     }
 
-    func call(_ params: [String: String]) async throws -> [String: JSONValue] {
+    /// `drives`: the sign-ins the source's subscription may read through `ENV` (`DriveAccess`).
+    func call(_ params: [String: String], drives: JSONValue = .object([:])) async throws -> [String: JSONValue] {
         try Task.checkCancellation()
         let json = (try? String(decoding: JSONSerialization.data(withJSONObject: params), as: UTF8.self)) ?? "{}"
-        let envelope = await evaluate("__tvbox.call(\(json))", within: 60)
+        let given = (try? String(decoding: JSONEncoder().encode(drives), as: UTF8.self)) ?? "{}"
+        let envelope = await evaluate("__tvbox.call(\(json), \(given))", within: 60)
         try Task.checkCancellation()
         if let value = envelope["value"]?.object { return value }
         return ["error": .string(envelope["error"]?.string ?? "The script failed"), "errorCode": .string("script_error")]
@@ -332,6 +470,7 @@ final class ScriptBridge: @unchecked Sendable {
         switch operation {
         case "log":
             Diagnostics.shared.record(.info, "script.log", "source=\(label) \(argument.prefix(500))")
+            DeveloperServer.shared.log(source: label, argument)
             return nil
         case "resolve":
             let parts = argument.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
@@ -374,8 +513,11 @@ final class ScriptBridge: @unchecked Sendable {
         }
     }
 
-    /// Module sources: bundled assets, or downloads kept for five minutes and reused when offline.
-    private func module(_ address: String) throws -> String {
+    /// Module sources: bundled assets, or downloads kept for five minutes and reused when offline (`ScriptModuleCache`).
+    /// A private script is opened here, as it loads; the cache keeps it sealed.
+    private func module(_ address: String) throws -> String { try PrivateScript.openIfSealed(storedModule(address)) }
+
+    private func storedModule(_ address: String) throws -> String {
         if let source = supplied[address] { return source }
         // A sandboxed script (a subtitle source) runs the app's modules and its own, nothing fetched or read.
         if handler?.allowsRemoteModules == false, !address.hasPrefix("assets://") { throw ScriptHostError("this script can't load \(address)") }
@@ -384,17 +526,20 @@ final class ScriptBridge: @unchecked Sendable {
             guard let source = ScriptAssets.bundled(address) else { throw ScriptHostError("no bundled module \(address)") }
             return source
         }
-        let folder = ScriptAssets.cache.appendingPathComponent("Modules", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let file = folder.appendingPathComponent(PluginChecksum.sha256(Data(address.utf8)) + ".js")
-        let age = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { Date().timeIntervalSince($0) }
-        if let age, age < 300, let cached = try? String(contentsOf: file, encoding: .utf8) { return cached }
+        _ = ScriptModuleCache.trimmedAtLaunch
+        let file = ScriptModuleCache.file(for: address)
+        // A development server's modules (`yingxia serve`) are always loaded afresh.
+        let developing = URL(string: address).map { DeveloperServer.shared.reports($0) } ?? false
+        if !developing, let cached = ScriptModuleCache.source(file, within: ScriptModuleCache.fresh) { return cached }
         let answer = try JSONDecoder().decode([String: JSONValue].self, from: Data(try ScriptHTTP.perform(String(decoding: JSONSerialization.data(withJSONObject: ["url": address, "timeout": 20000]), as: UTF8.self), scope: request).utf8))
         if let code = answer["code"]?.int, (200..<300).contains(code), let source = answer["content"]?.string, !source.isEmpty {
-            try? Data(source.utf8).write(to: file, options: .atomic)
+            ScriptModuleCache.save(source, to: file)
             return source
         }
-        if let cached = try? String(contentsOf: file, encoding: .utf8) { return cached }
+        if let cached = ScriptModuleCache.fallback(file) {
+            Diagnostics.shared.record(.warning, "script.module", "source=\(label) could not refresh a module (HTTP \(answer["code"]?.int ?? 0)); using the stored copy")
+            return cached
+        }
         throw ScriptHostError("cannot download module \(address) (HTTP \(answer["code"]?.int ?? 0))")
     }
 }

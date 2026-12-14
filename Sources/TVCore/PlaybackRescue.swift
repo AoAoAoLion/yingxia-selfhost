@@ -40,7 +40,7 @@ public enum PlaybackRescue {
     /// How long reading a link and opening what it sends may take, all of it.
     public static let budget: Duration = .seconds(20)
 
-    /// What AVPlayer opens instead, and which way it was made (for the logs): `rescue-hls`, `rescue-ts`, `rescue-flv`, `rescue-remux`, `rescue-file`.
+    /// What AVPlayer opens instead, and which way it was made (for the logs): `rescue-hls`, `rescue-ts`, `rescue-flv`, `rescue-remux`, `rescue-file`, `rescue-dash`.
     public struct Rescued: Sendable {
         public let url: URL
         public let rung: String
@@ -64,6 +64,8 @@ public enum PlaybackRescue {
         case playlist, transportStream, flv
         /// A container the repackager opens and AVPlayer doesn't (`Remux.handles`).
         case container
+        /// A DASH manifest (MPD), as a plugin's proxy sends one (`application/dash+xml`): AVPlayer opens none.
+        case dashManifest
         /// A file AVPlayer may open: MP4, QuickTime, MP3, AAC, or anything not recognised.
         case file
         /// A web page or an error message: nothing to play.
@@ -80,6 +82,8 @@ public enum PlaybackRescue {
         if transportStream(bytes) { return .transportStream }
         if transportStream(bytes, packet: 192, sync: 4) { return .container } // M2TS: a Blu-ray file, repackaged
         if Remux.handles(Data(bytes)) { return .container }
+        // Before the page test: a manifest begins with `<?xml` too.
+        if DashManifest.names(Data(bytes)) { return .dashManifest }
         let lower = text.prefix(256).lowercased()
         if lower.hasPrefix("<!doctype") || lower.hasPrefix("<html") || lower.hasPrefix("<?xml") || lower.hasPrefix("{") || lower.hasPrefix("<head") {
             return .page
@@ -89,9 +93,13 @@ public enum PlaybackRescue {
 
     /// MPEG-TS packets: sync bytes 188 apart, at least three of them (or, for M2TS, 192 apart behind a 4-byte time).
     static func transportStream(_ bytes: [UInt8], packet: Int = 188, sync: Int? = nil) -> Bool {
-        guard let first = sync ?? bytes.prefix(packet).firstIndex(of: 0x47) else { return false }
-        let positions = Array(stride(from: first, to: bytes.count, by: packet))
-        return positions.count >= 3 && positions.allSatisfy { bytes[$0] == 0x47 }
+        guard packet > 0 else { return false }
+        let starts = sync.map { [$0] } ?? Array(0..<min(packet, bytes.count))
+        return starts.contains { first in
+            guard first >= 0, first < bytes.count, bytes[first] == 0x47 else { return false }
+            let positions = stride(from: first, to: bytes.count, by: packet)
+            return first + 2 * packet < bytes.count && positions.allSatisfy { bytes[$0] == 0x47 }
+        }
     }
 
     /// The file extension AVPlayer is given for a file whose first bytes are `head`.
@@ -151,6 +159,13 @@ public enum PlaybackRescue {
                 if response.expectedContentLength < 0, ["mp3", "aac"].contains(name) { throw TVError.unsupported("an endless sound") }
                 let address = try await MediaRelay.shared.add(session, entry: url, kind: .media, fileExtension: name)
                 return remember(Rescued(url: address, rung: "rescue-file"), Entry(session: session.id))
+            case .dashManifest:
+                // Plays as local HLS, as an MPD AVPlayer can't open does (`ContainerRescue`). A proxy that answers
+                // AVPlayer's first range with the whole manifest (-12939) came here and was turned away as a web page:
+                // "this device doesn't support this video format" (#4973).
+                session.close()
+                guard let master = await ContainerRescue.dashManifest(url, headers: headers) else { throw TVError.unsupported("a DASH manifest this can't read") }
+                return remember(Rescued(url: master, rung: "rescue-dash"), Entry())
             case .page:
                 throw TVError.unsupported("the link sends a web page")
             }
@@ -161,8 +176,21 @@ public enum PlaybackRescue {
         }
     }
 
+    /// Deletes the copies of files that earlier launches left in tmp (`RelaySpool.removeLeftovers`), for Clear Local Cache.
+    public static func removeLeftoverCopies() { RelaySpool.removeLeftovers() }
+
     /// Whether `url` is an address `open` returned that is still open.
     public static func owns(_ url: URL) -> Bool { lock.withLock { opened[url] != nil } }
+
+    /// Retry a rejected HLG variant on the same session, letting the player read its range from the HEVC track.
+    public static func retryWithoutHLGAttribute(_ url: URL) -> URL? {
+        guard let alternate = Remux.masterWithoutHLG(for: url) else { return nil }
+        return lock.withLock {
+            guard let entry = opened.removeValue(forKey: url) else { return nil }
+            opened[alternate] = entry
+            return alternate
+        }
+    }
 
     /// Closes what `open` opened for `url`; any other address is left alone.
     public static func stop(_ url: URL) {

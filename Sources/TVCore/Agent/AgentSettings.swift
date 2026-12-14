@@ -35,15 +35,13 @@ public enum AgentSettings {
         set { UserDefaults.standard.set(newValue, forKey: asksKey) }
     }
 
+    /// Every iPhone, iPad and Mac build offers it unless `assistant.chatGPTSignIn` is turned off (Docs/agent.md,
+    /// "Eligibility"); Apple TV has no browser to sign in with.
     public static var offersChatGPTSignIn: Bool {
         #if os(tvOS)
         false
-        #elseif DEBUG
-        // Development builds offer it unless turned off; TestFlight and App Store builds only once it's turned on
-        // (Docs/agent.md, "Eligibility").
-        UserDefaults.standard.object(forKey: chatGPTSignInKey) as? Bool ?? true
         #else
-        UserDefaults.standard.bool(forKey: chatGPTSignInKey)
+        UserDefaults.standard.object(forKey: chatGPTSignInKey) as? Bool ?? true
         #endif
     }
 }
@@ -84,19 +82,19 @@ public struct AgentKeychain: AgentSecretStore {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = Keychain.copyMatching(query as CFDictionary, &result)
         if status != errSecSuccess, status != errSecItemNotFound { Diagnostics.shared.record(.warning, "assistant", "keychain read failed status=\(status)") }
         guard status == errSecSuccess else { return nil }
         return result as? Data
     }
 
     public func set(_ data: Data?, _ account: String) {
-        SecItemDelete(base(account) as CFDictionary)
+        Keychain.delete(base(account) as CFDictionary)
         guard let data else { return }
         var item = base(account)
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let status = SecItemAdd(item as CFDictionary, nil)
+        let status = Keychain.add(item as CFDictionary, nil)
         if status != errSecSuccess { Diagnostics.shared.record(.warning, "assistant", "keychain save failed status=\(status)") }
     }
 

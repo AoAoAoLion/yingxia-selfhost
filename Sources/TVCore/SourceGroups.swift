@@ -13,9 +13,19 @@ public struct SourceGroup: Equatable, Sendable, Identifiable {
         /// The viewer's Telegram channels, on their own instead of mixed into Recommended:
         /// they are added one channel at a time, and read differently from every other source.
         case telegram
+        /// The viewer's cloud drives and media servers from Cloud Files (Quark, Baidu, Emby, Jellyfin, Plex, fnOS, AList…),
+        /// each a "My <drive>" source: theirs, not sources included with Yingxia, so not in Recommended (#3597), yet on
+        /// the Sources page beside it to switch between quickly (#3188).
+        case cloudFiles
+        /// A group the viewer made (`SourceFolders`), by its id.
+        case folder(String)
         /// The sources the viewer hid, last on the page.
         case hidden
     }
+    /// The id a group made by the viewer has on the page.
+    public static func folderID(_ id: String) -> String { "folder." + id }
+    /// The viewer's group this is, by its `SourceFolder` id.
+    public var folderID: String? { if case .folder(let id) = kind { id } else { nil } }
     public var kind: Kind
     public var title: String
     public var sites: [Site]
@@ -25,13 +35,19 @@ public struct SourceGroup: Equatable, Sendable, Identifiable {
         case .builtIn: "builtIn"
         case .subscription(let address): address
         case .telegram: "telegram"
+        case .cloudFiles: "cloudFiles"
+        case .folder(let id): Self.folderID(id)
         case .hidden: "hidden"
         }
     }
 }
 
 public enum SourceGroups {
-    public static func make(entries: [SubscriptionEntry], documents: [String: Subscription], builtIns: [Site], builtInOrigin: URL, mergedSites: [Site], pinOrder: [Site], userHidden: (Site) -> Bool, includeHidden: Bool, jarURL: URL?) -> [SourceGroup] {
+    /// `folders` are the viewer's own groups (#3670), and `folderKey` a source's key in them: a source in one leaves
+    /// Recommended, Drives & Servers, Telegram, its subscription's group or Pinned for it (#5187); taking it back
+    /// out returns it, pin and all.
+    public static func make(entries: [SubscriptionEntry], documents: [String: Subscription], builtIns: [Site], builtInOrigin: URL, mergedSites: [Site], pinOrder: [Site], userHidden: (Site) -> Bool, includeHidden: Bool, jarURL: URL?,
+                            folders: [SourceFolder] = [], folderKey: (Site) -> String = { _ in "" }) -> [SourceGroup] {
         func isPinned(_ site: Site, fallback: URL) -> Bool {
             let origin = site.origin(or: fallback)
             return pinOrder.contains { $0.sourceKey == site.sourceKey && $0.origin(or: fallback) == origin }
@@ -39,16 +55,37 @@ public enum SourceGroups {
         func eligible(_ site: Site) -> Bool {
             !site.hidden && site.canBrowse(jarURL: jarURL) && (includeHidden || !userHidden(site))
         }
+        // Each filed source's group and place in it; the first group wins should two devices disagree.
+        var filing: [String: (folder: Int, rank: Int)] = [:]
+        for (index, folder) in folders.enumerated() {
+            for (rank, key) in folder.keys.enumerated() where filing[key] == nil { filing[key] = (index, rank) }
+        }
+        func filed(_ site: Site) -> Bool { !filing.isEmpty && filing[folderKey(site)] != nil }
         var groups: [SourceGroup] = []
-        let pinnedSites = pinOrder.filter(eligible)
+        let pinnedSites = pinOrder.filter { eligible($0) && !filed($0) }
         if !pinnedSites.isEmpty { groups.append(SourceGroup(kind: .pinned, title: "Pinned Group", sites: pinnedSites)) }
-        let telegramSites = builtIns.filter { $0.isTelegram && eligible($0) && !isPinned($0, fallback: builtInOrigin) }
-        let builtInSites = builtIns.filter { !$0.isTelegram && eligible($0) && !isPinned($0, fallback: builtInOrigin) }
+        let telegramSites = builtIns.filter { $0.isTelegram && eligible($0) && !isPinned($0, fallback: builtInOrigin) && !filed($0) }
+        // Drives and media servers stay built-in sources (searched, run in-process), but they are the viewer's own, not
+        // sources included with Yingxia: they get their own group right after Recommended.
+        let builtInSites = builtIns.filter { !$0.isTelegram && !$0.isCloudFiles && eligible($0) && !isPinned($0, fallback: builtInOrigin) && !filed($0) }
+        let cloudFilesSites = builtIns.filter { $0.isCloudFiles && eligible($0) && !isPinned($0, fallback: builtInOrigin) && !filed($0) }
         if !builtInSites.isEmpty { groups.append(SourceGroup(kind: .builtIn, title: "Recommended", sites: builtInSites)) }
+        if !cloudFilesSites.isEmpty { groups.append(SourceGroup(kind: .cloudFiles, title: "Drives & Servers", sites: cloudFilesSites)) }
         if !telegramSites.isEmpty { groups.append(SourceGroup(kind: .telegram, title: "Telegram", sites: telegramSites)) }
+        if !filing.isEmpty {
+            var seen = Set<String>()
+            let candidates = (builtIns + mergedSites.filter { !$0.isBuiltIn } + pinOrder).filter { site in
+                filed(site) && eligible(site) && seen.insert(site.id).inserted
+            }
+            for (index, folder) in folders.enumerated() {
+                let own = candidates.filter { filing[folderKey($0)]?.folder == index }
+                    .sorted { filing[folderKey($0)]!.rank < filing[folderKey($1)]!.rank }
+                if !own.isEmpty { groups.append(SourceGroup(kind: .folder(folder.id), title: folder.name, sites: own)) }
+            }
+        }
         for entry in entries where entry.enabled {
             guard let origin = documents[entry.address]?.origin else { continue }
-            let own = mergedSites.filter { !$0.isBuiltIn && $0.provenance?.origin == origin && !isPinned($0, fallback: origin) && eligible($0) }
+            let own = mergedSites.filter { !$0.isBuiltIn && $0.provenance?.origin == origin && !isPinned($0, fallback: origin) && eligible($0) && !filed($0) }
             let arranged = SourceStrategy.arrange(own, where: { _ in true })
             if !arranged.isEmpty { groups.append(SourceGroup(kind: .subscription(entry.address), title: entry.title, sites: arranged)) }
         }
@@ -64,10 +101,59 @@ public enum SourceGroups {
     /// Telegram channels follow the sources page's Telegram group, and every other source follows
     /// the sources page: one subscription after another, in that page's order.
     /// Hidden sources stay in their group on the sources page and do not join this row.
-    public static func homeRow(pinned: [Site], builtIn: [Site], groups: [SourceGroup]) -> [Site] {
+    /// `arrange` is the viewer's own order (Arrange Sources) while it is on: then it orders the whole row, pinned and
+    /// built-in sources too, as it does the sources page and search (#4255). Sources it hasn't seen keep their places
+    /// after the ones it has.
+    public static func homeRow(pinned: [Site], builtIn: [Site], groups: [SourceGroup], arrange: (([Site]) -> [Site])? = nil) -> [Site] {
         let placed = Set((pinned + builtIn).map(\.id))
         let directory = groups.filter { $0.kind != .hidden }.flatMap(\.sites)
-        return pinned + builtIn + directory.filter { !placed.contains($0.id) }
+        let row = pinned + builtIn + directory.filter { !placed.contains($0.id) }
+        return arrange?(row) ?? row
+    }
+}
+
+/// A subscription's card on the Sources page: which group it opens, and when it gives way to the viewer's own groups.
+public enum SubscriptionFiling {
+    /// Whether the subscription brings the sources the app lists as Recommended. A Telegram channel's source and a drive's
+    /// are built in too, but they go to the Telegram and Drives & Servers groups, so neither counts: a channel added as a
+    /// subscription would otherwise take Recommended's card away and open it under its own name.
+    public static func bringsBuiltIns(_ entry: SubscriptionEntry, document: Subscription?) -> Bool {
+        entry.enabled && document?.sites.contains { $0.isBuiltIn && !$0.isTelegram && !$0.isCloudFiles } == true
+    }
+
+    /// A public Telegram channel added as a subscription (`https://t.me/<channel>`): its only source is the channel's.
+    public static func isTelegramChannel(_ document: Subscription?) -> Bool {
+        guard let document, !document.sites.isEmpty else { return false }
+        return document.sites.allSatisfy(\.isTelegram)
+    }
+
+    /// The group a turned-on subscription's card opens, and the sources of its own there. Its own group; for a Telegram
+    /// channel, the group its channel shows in (Telegram, Pinned, one of the viewer's or Hidden), as a channel's source
+    /// joins no subscription's group; for the subscription that brings Yingxia's sources, Recommended. Nil when there is
+    /// none: the card then opens the subscription's settings.
+    public static func card(for entry: SubscriptionEntry, document: Subscription?, groups: [SourceGroup]) -> (opens: SourceGroup, sites: [Site])? {
+        if entry.enabled, let own = groups.first(where: { $0.id == entry.address }) { return (own, own.sites) }
+        guard entry.enabled, let document else { return nil }
+        if isTelegramChannel(document) {
+            let keys = Set(document.sites.map(\.key))
+            guard let group = groups.first(where: { $0.sites.contains { keys.contains($0.key) } }) else { return nil }
+            return (group, group.sites.filter { keys.contains($0.key) })
+        }
+        guard bringsBuiltIns(entry, document: document), let builtIn = groups.first(where: { $0.kind == .builtIn }) else { return nil }
+        return (builtIn, builtIn.sites)
+    }
+
+    /// A subscription whose every source the viewer moved into their own groups: its card gives way to theirs, which is
+    /// the point of the groups (#3670). Its sources' menus still open it. Hiding every source in a group empties the
+    /// group, so a filed source waiting in Hidden stands its card down too, or the card came back (#6502).
+    public static func away(entry: SubscriptionEntry, groups: [SourceGroup], document: Subscription?, folders: [SourceFolder], folderKey: (Site) -> String) -> Bool {
+        guard entry.enabled, !folders.isEmpty, !groups.contains(where: { $0.id == entry.address }), let document,
+              !document.sites.contains(where: \.isBuiltIn) else { return false }
+        let filed = Set(folders.flatMap(\.keys))
+        return groups.contains { group in
+            (group.folderID != nil || group.kind == .hidden) &&
+                group.sites.contains { $0.provenance?.origin == document.origin && filed.contains(folderKey($0)) }
+        }
     }
 }
 

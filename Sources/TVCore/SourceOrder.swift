@@ -25,17 +25,21 @@ import Observation
 
     /// `sites` in the saved order; sources it has not seen yet (a new subscription's) follow, in the order given.
     public func arrange(_ sites: [Site], origin: URL) -> [Site] {
+        // Each source's key is worked out once, not twice per comparison: a key is a JSON encoding, and sorting a few
+        // thousand sources that way held the main thread for seconds on every redraw of the search page, until the
+        // system killed the app (#4088). Nothing saved keeps the order given.
+        guard !keys.isEmpty else { return sites }
         let rank = Dictionary(keys.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
-        return sites.enumerated().sorted {
-            let lhs = rank[key($0.element, origin: origin)] ?? Int.max
-            let rhs = rank[key($1.element, origin: origin)] ?? Int.max
-            return lhs == rhs ? $0.offset < $1.offset : lhs < rhs
-        }.map(\.element)
+        let ranks = sites.map { rank[key($0, origin: origin)] ?? Int.max }
+        return sites.indices.sorted { ranks[$0] == ranks[$1] ? $0 < $1 : ranks[$0] < ranks[$1] }.map { sites[$0] }
     }
 
     /// Each group's sources in the saved order, so moving a source on the Sources page moves it inside its group.
+    /// The Pinned group keeps pin order: its menu's Move Up/Down/to Top/to Bottom move within that order, so
+    /// re-sorting it here made those moves change nothing on screen while this order was on (#6029).
     public func arrange(_ groups: [SourceGroup], origin: URL) -> [SourceGroup] {
         groups.map { group in
+            guard group.kind != .pinned else { return group }
             var group = group
             group.sites = arrange(group.sites, origin: origin)
             return group

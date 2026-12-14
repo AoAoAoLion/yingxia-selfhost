@@ -117,8 +117,8 @@ private struct MusicSidebarCard: View {
                 .scaleEffect(focused ? 1.08 : 1)
                 .shadow(color: .black.opacity(focused ? 0.45 : 0), radius: 12, y: 6)
             VStack(alignment: .leading, spacing: 3) {
-                Text(track.title).font(.system(size: 25, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
-                Text(track.artistLine).font(.system(size: 20)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
+                Text(track.displayTitle).font(.system(size: 25, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+                Text(track.displayArtistLine).font(.system(size: 20)).foregroundStyle(.white.opacity(0.6)).lineLimit(1)
             }
             Spacer(minLength: 0)
         }
@@ -153,9 +153,7 @@ private struct MusicSidebarCardStyle: ButtonStyle {
 extension View {
     /// The Now Playing card at the top of the sidebar, where tvOS has a place for one.
     @ViewBuilder func musicSidebarHeader() -> some View {
-        // `tabViewSidebarHeader` ships with the tvOS 27 SDK; Xcode 26.6 cannot compile it at all, so the card
-        // is left out here. The Now Playing item every pre-27 system shows still leads the sidebar.
-        self
+        if #available(tvOS 27, *) { tabViewSidebarHeader { MusicSidebarNowPlaying() } } else { self }
     }
 }
 #endif

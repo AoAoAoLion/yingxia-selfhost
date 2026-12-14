@@ -48,6 +48,9 @@ struct TransferPlan: Codable, Sendable {
     var label: String?
     var cid: String?
     var duration: Double?
+    /// The source's comment feed for this episode, so cached playback can show the same
+    /// comments the stream had (#4819). Nil for a Bilibili feed, whose cid covers it.
+    var danmakuFeed: String?
     var expected: Int64? {
         guard kind != .hls else { return nil }
         let lengths = files.map(\.length)
@@ -106,14 +109,15 @@ struct Transfer: Sendable {
     /// Downloads everything and returns the playable file's path inside the folder.
     func run() async throws -> String {
         try FileManager.default.createDirectory(at: folder.appending(path: "parts"), withIntermediateDirectories: true)
+        // What the player reads while this runs (`DownloadStream`): there before the plan is saved, so a player that
+        // opens the download at once hands what it fetches to this transfer.
+        let live = LiveTransfer()
+        DownloadStream.began(live, in: folder)
+        defer { DownloadStream.ended(live, in: folder) }
         var plan: TransferPlan
         if let data = try? Data(contentsOf: planFile), let saved = try? JSONDecoder().decode(TransferPlan.self, from: data) { plan = saved }
         else { plan = try await prepare(try await resolve()); try save(plan) }
         var renewals = 0
-        // What the player reads while this runs (`DownloadStream`).
-        let live = LiveTransfer()
-        DownloadStream.began(live, in: folder)
-        defer { DownloadStream.ended(live, in: folder) }
         while finishedFile(plan) == nil {
             try Task.checkCancellation()
             try begin(plan)
@@ -146,7 +150,11 @@ struct Transfer: Sendable {
 
     /// Works out what the resolved address is: DASH, an HLS playlist, or a plain file.
     func prepare(_ channel: Channel) async throws -> TransferPlan {
-        if let dash = DashStreams.files(for: channel.url) { return try await prepare(dash) }
+        if let dash = DashStreams.files(for: channel.url) {
+            var plan = try await prepare(dash)
+            plan.danmakuFeed = DanmakuSource.feed(for: channel.url)
+            return plan
+        }
         if channel.url.scheme == DashStreams.scheme { throw TVError.unsupported(L10n.text("This playback has expired. Open the video again.")) }
         var headers = channel.headers
         if !headers.keys.contains(where: { $0.lowercased() == "user-agent" }) { headers["User-Agent"] = HTTPClient.userAgent }
@@ -157,14 +165,17 @@ struct Transfer: Sendable {
             if Self.total(response).map({ $0 > Int64(head.count) }) ?? (head.count >= 65_536) {
                 text = String(decoding: try await get([channel.url], headers: headers, counts: false).0, as: UTF8.self)
             }
-            return try await prepareHLS(text, base: base, headers: headers)
+            var plan = try await prepareHLS(text, base: base, headers: headers)
+            plan.danmakuFeed = DanmakuSource.feed(for: channel.url)
+            return plan
         }
         let mime = response.mimeType?.lowercased() ?? ""
         if mime.hasPrefix("text/html") || mime.hasPrefix("application/json") { throw TransferError.notMedia }
         let ranged = response.statusCode == 206
         let length = ranged ? Self.total(response) : (response.expectedContentLength > 0 ? response.expectedContentLength : nil)
         let file = TransferPlan.RemoteFile(urls: [base], name: "media.part", length: length, ranged: ranged && length != nil)
-        return TransferPlan(kind: .file, headers: headers, files: [file], fileExtension: Self.fileExtension(base, mime: mime, head: head))
+        return TransferPlan(kind: .file, headers: headers, files: [file], fileExtension: Self.fileExtension(base, mime: mime, head: head),
+                            danmakuFeed: DanmakuSource.feed(for: channel.url))
     }
 
     private func prepare(_ dash: DashFiles) async throws -> TransferPlan {
@@ -203,6 +214,8 @@ struct Transfer: Sendable {
         var plan: TransferPlan
         if old.kind == .dash, let dash = DashStreams.files(for: channel.url, quality: old.quality) { plan = try await prepare(dash) }
         else { plan = try await prepare(channel) }
+        // A link renewed after the feed left the registry keeps the one the download started with (#4819).
+        if plan.danmakuFeed == nil { plan.danmakuFeed = old.danmakuFeed }
         if plan.kind == old.kind {
             switch plan.kind {
             case .file, .dash:
@@ -454,6 +467,7 @@ struct Transfer: Sendable {
     }
     static func fileExtension(_ url: URL, mime: String, head: Data = Data()) -> String {
         // The first bytes win over the name: cloud drives serve 4K MP4s named .mp3 from CDN addresses without one.
+        if DiscImage.handles(head) { return "iso" }
         let bytes = [UInt8](head.prefix(12))
         if bytes.count >= 12, bytes[4...7] == [0x66, 0x74, 0x79, 0x70] { return bytes[8...11] == [0x71, 0x74, 0x20, 0x20] ? "mov" : "mp4" }
         if bytes.count >= 4, bytes[0...3] == [0x1A, 0x45, 0xDF, 0xA3] { return "mkv" }
@@ -462,7 +476,10 @@ struct Transfer: Sendable {
         if bytes.count >= 3, bytes[0...2] == [0x49, 0x44, 0x33] { return "mp3" }
         if bytes.count >= 2, bytes[0] == 0xFF, bytes[1] & 0xF6 == 0xF0 { return "aac" }
         if bytes.count >= 2, bytes[0] == 0xFF, bytes[1] & 0xE0 == 0xE0 { return "mp3" }
-        let known = ["mp4", "m4v", "mov", "mkv", "webm", "flv", "avi", "ts", "mp3", "m4a", "aac", "flac"]
+        // Everything the repackager opens keeps its name, or the cached file is saved as
+        // media.mp4 and playback routes it to AVPlayer, which cannot open it (#5179).
+        let known = ["mp4", "m4v", "mov", "mkv", "webm", "flv", "avi", "ts", "mp3", "m4a", "aac", "flac",
+                     "iso", "f4v", "wmv", "asf", "rm", "rmvb", "mpg", "mpeg", "vob", "divx", "xvid"]
         let named = url.pathExtension.lowercased()
         if known.contains(named) { return named }
         switch mime {
@@ -470,6 +487,7 @@ struct Transfer: Sendable {
         case "video/webm": return "webm"
         case "video/mp2t": return "ts"
         case "video/x-flv": return "flv"
+        case "application/x-iso9660-image": return "iso"
         case "audio/mpeg": return "mp3"
         case "audio/flac", "audio/x-flac": return "flac"
         case "audio/mp4", "audio/x-m4a": return "m4a"

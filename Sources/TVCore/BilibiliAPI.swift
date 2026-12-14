@@ -19,6 +19,11 @@ public enum BilibiliAPI {
     }
     /// An ordinary video's id (BV…), as opposed to a season (`season_<id>`).
     public static func isVideo(_ id: String) -> Bool { id.hasPrefix("BV") && id.count >= 10 }
+    /// The video's page on bilibili.com, the address Share hands on (#3944); nil for anything but an ordinary video's id.
+    public static func pageURL(bvid: String) -> URL? {
+        guard isVideo(bvid), bvid.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return URL(string: "https://www.bilibili.com/video/" + bvid)
+    }
 
     /// One part of a video, or a PGC episode, as the source's episode addresses name it.
     public struct Part: Hashable, Sendable {
@@ -381,7 +386,8 @@ public actor BilibiliHeartbeat {
     private var last: (part: BilibiliAPI.Part, date: Date, seconds: Int)?
 
     public func report(_ part: BilibiliAPI.Part, seconds: Double, final: Bool = false) async {
-        guard seconds.isFinite, BilibiliAPI.signedIn else { return }
+        // The account's own watch history is history too (#3021).
+        guard seconds.isFinite, BilibiliAPI.signedIn, Incognito.remembers else { return }
         let whole = Int(seconds)
         if let last, last.part == part, last.seconds == whole || (!final && Date().timeIntervalSince(last.date) < 15) { return }
         last = (part, Date(), whole)

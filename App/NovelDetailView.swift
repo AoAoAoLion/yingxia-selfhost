@@ -29,7 +29,12 @@ struct NovelDetailView: View {
     @State private var macPastHero = false
     #endif
 
-    init(book: NovelBook, alternatives: [NovelBook] = []) {
+    /// Opens the reader where the viewer stopped as soon as the chapters load, once: a Continue Reading widget's tap.
+    private let continuesReading: Bool
+    @State private var continued = false
+
+    init(book: NovelBook, alternatives: [NovelBook] = [], continuesReading: Bool = false) {
+        self.continuesReading = continuesReading
         // A shelf book opens from the source it was last read from.
         let saved = NovelStore.shared.shelfBook(book)?.book
         _book = State(initialValue: saved ?? book)
@@ -72,6 +77,7 @@ struct NovelDetailView: View {
             // falls back to the saved copy.
             chapters = try await NovelBooks.shared.chapters(filled, refresh: true)
             store.syncChapterCount(chapters.count, for: filled)
+            if continuesReading, !continued, reading == nil { continued = true; readOn() }
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "qaNovelRead"), reading == nil { readOn() }
             #endif
@@ -90,11 +96,23 @@ struct NovelDetailView: View {
 
     /// Read from the start, or Continue where the viewer stopped.
     private func readOn() {
-        if let entry, entry.started, chapters.indices.contains(entry.chapterIndex) {
-            read(at: entry.chapterIndex, position: entry.position)
-        } else {
-            read(at: readable.first?.index ?? 0, position: 0)
+        if let entry, entry.started {
+            // The shelf stores where reading stopped, but the catalogue is refreshed on every open: a source that
+            // renumbers or drops chapters can leave that index outside the new list, which used to drop the reader
+            // back at chapter 1 (#4672), or on another chapter. When the saved index no longer holds the saved
+            // chapter, find it again by its title (else the nearest chapter to the saved number).
+            var index = entry.chapterIndex
+            let moved = !chapters.indices.contains(index)
+                || (!entry.chapterTitle.isEmpty && NovelChapterMatch.key(chapters[index].title) != NovelChapterMatch.key(entry.chapterTitle))
+            if moved, let matched = NovelChapterMatch.index(title: entry.chapterTitle, index: entry.chapterIndex, in: chapters) {
+                index = matched
+            }
+            if chapters.indices.contains(index) {
+                read(at: index, position: entry.position)
+                return
+            }
         }
+        read(at: readable.first?.index ?? 0, position: 0)
     }
 
     private func read(at index: Int, position: Double) {
@@ -136,7 +154,7 @@ struct NovelDetailView: View {
         if let count = current.wordCount.split(whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces), !count.isEmpty {
             parts.append(count)
         }
-        return parts.joined(separator: " · ")
+        return ContentText.display(parts.joined(separator: " · "))
     }
 
     private var readTitle: String { entry?.started == true ? L10n.text("Continue") : current.isAudio ? L10n.text("Listen") : L10n.text("Read") }
@@ -153,7 +171,7 @@ struct NovelDetailView: View {
                     // One line, as tall as the Source row: the latest chapter, the count at the right end. A "Contents"
                     // title said nothing the icon doesn't.
                     NovelRow(symbol: "list.bullet",
-                             title: readable.last.map { L10n.text("Latest: %@", $0.title) } ?? current.lastChapter,
+                             title: readable.last.map { L10n.text("Latest: %@", ContentText.display($0.title)) } ?? ContentText.display(current.lastChapter),
                              detail: readable.isEmpty ? "" : L10n.text("%lld chapters", readable.count))
                 }
                 .novelRowButton()
@@ -164,7 +182,7 @@ struct NovelDetailView: View {
             RouteLink {
                 NovelSourcePicker(book: current, alternatives: alternatives) { switchTo($0) }
             } label: {
-                NovelRow(symbol: "arrow.left.arrow.right", title: L10n.text("Source"), detail: store.name(of: book.sourceKey),
+                NovelRow(symbol: "arrow.left.arrow.right", title: L10n.text("Source"), detail: ContentText.display(store.name(of: book.sourceKey)),
                          note: alternatives.count > 1 ? L10n.text("%lld sources have this book", alternatives.count) : nil)
             }
             .novelRowButton()
@@ -190,7 +208,7 @@ struct NovelDetailView: View {
     }
 
     private var blurb: some View {
-        let text = current.intro.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = ContentText.display(current.intro.trimmingCharacters(in: .whitespacesAndNewlines))
         return VStack(alignment: .leading, spacing: 4) {
             Text(text).font(.callout).foregroundStyle(.secondary)
                 .lineLimit(expanded ? nil : 4)
@@ -245,7 +263,7 @@ struct NovelDetailView: View {
             VStack(alignment: .leading, spacing: 30) {
                 VStack(alignment: .leading, spacing: 22) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(current.name).font(.system(size: 38, weight: .bold, design: .serif)).lineLimit(2).minimumScaleFactor(0.6)
+                        Text(ContentText.display(current.name)).font(.system(size: 38, weight: .bold, design: .serif)).lineLimit(2).minimumScaleFactor(0.6)
                             .frame(maxWidth: 760, alignment: .leading).shadow(color: .black.opacity(0.4), radius: 10)
                         if !facts.isEmpty { Text(facts).font(.system(size: 15, weight: .medium)).lineLimit(1).opacity(0.75) }
                     }
@@ -319,7 +337,7 @@ struct NovelDetailView: View {
     private func phoneHero(height: CGFloat, fills: Bool) -> some View {
         let shelved = entry != nil
         return VStack(spacing: 14) {
-            Text(current.name).font(.system(size: 28, weight: .bold, design: .serif)).multilineTextAlignment(.center)
+            Text(ContentText.display(current.name)).font(.system(size: 28, weight: .bold, design: .serif)).multilineTextAlignment(.center)
                 .lineLimit(3).minimumScaleFactor(0.7).shadow(color: .black.opacity(0.4), radius: 10)
             if !facts.isEmpty { Text(facts).font(.system(size: 13)).multilineTextAlignment(.center).lineLimit(2).opacity(0.85) }
             HStack(spacing: 12) {
@@ -382,7 +400,7 @@ struct NovelDetailView: View {
                 VStack(alignment: .leading, spacing: 30) {
                     MacVideoHero(height: height, width: geometry.size.width, backdrop: nil, backdropImage: heroCover, art: heroCover) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(current.name).font(.system(size: 36, weight: .bold, design: .serif)).lineLimit(2).minimumScaleFactor(0.6)
+                            Text(ContentText.display(current.name)).font(.system(size: 36, weight: .bold, design: .serif)).lineLimit(2).minimumScaleFactor(0.6)
                                 .frame(maxWidth: 760, alignment: .leading).textSelection(.enabled)
                                 .shadow(color: .black.opacity(0.4), radius: 10)
                             if !facts.isEmpty { Text(facts).font(.system(size: 14, weight: .medium)).lineLimit(1).opacity(0.75) }
@@ -390,7 +408,7 @@ struct NovelDetailView: View {
                     } actions: {
                         macActions
                     } side: {
-                        if !current.intro.isEmpty { MacHeroSynopsis(text: current.intro.trimmingCharacters(in: .whitespacesAndNewlines), lines: 5) }
+                        if !current.intro.isEmpty { MacHeroSynopsis(text: ContentText.display(current.intro.trimmingCharacters(in: .whitespacesAndNewlines)), lines: 5) }
                     }
                     // The chapters themselves under the hero, as the comic page's; the source is a plate beside the shelf.
                     VStack(alignment: .leading, spacing: 18) {
@@ -410,7 +428,7 @@ struct NovelDetailView: View {
         }
         .background { MangaPageBackground(image: heroCover) }
         .environment(\.colorScheme, .dark)
-        .navigationTitle(macPastHero ? current.name : "")
+        .navigationTitle(macPastHero ? ContentText.display(current.name) : "")
         .artUnderToolbar()
         .animation(.smooth(duration: 0.3), value: chapters.isEmpty)
     }
@@ -454,11 +472,11 @@ struct NovelDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 40) {
                 VStack(alignment: .leading, spacing: 18) {
-                    Text(current.name).font(.system(size: 66, weight: .bold, design: .serif)).lineLimit(2).minimumScaleFactor(0.6)
+                    Text(ContentText.display(current.name)).font(.system(size: 66, weight: .bold, design: .serif)).lineLimit(2).minimumScaleFactor(0.6)
                         .frame(maxWidth: 1100, alignment: .leading).shadow(color: .black.opacity(0.4), radius: 12)
                     if !facts.isEmpty { Text(facts).font(.callout.weight(.medium)).lineLimit(1).opacity(0.75) }
                     if !current.intro.isEmpty {
-                        Text(current.intro.trimmingCharacters(in: .whitespacesAndNewlines)).font(.callout).lineSpacing(4).lineLimit(3)
+                        Text(ContentText.display(current.intro.trimmingCharacters(in: .whitespacesAndNewlines))).font(.callout).lineSpacing(4).lineLimit(3)
                             .opacity(0.85).frame(maxWidth: 1050, alignment: .leading)
                     }
                     tvActions.padding(.top, 18)
@@ -603,11 +621,21 @@ struct NovelSourcePicker: View {
     @State private var found: [NovelBook] = []
     @State private var searching = false
     @State private var searched = 0
+    /// Filters the sources already listed, so switching source doesn't mean scrolling the whole list (#4020).
+    @State private var query = ""
     @Environment(\.dismiss) private var dismiss
 
     private var all: [NovelBook] {
         var seen = Set<String>()
-        return ([book] + alternatives + found).filter { seen.insert($0.sourceKey).inserted }
+        let unique = ([book] + alternatives + found).filter { seen.insert($0.sourceKey).inserted }
+        guard !query.isEmpty else { return unique }
+        // The rows show the source's name and the book's author, so match what is on screen as well as
+        // the book's title from that source.
+        return unique.filter { other in
+            store.name(of: other.sourceKey).localizedCaseInsensitiveContains(query)
+                || other.name.localizedCaseInsensitiveContains(query)
+                || other.author.localizedCaseInsensitiveContains(query)
+        }
     }
 
     var body: some View {
@@ -623,12 +651,16 @@ struct NovelSourcePicker: View {
                     }
                     .novelRowButton()
                 }
+                if all.isEmpty && !query.isEmpty {
+                    Text(L10n.text("No Matching Sources")).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+                }
                 HStack(spacing: 12) {
                     if searching {
                         ProgressView().appControlSize(.small)
                         Text(L10n.text("Searched %lld of %lld sources", searched, store.searchable.count)).font(.footnote).foregroundStyle(.secondary).monospacedDigit()
                     } else {
-                        Button { Task { await search() } } label: { Label(L10n.text("Search All Sources"), systemImage: "magnifyingglass") }
+                        Button { Task { await search(refresh: true) } } label: { Label(L10n.text("Search All Sources"), systemImage: "magnifyingglass") }
                             .controlButton()
                             .accessibilityIdentifier("novel.source.search")
                     }
@@ -640,11 +672,18 @@ struct NovelSourcePicker: View {
         }
         .background { Backdrop() }
         .screenTitle(L10n.text("Change Source"))
+        .searchable(text: $query, prompt: L10n.text("Search Sources"))
         .task { if alternatives.count <= 1 { await search() } }
     }
 
-    private func search() async {
+    private func search(refresh: Bool = false) async {
         guard !searching else { return }
+        // Picking an unusable source and reopening the picker re-searched every source (#2971). Reuse what the
+        // last search found for this title; the button still forces a fresh search.
+        if !refresh, let cached = store.sourceAlternatives[book.name] {
+            found = cached
+            return
+        }
         searching = true; searched = 0
         defer { searching = false }
         for await answer in NovelBooks.search(book.name, in: store.searchable) {
@@ -653,6 +692,7 @@ struct NovelSourcePicker: View {
                 found += books.filter { $0.match == book.match || (book.author.isEmpty && NovelBookNameMatch.same($0.name, book.name)) }
             }
         }
+        store.sourceAlternatives[book.name] = found
     }
 }
 

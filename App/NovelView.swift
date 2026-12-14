@@ -27,16 +27,23 @@ struct NovelView: View {
                         .tvFocusSection()
                         #endif
                         if !store.shelf.isEmpty {
-                            NovelShelfRow(title: L10n.text("Bookshelf"), items: Array(store.shelf.prefix(20)),
+                            NovelShelfRow(title: L10n.text("Bookshelf"), items: Array(novelOrderedShelf(store.shelf).prefix(20)),
                                           route: Route { AnyView(NovelShelfView()) }) { entry in
-                                NovelBookLink(book: entry.book, caption: NovelProgressText.short(entry))
+                                NovelBookLink(book: entry.book, caption: NovelProgressText.short(entry), newChapters: entry.newChapters)
+                                    // The same removal the full Bookshelf offers: long press on iOS/tvOS, right click
+                                    // on the Mac. Without it this shelf could only open a book, never remove one.
+                                    .contextMenu {
+                                        Button(L10n.text("Remove from Bookshelf"), systemImage: "trash", role: .destructive) {
+                                            store.remove(entry)
+                                        }
+                                    }
                             }
                         }
                         if let source = store.currentExplore {
                             NovelExploreBrowse(source: source).id(source.key + source.revision)
                         } else if store.searchable.isEmpty {
                             EmptyResults(symbol: "books.vertical", title: L10n.text("No Book Sources"),
-                                         message: L10n.text("Turn on book sources in Settings › Book Sources to read here."))
+                                         message: L10n.text("Turn on book sources under Sources › Book Sources to read here."))
                         } else {
                             EmptyResults(symbol: "magnifyingglass", title: L10n.text("Search Books"),
                                          message: L10n.text("Your sources have no explore pages. Search for a title or an author."))
@@ -80,7 +87,7 @@ private struct NovelWelcome: View {
                 .frame(width: icon, height: icon).background(Brand.accent.opacity(0.14), in: Circle())
                 .accessibilityHidden(true)
             Text(L10n.text("Read Novels")).font(.system(size: titleSize, weight: .bold))
-            Text(L10n.text("Turn on book sources in Settings › Book Sources to read here."))
+            Text(L10n.text("Turn on book sources under Sources › Book Sources to read here."))
                 .font(.system(size: text)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: width)
             // Also the page's only focusable control on Apple TV, so Back works when the section opens directly.
             RouteLink { NovelSourcesView() } label: { Label(L10n.text("Book Sources"), systemImage: "books.vertical") }
@@ -98,37 +105,78 @@ private struct NovelWelcome: View {
 /// One source's explore lists (`exploreUrl`): its categories as chips, the chosen one as a grid.
 struct NovelExploreBrowse: View {
     let source: NovelSource
+    @Environment(Store.self) private var appStore
     @State private var store = NovelStore.shared
     @State private var kinds: [NovelExploreKind]?
     @State private var failure: String?
     @State private var selected = ""
+    @State private var choosingSource = false
+    @State private var loadedRevision: Int?
+
+    private var listPinScope: String { PinnedTabs.scope(kind: "novel", owner: source.key) }
+    private var revision: Int { store.exploreRevisions[source.key, default: 0] }
+    /// The source's explore lists with the pinned ones first, in pin order.
+    private var orderedLists: [(key: String, kind: NovelExploreKind)] {
+        appStore.pinnedTabs.arrange(entries, scope: listPinScope, id: \.key)
+    }
 
     private var lists: [NovelExploreKind] { (kinds ?? []).filter { !$0.url.isEmpty } }
-    private var current: NovelExploreKind? { lists.first { $0.id == selected } ?? lists.first }
+    /// The lists with an identity each: a repeated entry (each filter dimension's 全部) is its own chip (#5462).
+    private var entries: [(key: String, kind: NovelExploreKind)] {
+        zip(NovelExploreKind.keys(lists), lists).map { (key: $0.0, kind: $0.1) }
+    }
+    /// The rows the source lays out, when it lays out more than one: headings and `layout_wrapBefore`
+    /// kinds start rows, so filter dimensions stop running together in one strip. Grouped rows keep the
+    /// source's order — pinning would pull a kind out of its dimension — so pins apply only to the single
+    /// row a source without dimensions gets, heading or not, as before.
+    private var groupedEntries: [(heading: String?, entries: [(key: String, kind: NovelExploreKind)])]? {
+        let groups = NovelExploreKind.groups(kinds ?? [])
+        guard groups.count > 1 else { return nil }
+        var rest = entries[...]
+        return groups.map { group in
+            defer { rest = rest.dropFirst(group.kinds.count) }
+            return (heading: group.heading, entries: Array(rest.prefix(group.kinds.count)))
+        }
+    }
+    private var current: (key: String, kind: NovelExploreKind)? {
+        entries.first { $0.key == selected } ?? (groupedEntries == nil ? orderedLists.first : entries.first)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
             header
-            if let current {
-                NovelBookGrid(id: source.key + current.id) { page in
-                    try await NovelBooks.shared.explore(source.key, url: current.url, page: page)
+            if loadedRevision != revision {
+                ProgressView().frame(maxWidth: .infinity).padding(40)
+            } else if let current {
+                NovelBookGrid(id: source.key + current.key) { page in
+                    try await NovelBooks.shared.explore(source.key, url: current.kind.url, page: page)
                 }
+                .id(revision)
             } else if let failure {
                 EmptyResults(symbol: "exclamationmark.triangle", title: L10n.text("Unable to Load"), message: failure, action: L10n.text("Try Again")) {
                     Task { await load() }
                 }
-            } else if kinds == nil {
-                ProgressView().frame(maxWidth: .infinity).padding(40)
             } else {
                 EmptyResults(symbol: "magnifyingglass", title: L10n.text("Search Books"), message: L10n.text("This source has no explore lists. Search it instead."))
             }
         }
-        .task { await load() }
+        .task(id: revision) { if loadedRevision != revision { await load() } }
     }
 
     private func load() async {
+        let requestedRevision = revision
+        loadedRevision = nil
         failure = nil
-        do { kinds = try await NovelBooks.shared.exploreKinds(source.key) } catch { failure = error.novelMessage }
+        do {
+            let loaded = try await NovelBooks.shared.exploreKinds(source.key)
+            guard !Task.isCancelled, revision == requestedRevision else { return }
+            kinds = loaded
+        } catch {
+            guard !Task.isCancelled, revision == requestedRevision else { return }
+            kinds = nil
+            failure = error.novelMessage
+        }
+        loadedRevision = requestedRevision
     }
 
     @ViewBuilder private var header: some View {
@@ -137,14 +185,34 @@ struct NovelExploreBrowse: View {
             ChipRow {
                 HStack(spacing: 10) {
                     ForEach(store.explorable) { item in
-                        Chip(title: item.name, selected: item.key == source.key) { store.exploreSource = item.key }
+                        Chip(title: ContentText.display(item.name), selected: item.key == source.key) { store.exploreSource = item.key }
                     }
                 }
             }
-            if lists.count > 1 {
+            if let groupedEntries {
+                ForEach(Array(groupedEntries.enumerated()), id: \.offset) { _, group in
+                    if let heading = group.heading {
+                        Text(ContentText.display(heading)).font(.headline).foregroundStyle(.secondary)
+                    }
+                    ChipRow {
+                        HStack(spacing: 10) {
+                            ForEach(group.entries, id: \.key) { entry in
+                                Chip(title: ContentText.display(entry.kind.title), selected: entry.key == current?.key) { selected = entry.key }
+                            }
+                        }
+                    }
+                }
+            } else if lists.count > 1 {
                 ChipRow {
                     HStack(spacing: 10) {
-                        ForEach(lists) { kind in Chip(title: kind.title, selected: kind.id == current?.id) { selected = kind.id } }
+                        ForEach(orderedLists, id: \.key) { entry in
+                            let pinned = appStore.pinnedTabs.contains(scope: listPinScope, id: entry.key)
+                            Chip(title: ContentText.display(entry.kind.title), selected: entry.key == current?.key, symbol: pinned ? "pin.fill" : nil) { selected = entry.key }
+                                .pinTabMenu(pinned: pinned) {
+                                    appStore.pinnedTabs.toggle(scope: listPinScope, id: entry.key)
+                                    if !pinned { selected = entry.key }
+                                }
+                        }
                     }
                 }
             }
@@ -156,14 +224,11 @@ struct NovelExploreBrowse: View {
             Text(L10n.text("Browse Books")).font(.system(size: DiscoverLayout.heading, weight: .semibold)).lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
             HStack(spacing: 8) {
-                Menu {
-                    Picker(L10n.text("Book Sources"), selection: Binding(get: { source.key }, set: { store.exploreSource = $0 })) {
-                        ForEach(store.explorable) { Text($0.name).tag($0.key) }
-                    }
-                    .pickerStyle(.inline)
-                } label: {
+                // A searchable page rather than a menu: with a big book library the menu meant flipping past
+                // every name to change the explore source (#4020).
+                Button { choosingSource = true } label: {
                     HStack(spacing: 6) {
-                        Text(source.name).lineLimit(1)
+                        Text(ContentText.display(source.name)).lineLimit(1)
                         Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     }
                     .font(.subheadline.weight(.semibold))
@@ -171,12 +236,29 @@ struct NovelExploreBrowse: View {
                     .glassOrFill(.regular.interactive(), Color.primary.opacity(0.06), in: Capsule())
                     .contentShape(Capsule())
                 }
-                .menuStyle(.button).buttonStyle(.plain).tint(.primary)
+                .buttonStyle(.plain).tint(.primary)
                 .accessibilityIdentifier("novel.explore.source")
+                .sheet(isPresented: $choosingSource) {
+                    NovelExploreSourcePicker(current: source.key) { store.exploreSource = $0 }
+                }
                 Spacer(minLength: 0)
             }
-            if lists.count > 1 {
-                SourceStrip(items: lists.map { .init(id: $0.id, name: $0.title) }, selection: current?.id ?? "") { selected = $0 }
+            if let groupedEntries {
+                ForEach(Array(groupedEntries.enumerated()), id: \.offset) { _, group in
+                    if let heading = group.heading {
+                        Text(ContentText.display(heading)).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    }
+                    SourceStrip(items: group.entries.map { .init(id: $0.key, name: ContentText.display($0.kind.title)) },
+                                selection: current?.key ?? "", select: { selected = $0 })
+                        .environment(\.glassControls, false)
+                }
+            } else if lists.count > 1 {
+                SourceStrip(items: orderedLists.map { .init(id: $0.key, name: ContentText.display($0.kind.title), pinned: appStore.pinnedTabs.contains(scope: listPinScope, id: $0.key)) },
+                            selection: current?.key ?? "", select: { selected = $0 },
+                            actions: { id in AnyView(PinTabButton(pinned: appStore.pinnedTabs.contains(scope: listPinScope, id: id)) {
+                                appStore.pinnedTabs.toggle(scope: listPinScope, id: id)
+                                if appStore.pinnedTabs.contains(scope: listPinScope, id: id) { selected = id }
+                            }) })
                     // Plain chips: glass ones in the scrolling page made SwiftUI rework their glass every frame, a
                     // dropped frame in five while scrolling (measured with -qaNovelAutoScroll; plain: none).
                     .environment(\.glassControls, false)
@@ -184,6 +266,48 @@ struct NovelExploreBrowse: View {
         }
         .padding(.horizontal, DiscoverLayout.gutter)
         #endif
+    }
+}
+
+/// The explore source chooser (#4020): every source with explore lists, with a field to cut the names down.
+struct NovelExploreSourcePicker: View {
+    let current: String
+    let pick: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var store = NovelStore.shared
+    @State private var query = ""
+
+    private var shown: [NovelSource] {
+        store.explorable.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+    }
+
+    var body: some View {
+        MusicSheet(title: L10n.text("Book Sources"), symbol: "text.book.closed") {
+            List {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField(L10n.text("Search Sources"), text: $query)
+                            .textFieldStyle(.plain)
+                            .autocorrectionDisabled()
+                            .submitLabel(.search)
+                            .accessibilityIdentifier("novel.explore.sourceSearch")
+                    }
+                }
+                Section {
+                    ForEach(shown) { item in
+                        Button { pick(item.key); dismiss() } label: {
+                            HStack {
+                                Text(ContentText.display(item.name))
+                                Spacer()
+                                if item.key == current { Image(systemName: "checkmark").foregroundStyle(Brand.accent) }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -196,6 +320,9 @@ struct NovelBookGrid: View {
     @State private var finished = false
     @State private var loading = false
     @State private var failure: String?
+    /// The list whose books are shown. `.task(id:)` runs again each time the grid shows, and Back from a book emptied the
+    /// list, loaded it again and lost the place it was scrolled to (#4360); a new list (another tab) still starts over.
+    @State private var shownID: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -209,7 +336,11 @@ struct NovelBookGrid: View {
             if books.isEmpty, loading, failure == nil { ProgressView().padding(.top, 60) }
             footer
         }
-        .task(id: id) { await reset() }
+        .task(id: id) {
+            guard shownID != id || books.isEmpty else { return }
+            shownID = id
+            await reset()
+        }
     }
 
     @ViewBuilder private var footer: some View {
@@ -278,10 +409,30 @@ struct NovelSearchView: View {
                 #if os(tvOS)
                 scopeChips
                 #endif
+                // What the search matches: the title, or the author (#2974).
+                Picker(L10n.text("Search By"), selection: $store.searchDimension) {
+                    Text(L10n.text("Title")).tag(NovelSearchDimension.title)
+                    Text(L10n.text("Author")).tag(NovelSearchDimension.author)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                .padding(.horizontal, Layout.gutter)
+                .accessibilityIdentifier("novel.search.dimension")
+                Picker(L10n.text("Search Mode"), selection: $store.searchMode) {
+                    Text(L10n.text("Fuzzy")).tag(NovelSearchMode.fuzzy)
+                    Text(L10n.text("Exact")).tag(NovelSearchMode.exact)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                .padding(.horizontal, Layout.gutter)
+                .accessibilityIdentifier("novel.search.mode")
                 if submitted.isEmpty {
                     EmptyResults(symbol: "magnifyingglass", title: L10n.text("Search Books"),
-                                 message: store.searchGroup == nil ? L10n.text("Searches all %lld switched-on book sources.", store.searchScope.count)
-                                    : L10n.text("Searches the %lld switched-on sources in %@.", store.searchScope.count, store.searchGroup ?? ""))
+                                 message: store.searchSource.map { L10n.text("Searches %@.", $0.name) }
+                                    ?? (store.searchGroup == nil ? L10n.text("Searches all %lld switched-on book sources.", store.searchScope.count)
+                                    : L10n.text("Searches the %lld switched-on sources in %@.", store.searchScope.count, store.searchGroup ?? "")))
                 } else {
                     progress.padding(.horizontal, Layout.gutter)
                     LazyVGrid(columns: NovelLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
@@ -321,6 +472,9 @@ struct NovelSearchView: View {
         .toolbar { ToolbarItem { scopeMenu } }
         #endif
         .onChange(of: store.searchGroup) { _, _ in if !submitted.isEmpty { stopping = false; round += 1 } }
+        .onChange(of: store.searchSourceKey) { _, _ in if !submitted.isEmpty { stopping = false; round += 1 } }
+        .onChange(of: store.searchDimension) { _, _ in if !submitted.isEmpty { stopping = false; round += 1 } }
+        .onChange(of: store.searchMode) { _, _ in if !submitted.isEmpty { stopping = false; round += 1 } }
         .task(id: "\(submitted)#\(round)#\(stopping)") { await search() }
         .onAppear {
             if submitted.isEmpty, !store.lastSearch.keyword.isEmpty {
@@ -356,7 +510,7 @@ struct NovelSearchView: View {
     private func caption(_ hit: NovelSearchHit) -> String {
         let count = hit.books.count
         let sources = count == 1 ? store.name(of: hit.book.sourceKey) : L10n.text("%lld sources", count)
-        return hit.book.author.isEmpty ? sources : hit.book.author + " · " + sources
+        return ContentText.display(hit.book.author.isEmpty ? sources : hit.book.author + " · " + sources)
     }
 
     @ViewBuilder private var progress: some View {
@@ -379,17 +533,28 @@ struct NovelSearchView: View {
         }
     }
 
-    private var scopeTitle: String { store.searchGroup ?? L10n.text("All Sources") }
+    private var scopeTitle: String {
+        store.searchSource?.name ?? store.searchGroup ?? L10n.text("All Sources")
+    }
 
     #if !os(tvOS)
-    /// Where to search: every source that is on, or one group of them (big lists file thousands under groups).
+    /// Where to search: every source that is on, one group of them (big lists file thousands under groups),
+    /// or the source being explored (#2873).
     private var scopeMenu: some View {
         Menu {
-            Picker(L10n.text("Search In"), selection: Binding(get: { store.searchGroup ?? "" }, set: { store.searchGroup = $0.isEmpty ? nil : $0 })) {
+            Picker(L10n.text("Search In"), selection: Binding(get: { store.searchSourceKey != nil ? "__current__" : (store.searchGroup ?? "") }, set: { store.searchSourceKey = nil; store.searchGroup = $0.isEmpty ? nil : $0 })) {
                 Text(L10n.text("All Sources (%lld)", store.searchable.count)).tag("")
                 ForEach(store.searchGroups, id: \.name) { group in Text("\(group.name) (\(group.count))").tag(group.name) }
             }
             .pickerStyle(.inline)
+            if let current = store.currentSearchSource {
+                Button {
+                    store.searchSourceKey = current.key; store.searchGroup = nil
+                } label: {
+                    Label(ContentText.display(current.name), systemImage: store.searchSourceKey == current.key ? "checkmark" : "book")
+                }
+                .accessibilityLabel(L10n.text("Current Source"))
+            }
         } label: {
             Label(scopeTitle, systemImage: "line.3.horizontal.decrease.circle")
         }
@@ -400,9 +565,14 @@ struct NovelSearchView: View {
     private var scopeChips: some View {
         ChipRow {
             HStack(spacing: 10) {
-                Chip(title: L10n.text("All Sources (%lld)", store.searchable.count), selected: store.searchGroup == nil) { store.searchGroup = nil }
+                Chip(title: L10n.text("All Sources (%lld)", store.searchable.count), selected: store.searchGroup == nil && store.searchSourceKey == nil) { store.searchSourceKey = nil; store.searchGroup = nil }
                 ForEach(store.searchGroups.prefix(30), id: \.name) { group in
-                    Chip(title: "\(group.name) (\(group.count))", selected: store.searchGroup == group.name) { store.searchGroup = group.name }
+                    Chip(title: "\(ContentText.display(group.name)) (\(group.count))", selected: store.searchGroup == group.name) { store.searchSourceKey = nil; store.searchGroup = group.name }
+                }
+                if let current = store.currentSearchSource {
+                    Chip(title: ContentText.display(current.name), selected: store.searchSourceKey == current.key) {
+                        store.searchSourceKey = current.key; store.searchGroup = nil
+                    }
                 }
             }
         }
@@ -428,7 +598,8 @@ struct NovelSearchView: View {
             searched += 1
             searchedKey = key
             switch answer.result {
-            case .success(let books): NovelBooks.merge(books, into: &hits, keyword: keyword)
+            case .success(let books):
+                NovelBooks.merge(books, into: &hits, keyword: keyword, dimension: store.searchDimension, mode: store.searchMode)
             case .failure: failed += 1
             }
             store.lastSearch = (keyword, hits)
@@ -455,12 +626,12 @@ struct NovelShelfView: View {
     var body: some View {
         ScrollView {
             LazyVGrid(columns: NovelLayout.columns, alignment: .leading, spacing: Layout.gridRowSpacing) {
-                ForEach(store.shelf) { entry in
+                ForEach(novelOrderedShelf(store.shelf)) { entry in
                     if editing {
                         Button {
                             if !selected.insert(entry.id).inserted { selected.remove(entry.id) }
                         } label: {
-                            NovelCard(book: entry.book, caption: NovelProgressText.short(entry))
+                            NovelCard(book: entry.book, caption: NovelProgressText.short(entry), newChapters: entry.newChapters)
                                 .overlay(alignment: .topTrailing) {
                                     Image(systemName: selected.contains(entry.id) ? "checkmark.circle.fill" : "circle")
                                         .font(.title3)
@@ -472,7 +643,7 @@ struct NovelShelfView: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("novel.shelf.select." + entry.id)
                     } else {
-                        NovelBookLink(book: entry.book, caption: NovelProgressText.short(entry))
+                        NovelBookLink(book: entry.book, caption: NovelProgressText.short(entry), newChapters: entry.newChapters)
                             .contextMenu {
                                 Button(L10n.text("Remove from Bookshelf"), systemImage: "trash", role: .destructive) { store.remove(entry) }
                             }
@@ -511,3 +682,14 @@ struct NovelShelfView: View {
     }
 }
 
+
+/// Books with new chapters first, keeping the recent-reading order inside each group. The shelf array itself stays
+/// in its saved order; only the display is reordered, so nothing here touches sync or backup.
+private func novelOrderedShelf(_ shelf: [NovelLibrary.ShelfBook]) -> [NovelLibrary.ShelfBook] {
+    shelf.enumerated()
+        .sorted { a, b in
+            if (a.element.newChapters > 0) != (b.element.newChapters > 0) { return a.element.newChapters > 0 }
+            return a.offset < b.offset
+        }
+        .map(\.element)
+}

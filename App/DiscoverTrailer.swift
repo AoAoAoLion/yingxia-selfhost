@@ -35,9 +35,13 @@ actor DiscoverTrailerResolver {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://www.imdb.com", forHTTPHeaderField: "Origin")
         request.setValue("https://www.imdb.com/", forHTTPHeaderField: "Referer")
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        // IMDb's CloudFront WAF 403s bare bot-style user agents; its own web player sends a full browser one.
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        // The web player also names its client. Without this header the GraphQL endpoint now answers 403 to
+        // every trailer lookup, leaving "Trailer Unavailable" on the detail page.
+        request.setValue("imdb-web-next", forHTTPHeaderField: "x-imdb-client-name")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["query": query])
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await MetadataProxy.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let body = try? JSONDecoder().decode(Catalog.self, from: data) else { return nil }
         let videos = body.data?.title?.primaryVideos.edges.map(\.node) ?? []
@@ -119,6 +123,21 @@ struct DiscoverTrailerFraming: Equatable {
     }
 }
 
+/// A muted preview (Discover's and Watch Now's hero trailer, a live channel's preview) starts the app's audio session like
+/// any player. Its category was the default one, or `.playback` from an earlier video or song, and neither mixes: opening
+/// Discover paused the music another app was playing (#4601). With other audio playing, a preview mixes with it instead.
+/// The app's own players set `.playback` again before they play, so their sound still comes first when the viewer starts them.
+enum MutedPreviewAudio {
+    @MainActor static func prepare() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        guard session.isOtherAudioPlaying, session.category != .ambient else { return }
+        do { try session.setCategory(.ambient, mode: .default) }
+        catch { Diagnostics.shared.failure("player", "preview audio session", error) }
+        #endif
+    }
+}
+
 @MainActor @Observable private final class DiscoverTrailerPlayback {
     let player = AVQueuePlayer()
     var ready = false
@@ -161,6 +180,7 @@ struct DiscoverTrailerFraming: Equatable {
                 }
             }
         }
+        MutedPreviewAudio.prepare()
         player.play()
     }
     /// Looks at a frame every half second for the first few seconds, keeping the thinnest bars seen: a dark scene

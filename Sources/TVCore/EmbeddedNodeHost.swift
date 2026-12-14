@@ -20,6 +20,16 @@ public actor EmbeddedNodeHost {
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 150
+        // Every call goes to the one loopback host. The default six connections per host would queue Global Search's
+        // Node lane (`SearchWidths`, up to 30 wide) together with the page's own detail or play calls.
+        configuration.httpMaximumConnectionsPerHost = SearchWidths.maximum + 4
+        configuration.connectionProxyDictionary = [:]
+        return URLSession(configuration: configuration)
+    }()
+    // Completion and cancellation must remain reachable when every data connection is occupied.
+    private let sourceControlSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 4
         configuration.connectionProxyDictionary = [:]
         return URLSession(configuration: configuration)
     }()
@@ -38,12 +48,16 @@ public actor EmbeddedNodeHost {
         if !FileManager.default.fileExists(atPath: bundle.path) { try data.write(to: bundle, options: .atomic) }
         var params = params
         if let path = site.raw["catPawOpen"]?.string { params["catPawOpen"] = path }
+        let operationID = UUID().uuidString
         let input: [String: JSONValue] = [
+            "operationId": .string(operationID),
             "bundle": .string(bundle.path), "api": .string(bundleURL.absoluteString),
             "profile": .string(root.appendingPathComponent("Profiles/" + key).path),
             // Saved Quark/UC/Baidu sign-ins, which bundles with a config center take as their own.
-            "cloudAccounts": .string(CloudDriveAccounts.fileURL.path),
+            "cloudAccounts": .string(CloudDriveAccounts.pluginFileURL.path),
             "proxy": Self.systemProxy(), "params": .object(params.mapValues(JSONValue.string)),
+            // The drive sign-ins this source's subscription may read through `ENV` (worker.mjs).
+            "drives": DriveAccess.call?.payload ?? .object([:]),
         ]
         let body = try JSONEncoder().encode(input)
         let kind = EmbeddedJarHost.kind(params)
@@ -52,13 +66,9 @@ public actor EmbeddedNodeHost {
         let control = try await self.start()
         let envelope: [String: JSONValue]
         do {
-            let answer: Data
-            do { answer = try await send(body, to: control) }
-            catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
-                // iOS takes back a suspended app's listening sockets; Node then listens again on new ports.
-                answer = try await send(body, to: try await relisten(after: control))
-            }
+            let answer = try await sendSource(body, to: control, operationID: operationID)
             envelope = try JSONDecoder().decode([String: JSONValue].self, from: answer)
+            DriveAccess.call?.absorb(envelope)
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             Diagnostics.shared.record(.error, "jar.request", "source=\(site.key) node \(kind) failed duration=\(started.duration(to: .now)) error=\(error.localizedDescription)")
@@ -103,16 +113,79 @@ public actor EmbeddedNodeHost {
         return envelope["result"] == .bool(true)
     }
 
-    private func send(_ body: Data, to control: Control) async throws -> Data {
+    private func send(_ body: Data, to control: Control, controlOnly: Bool = false) async throws -> Data {
         guard let port = control.port, let token = control.token else {
             throw TVError.unsupported(control.error ?? L10n.text("The CatPawOpen runtime stopped. Quit and reopen the app to use these sources."))
         }
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/call")!)
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/call")!, timeoutInterval: controlOnly ? 5 : 150)
         request.httpMethod = "POST"
         request.setValue(token, forHTTPHeaderField: "x-yingxia-token")
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.httpBody = body
-        return try await session.data(for: request).0
+        return try await (controlOnly ? sourceControlSession : session).data(for: request).0
+    }
+
+    /// A cancelled URLSession task closes its socket before Node necessarily exits its handler. Retain the caller
+    /// until Node acknowledges every handler's actual completion. Detached cleanup doesn't inherit cancellation.
+    private func sendSource(_ body: Data, to control: Control, operationID: String) async throws -> Data {
+        try Task.checkCancellation()
+        // A failed Node launch cannot have accepted an operation.
+        guard control.port != nil, control.token != nil else { return try await send(body, to: control) }
+        return try await withTaskCancellationHandler {
+            do {
+                let answer: Data
+                do { answer = try await send(body, to: control) }
+                catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
+                    try Task.checkCancellation()
+                    // iOS takes back a suspended app's listening sockets. Reuse the ID: a POST already accepted by
+                    // Node must not run a second time when its HTTP response was lost.
+                    answer = try await send(body, to: try await relisten(after: control))
+                }
+                await Task.detached { await self.waitForSourceCompletion(operationID, control: control, cancel: false) }.value
+                try Task.checkCancellation()
+                return answer
+            } catch {
+                await Task.detached { await self.waitForSourceCompletion(operationID, control: control, cancel: true) }.value
+                throw error
+            }
+        } onCancel: {
+            Task.detached { await self.waitForSourceCompletion(operationID, control: control, cancel: true) }
+        }
+    }
+
+    private func waitForSourceCompletion(_ id: String, control: Control, cancel: Bool) async {
+        let input = ["sourceOperation": cancel ? "cancel" : "status", "operationId": id]
+        guard var body = try? JSONEncoder().encode(input) else { return }
+        var current = control
+        // Node keeps its own lease on the worker until the handler settles or the worker exits. A handler that never
+        // settles, or a worker stuck in source code, must not hold the caller (and a cancelled search) forever.
+        let deadline = ContinuousClock.now + .seconds(15)
+        while true {
+            do {
+                let answer = try await send(body, to: current, controlOnly: true)
+                let envelope = try JSONDecoder().decode([String: JSONValue].self, from: answer)
+                if envelope["completed"] == .bool(true) { return }
+                if envelope["known"] == .bool(false),
+                   let fence = try? JSONEncoder().encode(["sourceOperation": "cancel", "operationId": id]) {
+                    // Completed IDs have a finite retention window. If a status poll misses it, establish a
+                    // cancellation fence before accepting that no operation remains.
+                    body = fence
+                }
+            } catch let error as URLError where error.code == .cannotConnectToHost || error.code == .networkConnectionLost {
+                if let fresh = try? await relisten(after: current), fresh.port != nil { current = fresh }
+            } catch {
+                // A transport failure says nothing about a still-running worker. Keep the caller's lease.
+            }
+            // launch() writes this error only after node_start returns. A stopped runtime cannot retain work.
+            let file = Self.storageRoot.appendingPathComponent("control.json")
+            if let data = try? Data(contentsOf: file),
+               let stopped = try? JSONDecoder().decode(Control.self, from: data), stopped.error != nil { return }
+            if ContinuousClock.now >= deadline {
+                Diagnostics.shared.record(.warning, "jar.request", "node operation \(id) still running after 15 s; not waiting longer")
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
     }
 
     /// Starts Node at most once; a failed start stays failed until the app relaunches.
@@ -157,9 +230,9 @@ public actor EmbeddedNodeHost {
         return Control(error: L10n.text("The CatPawOpen runtime stopped. Quit and reopen the app to use these sources."))
     }
 
-    /// The HTTP proxy set in Settings > Wi-Fi, which Node's own sockets would bypass. A proxy set by a PAC file
-    /// isn't followed; a VPN-style proxy app needs nothing, since iOS routes Node's sockets through it.
-    private static func systemProxy() -> JSONValue {
+    /// The HTTP proxy set in Settings > Wi-Fi, which Node's and Python's own sockets would bypass. A proxy set by a PAC
+    /// file isn't followed; a VPN-style proxy app needs nothing, since iOS routes their sockets through it.
+    static func systemProxy() -> JSONValue {
         guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else { return .null }
         for scheme in ["HTTPS", "HTTP"] {
             guard settings[scheme + "Enable"] as? Int == 1, let host = settings[scheme + "Proxy"] as? String, !host.isEmpty,

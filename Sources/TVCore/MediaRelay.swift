@@ -140,6 +140,8 @@ final class RelaySession: @unchecked Sendable {
     private let lock = NSLock()
     private var routes: [String: Route] = [:]
     private var keys: [URL: String] = [:]
+    /// The registered addresses in order, for picking a playlist's first segments (`StreamPrecache`).
+    private var ordered: [URL] = []
     private var closed = false
 
     init(origin: URL, headers: [String: String], trusting: Bool) {
@@ -169,6 +171,7 @@ final class RelaySession: @unchecked Sendable {
             let key = "\(routes.count).\(fileExtension)"
             routes[key] = Route(url: url, kind: kind, mime: Self.mime(fileExtension))
             keys[url] = key
+            ordered.append(url)
             return key
         }
     }
@@ -183,30 +186,74 @@ final class RelaySession: @unchecked Sendable {
 
     /// Whether a certificate `host` presents is accepted whatever it is: only the link's own host's, and only for a
     /// link AVPlayer refused over it. A host its playlists name or it redirects to is checked as usual.
-    func trusts(_ host: String) -> Bool { trusting && host.lowercased() == self.host }
+    /// The name the link's own host presents may be the alias a subscription hosts entry sends it to:
+    /// that is the same server answering under another name, and after the redirect in `request` it is
+    /// the only name its certificate challenge ever carries, so it counts as the link's own host too.
+    func trusts(_ host: String) -> Bool {
+        guard trusting, let own = self.host else { return false }
+        let presented = host.lowercased()
+        if presented == own { return true }
+        guard let address = URL(string: "https://\(own)") else { return false }
+        return HostRedirects.shared.rewrite(address).host()?.lowercased() == presented
+    }
 
     private func request(_ url: URL, range: String? = nil, timeout: TimeInterval = 30) -> URLRequest {
-        var request = URLRequest(url: url, timeoutInterval: timeout)
+        var request = URLRequest(url: HostRedirects.shared.rewrite(url), timeoutInterval: timeout)
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
         if let range { request.setValue(range, forHTTPHeaderField: "Range") }
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         return request
     }
 
-    private func open(_ request: URLRequest) async throws -> RelayUpstream {
-        let own = request.url?.host()?.lowercased() == host
+    /// `own` is judged by the caller on the address as registered, before the hosts redirect in
+    /// `request` is applied: afterwards the host is the alias, the comparison would never match,
+    /// and the relaxed configuration would silently stop applying to the very link it exists for.
+    private func open(_ request: URLRequest, own: Bool) async throws -> RelayUpstream {
         return try await RelayUpstream.open(request, configuration: trusting && own ? Self.trustingConfiguration : Self.configuration,
                                             trusts: { [weak self] in self?.trusts($0) ?? false })
     }
 
     /// The link's first bytes, as it answers a plain request.
     func probe(_ url: URL) async throws -> (Data, HTTPURLResponse) {
-        let upstream = try await open(request(url, timeout: 10))
+        let upstream = try await open(request(url, timeout: 10), own: url.host()?.lowercased() == host)
         defer { upstream.close() }
         guard let response = upstream.response, (200..<300).contains(response.statusCode) else { throw TVError.http(upstream.status) }
         var head = Data()
         while head.count < 4096, let data = try await upstream.next() { head.append(data) }
         return (head, response)
+    }
+
+    /// The first `count` media addresses the served playlists name, in order (`StreamPrecache`).
+    func mediaAddresses(_ count: Int) -> [URL] {
+        lock.withLock {
+            Array(ordered.compactMap { url in
+                keys[url].flatMap { routes[$0] }?.kind == .media ? url : nil
+            }.prefix(count))
+        }
+    }
+
+    /// Fills the media route of `url` with just its first `prefix` bytes (`StreamPrecache`): the player starts
+    /// from the copy at once and the rest passes through from the source. A nil `prefix` copies the whole file
+    /// (a playlist segment is small). False when the route isn't a single file a copy can be made of.
+    func precache(_ url: URL, prefix: Int64?) async -> Bool {
+        let route = lock.withLock { keys[url].flatMap { routes[$0] } }
+        guard let route, route.kind == .media, route.spool == nil else { return false }
+        let upstream: RelayUpstream
+        do { upstream = try await open(request(url, range: "bytes=0-"), own: url.host()?.lowercased() == host) } catch { return false }
+        let type = (upstream.response?.mimeType ?? "").lowercased()
+        guard (200..<300).contains(upstream.status), !type.contains("mpegurl"), !type.hasPrefix("text/") else {
+            upstream.close()
+            return false
+        }
+        do {
+            let spool = try RelaySpool(upstream, prefix: prefix)
+            let closed = lock.withLock { self.closed }
+            if closed { spool.close() } else { lock.withLock { route.spool = spool } }
+            return true
+        } catch {
+            upstream.close()
+            return false
+        }
     }
 
     // MARK: Serving
@@ -234,7 +281,7 @@ final class RelaySession: @unchecked Sendable {
 
     /// A playlist from its server, with every address in it sent back through the relay.
     private func playlist(_ route: Route) async throws -> Data {
-        let upstream = try await open(request(route.url))
+        let upstream = try await open(request(route.url), own: route.url.host()?.lowercased() == host)
         defer { upstream.close() }
         guard (200..<300).contains(upstream.status) else { throw TVError.http(upstream.status) }
         var data = Data()
@@ -289,6 +336,8 @@ final class RelaySession: @unchecked Sendable {
         case "aac": "audio/aac"
         case "m4a", "cmfa": "audio/mp4"
         case "mp3": "audio/mpeg"
+        case "flac": "audio/flac"
+        case "wav": "audio/wav"
         case "vtt", "webvtt": "text/vtt"
         default: "application/octet-stream"
         }
@@ -314,7 +363,7 @@ final class RelaySession: @unchecked Sendable {
     private func media(_ route: Route, range: String?, head: Bool, to connection: NWConnection) async {
         if let spool = lock.withLock({ route.spool }) { return await answer(route, from: spool, range: range, head: head, to: connection) }
         let upstream: RelayUpstream
-        do { upstream = try await open(request(route.url, range: range)) }
+        do { upstream = try await open(request(route.url, range: range), own: route.url.host()?.lowercased() == host) }
         catch {
             Diagnostics.shared.record(.warning, "rescue", "media host=\(route.url.host() ?? "-") \(Diagnostics.describe(error))")
             return RelayHTTP.send(connection, status: 502)
@@ -379,7 +428,14 @@ final class RelaySession: @unchecked Sendable {
             guard !head else { return }
             var position = span.lowerBound
             while position <= span.upperBound {
-                let available = try await spool.wait(beyond: position)
+                let available: Int64
+                do { available = try await spool.wait(beyond: position) }
+                catch is CancellationError { return }
+                catch {
+                    // The copy stops here on purpose: it is a precached prefix (`StreamPrecache`), and the
+                    // rest of the span passes through from the source, written on behind it.
+                    return try await passthrough(route, from: position, through: span.upperBound, to: connection)
+                }
                 let end = min(available - 1, span.upperBound, position + (512 << 10) - 1)
                 try await RelayHTTP.write(try spool.read(position...end), to: connection)
                 position = end + 1
@@ -387,6 +443,14 @@ final class RelaySession: @unchecked Sendable {
         } catch {
             if !(error is CancellationError) { Diagnostics.shared.record(.debug, "rescue", "copy \(Diagnostics.describe(error))") }
         }
+    }
+
+    /// A span's remaining bytes from the source, as they arrive, behind what the copy already answered.
+    private func passthrough(_ route: Route, from start: Int64, through end: Int64, to connection: NWConnection) async throws {
+        let upstream = try await open(request(route.url, range: "bytes=\(start)-\(end)"), own: route.url.host()?.lowercased() == host)
+        defer { upstream.close() }
+        guard upstream.status == 200 || upstream.status == 206 else { return }
+        while let data = try await upstream.next() { try await RelayHTTP.write(data, to: connection) }
     }
 }
 
@@ -574,16 +638,28 @@ final class RelaySpool: @unchecked Sendable {
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var drain: Task<Void, Never>?
 
-    init(_ upstream: RelayUpstream) throws {
+    init(_ upstream: RelayUpstream, prefix: Int64? = nil) throws {
         guard upstream.length <= Self.limit else { throw TVError.unsupported("file too large to copy") }
+        // Before the room is measured: leftovers may be what fills the disk.
+        _ = Self.sweptLeftovers
         if let room = Self.room(), max(upstream.length, Self.unknownLimit) + Self.margin > room { throw TVError.unsupported("no room for a copy") }
         self.upstream = upstream
         declared = upstream.length > 0 ? upstream.length : nil
         let cap = declared == nil ? Self.unknownLimit : Self.limit
         let deadline: ContinuousClock.Instant? = declared == nil ? .now + Self.unknownTime : nil
-        file = FileManager.default.temporaryDirectory.appending(path: "rescue-\(UUID().uuidString).bin")
-        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw TVError.unsupported("no room for a copy") }
-        let writer = try FileHandle(forWritingTo: file)
+        file = FileManager.default.temporaryDirectory.appending(path: "\(Self.prefix)\(getpid())-\(UUID().uuidString).bin")
+        // Known as open before it exists, so a sweep (Clear Local Cache) never takes a copy being made.
+        let name = file.lastPathComponent
+        Self.registry.withLock { _ = Self.open.insert(name) }
+        let writer: FileHandle
+        do {
+            guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw TVError.unsupported("no room for a copy") }
+            writer = try FileHandle(forWritingTo: file)
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            Self.registry.withLock { _ = Self.open.remove(name) }
+            throw error
+        }
         drain = Task.detached(priority: .userInitiated) { [weak self, upstream] in
             var failure: Error?
             do {
@@ -592,12 +668,66 @@ final class RelaySpool: @unchecked Sendable {
                     guard let self else { throw CancellationError() }
                     let total = self.grew(by: data.count)
                     if total > cap { throw TVError.unsupported("file too large to copy") }
+                    // A precached prefix stops here on purpose: the rest is passed through from the source.
+                    if let prefix, total >= prefix { break }
                     if let deadline, ContinuousClock.now > deadline { throw TVError.unsupported("a file of no length still arriving") }
                 }
             } catch { failure = error }
             try? writer.close()
+            upstream.close()
             self?.finish(failure)
         }
+    }
+
+    /// Copies are named `rescue-<pid>-<uuid>.bin`; the names of this process's copies still open.
+    private static let prefix = "rescue-"
+    private static let registry = NSLock()
+    nonisolated(unsafe) private static var open = Set<String>()
+    /// Leftovers are cleared once per launch, before its first copy.
+    private static let sweptLeftovers: Void = { removeLeftovers() }()
+
+    /// Deletes the copies nothing uses any more. A copy is deleted when its session closes, but one open when the app
+    /// quit or was killed stays in tmp for good: gigabytes the Settings storage card counts as cache, which clearing
+    /// the cache left alone. Only names this class makes are touched (`rescue-<pid>-<UUID>.bin`, and the older
+    /// `rescue-<UUID>.bin`): on a Mac, tmp is shared with every other app of the user. Kept: this process's open
+    /// copies, those of another running process (a second copy of the app on a Mac), and older-style copies used in
+    /// the last day, which a running older version may still be reading. Returns how many bytes it freed.
+    @discardableResult
+    static func removeLeftovers(in folder: URL = FileManager.default.temporaryDirectory, keeping: Set<String> = [],
+                                now: Date = Date()) -> Int64 {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        var freed: Int64 = 0
+        for name in names where !keeping.contains(name) {
+            guard let owner = leftoverOwner(name) else { continue }
+            let url = folder.appending(path: name)
+            let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .contentModificationDateKey])
+            switch owner {
+            case .process(let pid):
+                if pid != getpid(), kill(pid, 0) == 0 || errno == EPERM { continue }
+            case .unknown:
+                if let modified = values?.contentModificationDate, now.timeIntervalSince(modified) < 86400 { continue }
+            }
+            // Checked and deleted under the lock a new copy registers its name with, before it creates the file.
+            let removed = registry.withLock { () -> Bool in
+                guard !open.contains(name) else { return false }
+                return (try? FileManager.default.removeItem(at: url)) != nil
+            }
+            if removed { freed += Int64(values?.totalFileAllocatedSize ?? 0) }
+        }
+        return freed
+    }
+
+    private enum Owner: Equatable { case process(Int32), unknown }
+
+    /// Whose copy `name` is, when it is one: the process in `rescue-<pid>-<UUID>.bin`, or unknown for the older
+    /// `rescue-<UUID>.bin`. Nil for any other name.
+    private static func leftoverOwner(_ name: String) -> Owner? {
+        guard name.hasPrefix(prefix), name.hasSuffix(".bin") else { return nil }
+        let body = name.dropFirst(prefix.count).dropLast(4)
+        if UUID(uuidString: String(body)) != nil { return .unknown }
+        guard let dash = body.firstIndex(of: "-"), let pid = Int32(body[..<dash]), pid > 0,
+              UUID(uuidString: String(body[body.index(after: dash)...])) != nil else { return nil }
+        return .process(pid)
     }
 
     /// The free space where the copy goes.
@@ -629,6 +759,9 @@ final class RelaySpool: @unchecked Sendable {
         waiters.forEach { $0.resume() }
         if let error, !(error is CancellationError) { Diagnostics.shared.record(.warning, "rescue", "copy stopped at=\(lock.withLock { written }) \(Diagnostics.describe(error))") }
     }
+
+    /// How many bytes are on disk now, without waiting.
+    var writtenNow: Int64 { lock.withLock { written } }
 
     /// The file's length: its server's Content-Length, or once it all arrived.
     func totalLength() async throws -> Int64 {
@@ -682,5 +815,6 @@ final class RelaySpool: @unchecked Sendable {
         drain?.cancel()
         upstream.close()
         try? FileManager.default.removeItem(at: file)
+        Self.registry.withLock { _ = Self.open.remove(file.lastPathComponent) }
     }
 }

@@ -29,11 +29,24 @@ public final class ErrorReports: @unchecked Sendable {
         var count: Int
         var first: Int
         var last: Int
+        /// The version and build that recorded it. Groups wait on the device until an upload goes through, often past an
+        /// update (an Apple TV app is seldom on screen), and were then sent as the newer build's: build 79's Top Shelf
+        /// errors kept arriving as builds 80 and 81's, after 80 had fixed them. Nil in a group saved by an older build.
+        var app: String? = nil
+        var build: String? = nil
     }
 
     private let defaults: UserDefaults
+    /// Where this launch's context is saved as it goes. Not the app's own defaults: SwiftUI re-evaluates every view with
+    /// an @AppStorage on each write there, and a sample every 30 seconds rebuilt an open player menu, throwing its list
+    /// back to the top mid-swipe (#3699).
+    private let contextStore: UserDefaults
+    static let contextSuite = "tvbox.error-reports.context"
     private let file: URL
     private let interval: TimeInterval
+    /// This build's version and number, which the groups it records carry.
+    private let appVersion: String
+    private let buildNumber: String
     private let lock = NSLock()
     // Guarded by `lock`.
     private var groups: [String: Group] = [:]
@@ -44,7 +57,7 @@ public final class ErrorReports: @unchecked Sendable {
     /// The launch that was on screen when this one began, read before this launch marks itself.
     private let previousLaunch: String?
     /// What that launch, or a later one that left the screen normally, last saved about itself.
-    private let previousContext: QuitContext?
+    let previousContext: QuitContext?
     // Guarded by `lock`: this launch's context, saved while it is on screen.
     private var context: QuitContext
     private var sampler: DispatchSourceTimer?
@@ -53,15 +66,30 @@ public final class ErrorReports: @unchecked Sendable {
     /// SwiftUI, and the main thread waits on `lock` in `onScreen` during a scene update (8BADF00D).
     private let contextWriter = DispatchQueue(label: "tvbox.error-reports.context", qos: .utility)
 
-    init(defaults: UserDefaults = .standard, directory: URL = Diagnostics.shared.directory, interval: TimeInterval = 6 * 3600) {
+    init(defaults: UserDefaults = .standard, contextStore: UserDefaults? = nil, directory: URL = Diagnostics.shared.directory,
+         interval: TimeInterval = 6 * 3600, appVersion: String = ErrorReports.bundleValue("CFBundleShortVersionString"),
+         buildNumber: String = ErrorReports.bundleValue("CFBundleVersion")) {
         self.defaults = defaults
+        self.appVersion = appVersion
+        self.buildNumber = buildNumber
+        let store = contextStore ?? (defaults === UserDefaults.standard ? UserDefaults(suiteName: Self.contextSuite) : nil) ?? defaults
+        self.contextStore = store
         self.file = directory.appendingPathComponent("error-reports.json")
         self.interval = interval
         self.previousLaunch = defaults.string(forKey: Self.onScreenKey)
-        self.previousContext = defaults.data(forKey: Self.contextKey).flatMap { try? JSONDecoder().decode(QuitContext.self, from: $0) }
+        // Earlier builds kept it with the app's settings: read once, then gone from there.
+        let legacy = store === defaults ? nil : defaults.data(forKey: Self.contextKey)
+        self.previousContext = (store.data(forKey: Self.contextKey) ?? legacy).flatMap { try? JSONDecoder().decode(QuitContext.self, from: $0) }
         let now = Int(Date().timeIntervalSince1970)
         self.context = QuitContext(launch: Self.launch, started: now, saved: now)
+        // Removed on the writer, not here: `shared` is first made on Diagnostics' queue while the main thread waits for it
+        // in the scenePhase onChange, and a write to the app's settings waits on SwiftUI, so the first launch after an
+        // update from build 78 or older hung until the watchdog ended it (740a3745efff, 25c6a3b683c8).
+        if legacy != nil { contextWriter.async { self.defaults.removeObject(forKey: Self.contextKey) } }
     }
+
+    /// Waits for the context writes queued so far (tests).
+    func settle() { contextWriter.sync {} }
 
     public var enabled: Bool { defaults.object(forKey: Self.key) as? Bool ?? true }
 
@@ -90,7 +118,7 @@ public final class ErrorReports: @unchecked Sendable {
     }
 
     private static let onScreenKey = "errorReportsOnScreen"
-    private static let contextKey = "errorReportsOnScreenContext"
+    static let contextKey = "errorReportsOnScreenContext"
     private static let launch = UUID().uuidString
 
     /// The app's scene phase: whether this launch is on screen and active right now.
@@ -129,7 +157,7 @@ public final class ErrorReports: @unchecked Sendable {
         lock.withLock {
             sampler?.cancel(); sampler = nil
             pressure?.cancel(); pressure = nil
-            contextWriter.async { self.defaults.removeObject(forKey: Self.contextKey) }
+            contextWriter.async { self.contextStore.removeObject(forKey: Self.contextKey) }
         }
     }
 
@@ -141,7 +169,7 @@ public final class ErrorReports: @unchecked Sendable {
             guard sampler != nil else { return }
             context.footprint = memory.footprint; context.available = memory.available
             context.saved = Int(Date().timeIntervalSince1970)
-            if let data = try? JSONEncoder().encode(context) { contextWriter.async { self.defaults.set(data, forKey: Self.contextKey) } }
+            if let data = try? JSONEncoder().encode(context) { contextWriter.async { self.contextStore.set(data, forKey: Self.contextKey) } }
         }
     }
 
@@ -178,13 +206,14 @@ public final class ErrorReports: @unchecked Sendable {
         guard started else { lock.unlock(); return }
         for entry in errors {
             let message = Self.scrub(entry.message)
-            let key = Self.groupKey(entry.category, message)
+            let key = Self.groupKey(entry.category, message) + buildKey
             let time = Int(entry.date.timeIntervalSince1970)
             if var group = groups[key] {
                 group.count += 1; group.last = time; group.message = message
                 groups[key] = group
             } else if size(stats: false) < 100 {
-                groups[key] = Group(category: entry.category, message: message, count: 1, first: time, last: time)
+                groups[key] = Group(category: entry.category, message: message, count: 1, first: time, last: time,
+                                    app: appVersion, build: buildNumber)
             }
         }
         changed()
@@ -197,17 +226,21 @@ public final class ErrorReports: @unchecked Sendable {
         let time = Int(Date().timeIntervalSince1970)
         lock.lock()
         guard started else { lock.unlock(); return }
-        let key = Self.statsCategory + "\n" + message
+        let key = Self.statsCategory + "\n" + message + buildKey
         if var group = groups[key] {
             group.count += 1; group.last = time
             groups[key] = group
         } else if size(stats: true) < Self.statsLimit {
-            groups[key] = Group(category: Self.statsCategory, message: message, count: 1, first: time, last: time)
+            groups[key] = Group(category: Self.statsCategory, message: message, count: 1, first: time, last: time,
+                                app: appVersion, build: buildNumber)
         }
         changed()
     }
 
     private static func isStats(_ key: String) -> Bool { key.hasPrefix(statsCategory + "\n") }
+
+    /// Ends a group's key: the same message from another build is another group, sent as that build's.
+    private var buildKey: String { "\n#build=" + buildNumber }
 
     /// Guarded by `lock`: how many play counters, or error groups, are kept.
     private func size(stats: Bool) -> Int { groups.keys.reduce(0) { $0 + (Self.isStats($1) == stats ? 1 : 0) } }
@@ -263,24 +296,31 @@ public final class ErrorReports: @unchecked Sendable {
         guard let batch else { return }
         defer { lock.withLock { sending = false } }
 
-        var request = URLRequest(url: address, timeoutInterval: 20)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONEncoder().encode(Payload(install: install, app: Self.bundleValue("CFBundleShortVersionString"),
-                                                             build: Self.bundleValue("CFBundleVersion"), platform: Self.platform,
-                                                             os: Self.osVersion, model: Self.model, lang: L10n.resolvedLanguage(),
-                                                             items: batch.map(\.1)))
-        let status = (try? await URLSession.shared.data(for: request)).flatMap { ($0.1 as? HTTPURLResponse)?.statusCode } ?? 0
-        // Accepted, or rejected for good (malformed, too large): either way these are done.
-        guard (200..<300).contains(status) || status == 400 || status == 413 else {
-            lock.withLock { retryAfter = Date().addingTimeInterval(1800) }
-            return
-        }
-        lock.withLock {
-            for (key, sent) in batch {
-                guard var group = groups[key] else { continue }
-                if group.count <= sent.count { groups[key] = nil }
-                else { group.count -= sent.count; group.first = sent.last; groups[key] = group }
+        // One upload per build that recorded them, each under that build's number.
+        let builds = Dictionary(grouping: batch) { "\($0.1.app ?? appVersion)\n\($0.1.build ?? buildNumber)" }
+        var sentAny = false
+        for (_, part) in builds.sorted(by: { $0.key < $1.key }) {
+            var request = URLRequest(url: address, timeoutInterval: 20)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONEncoder().encode(Payload(install: install, app: part[0].1.app ?? appVersion,
+                                                                 build: part[0].1.build ?? buildNumber, platform: Self.platform,
+                                                                 os: Self.osVersion, model: Self.model, lang: L10n.resolvedLanguage(),
+                                                                 items: part.map(\.1)))
+            let status = (try? await URLSession.shared.data(for: request)).flatMap { ($0.1 as? HTTPURLResponse)?.statusCode } ?? 0
+            // Accepted, or rejected for good (malformed, too large): either way these are done.
+            guard (200..<300).contains(status) || status == 400 || status == 413 else {
+                lock.withLock { retryAfter = Date().addingTimeInterval(1800) }
+                if sentAny { save() }
+                return
+            }
+            sentAny = true
+            lock.withLock {
+                for (key, sent) in part {
+                    guard var group = groups[key] else { continue }
+                    if group.count <= sent.count { groups[key] = nil }
+                    else { group.count -= sent.count; group.first = sent.last; groups[key] = group }
+                }
             }
         }
         defaults.set(Date().timeIntervalSince1970, forKey: "errorReportsSent")
@@ -334,7 +374,8 @@ public final class ErrorReports: @unchecked Sendable {
     }
 
     private static func combine(_ old: Group, _ new: Group) -> Group {
-        Group(category: new.category, message: new.message, count: old.count + new.count, first: min(old.first, new.first), last: max(old.last, new.last))
+        Group(category: new.category, message: new.message, count: old.count + new.count, first: min(old.first, new.first), last: max(old.last, new.last),
+              app: new.app ?? old.app, build: new.build ?? old.build)
     }
 
     // Beyond Diagnostics' redaction: a URL keeps only its scheme and host (paths can carry tokens or

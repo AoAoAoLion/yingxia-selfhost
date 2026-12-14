@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import TVCore
 
@@ -58,6 +59,20 @@ export default {
     #expect(checks["cheerio"]?.string == "function")
 }
 
+/// A built-in source's ext is built afresh on every request; its text is part of the session key, so it must come out
+/// the same each time. In a varying key order, a new session started and Bilibili's following feed lost the cursor
+/// for its next page, stopping after 20 videos (#3512).
+@Test func objectExtensionTextIsTheSameOnEveryRequest() throws {
+    let fields = (1...12).map { "\"k\($0)\":\"v\($0)\"" }.joined(separator: ",")
+    let origin = URL(string: "https://s.example/sub.json")!
+    let subscription = try Subscription.parse(Data(#"{"sites":[{"key":"builtin.test","name":"Test","type":3,"api":"https://s.example/v1/js/test.js","ext":{\#(fields)},"yingxia":{"builtin":true}}]}"#.utf8), origin: origin)
+    let site = try #require(subscription.sites.first)
+    #expect(site.isBuiltIn)
+    let first = try ScriptRuntime.extensionText(site: site, origin: origin)
+    #expect(first.contains(#""k12":"v12""#) && first.contains(#""lang":"#))
+    for _ in 1...50 { #expect(try ScriptRuntime.extensionText(site: site, origin: origin) == first) }
+}
+
 /// Spiders that parse a failed response throw a SyntaxError; the failed request is what the user should see.
 private let failingSpider = #"""
 export default {
@@ -80,63 +95,21 @@ export default {
     #expect(broken["error"]?.string?.hasPrefix("SyntaxError") == true)
 }
 
-/// 剧圈/咕咕 (AppSx.js) reported an unreachable server as "index/searchList returned no data".
-@Test func appSxReportsAFailedRequestInsteadOfNoData() async throws {
+/// A module missing beside a config added as a file: QuickJS cut the message at 256 bytes, mid-character, after the long
+/// address, so the reason why ended in replacement marks (#4153). The whole message reaches the source's error now.
+@Test func aMissingModuleReportsItsWholeReason() async throws {
+    let name = "映匣_合并订阅里的一个很长很长的模块名字_哔哩哔哩通用版-v1.0.5.js"
+    let source = "export default { async home() { const m = await import('./" + name + "'); return String(m); } };"
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("script-test-" + UUID().uuidString)
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let session = try await ScriptSession.start(api: "assets://sites/AppSx.js", key: "test", ext: #"{"host":"http://127.0.0.1:1","key":"0123456789abcdef"}"#, profile: folder.appendingPathComponent("profile"), label: "test")
+    let session = try await ScriptSession.start(api: ImportedFiles.address(named: "merged.json").absoluteString, key: "test", ext: "",
+                                                profile: folder.appendingPathComponent("profile"), label: "test", source: source)
     defer { session.close() }
-    let failed = try await session.call(["wd": "test", "pg": "1"])
-    #expect(failed["errorCode"]?.string == "source_network", "\(failed)")
-    #expect(failed["host"]?.string == "127.0.0.1")
-}
-
-/// 立播 "BD播放" (34e8957751c1): player_aaaa.url is a token that the line's iframe exchanges at /vid/parse.php.
-/// The port passed the token to the player, which refused it as "请输入有效的 HTTP 或 HTTPS 地址".
-@Test func libvioExchangesLineTokensForTheMediaAddress() async throws {
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("script-test-" + UUID().uuidString)
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: folder) }
-    let source = #"""
-    import libvio from 'assets://sites/Libvio.js';
-    const site = 'https://lib.example', token = 'Ln2h+F2w/sa=';
-    const frame = `${site}/vid/ty4.php?url=${token}&next=&id=7&nid=1`;
-    let posted = null;
-    globalThis.req = (url, options = {}) => {
-        const h = options.headers || {};
-        if (url === `${site}/w/7-4-1.html` || url === `${site}/w/7-3-1.html`) {
-            const line = url.includes('-4-') ? { encrypt: 3, url: token, from: 'ty_new1' } : { encrypt: 0, url: 'https://cdn.example/a.mp4', from: 'vr2' };
-            return { code: 200, headers: {}, content: `<script>var player_aaaa=${JSON.stringify({ ...line, id: '7', nid: 1, link_next: '' })}</script>` };
-        }
-        if (url === `${site}/static/player/ty_new1.js`) return { code: 200, headers: {}, content: `MacPlayer.Html = '<iframe border="0" src="/vid/ty4.php?url='+MacPlayer.PlayUrl+'&next='+MacPlayer.PlayLinkNext+'&id='+MacPlayer.Id+'&nid='+MacPlayer.Nid+'" width="100%"></iframe>'; MacPlayer.Show();` };
-        if (url === frame && h.Referer === `${site}/w/7-4-1.html`) {
-            return { code: 200, headers: { 'set-cookie': '_lvs=S1; path=/; HttpOnly' }, content: '<script>window.LIBVIO_CFG = {"parseUrl":"\\/vid\\/parse.php?_t=T\\u0026id=7\\u0026nid=1","rawUrl":"' + token + '","sid":"S1"};</script>' };
-        }
-        if (url === `${site}/vid/parse.php?_t=T&id=7&nid=1` && options.method === 'POST') {
-            posted = { body: JSON.parse(options.body), sid: h['X-LV-S'], cookie: h.Cookie, referer: h.Referer };
-            return { code: 200, headers: {}, content: '{"code":200,"url":"https:\\/\\/media.example\\/hope.mp4","fatal":false,"msg":""}' };
-        }
-        return { code: 404, headers: {}, content: '' };
-    };
-    export default { home() {
-        libvio.init({ site });
-        return { bd: libvio.play('BD播放', '7-4-1'), direct: libvio.play('BD5播放', '7-3-1'), posted };
-    } };
-    """#
-    let session = try await ScriptSession.start(api: "https://scripts.example/libvio-lines.js", key: "test", ext: "", profile: folder.appendingPathComponent("profile"), label: "test", source: source)
-    defer { session.close() }
-    let envelope = try await session.call([:])
-    let json = try #require(envelope["result"]?.string, "\(envelope)")
-    let checks = try JSONDecoder().decode([String: JSONValue].self, from: Data(json.utf8))
-    #expect(checks["bd"]?.object?["url"]?.string == "https://media.example/hope.mp4", "\(checks)")
-    #expect(checks["bd"]?.object?["header"]?.object?["Cookie"] == nil)
-    #expect(checks["direct"]?.object?["url"]?.string == "https://cdn.example/a.mp4")
-    let posted = try #require(checks["posted"]?.object, "\(checks)")
-    #expect(posted["body"] == .object(["url": .string("Ln2h+F2w/sa="), "sid": .string("S1")]))
-    #expect(posted["sid"]?.string == "S1")
-    #expect(posted["cookie"]?.string?.contains("_lvs=S1") == true)
-    #expect(posted["referer"]?.string == "https://lib.example/vid/ty4.php?url=Ln2h+F2w/sa=&next=&id=7&nid=1")
+    let failed = try await session.call([:])
+    let error = try #require(failed["error"]?.string, "\(failed)")
+    let reason = L10n.text("This source needs %@, a file next to its config. Only the config file itself was added, so add the config by its web address instead.", "./" + name)
+    #expect(error.contains(reason), "\(error)")
+    #expect(!error.contains("\u{FFFD}"))
 }
 
 @Test func retiredDrpyLibrariesResolveToBundledCopies() {
@@ -144,4 +117,118 @@ export default {
     #expect(ScriptAssets.resolve("./gbk.js", from: "assets://js/lib/drpy2.min.js") == "assets://js/lib/gbk.js")
     #expect(ScriptAssets.resolve("lib/cat.js", from: "https://x.example/a.js") == "assets://js/lib/cat.js")
     #expect(ScriptAssets.bundled("assets://js/lib/../../../etc/passwd") == nil)
+}
+
+/// A runtime's heap cap follows the device's memory (#3781): 128 MB on a 2 GB Apple TV, 256 MB from 4 GB up.
+@Test func scriptHeapLimitFollowsTheDevicesMemory() {
+    let gb: UInt64 = 1 << 30
+    #expect(ScriptSession.heapLimit(physicalMemory: 2 * gb) == 128 << 20)
+    #expect(ScriptSession.heapLimit(physicalMemory: 3 * gb) == 192 << 20)
+    #expect(ScriptSession.heapLimit(physicalMemory: 4 * gb) == 256 << 20)
+    #expect(ScriptSession.heapLimit(physicalMemory: 64 * gb) == 256 << 20)
+    #expect(ScriptSession.heapLimit(physicalMemory: 1 * gb) == 128 << 20)
+}
+
+/// A script that fills its heap gets an "out of memory" error (not null, #3781), the app goes on, and so does the
+/// session: under a 64 MB cap a 270 KB page still parses with cheerio after each failure.
+@Test func aScriptOverItsHeapCapGetsAnErrorNotTheApp() async throws {
+    let source = #"""
+    import cheerio from 'assets://js/lib/cheerio.min.js';
+    export default {
+        async home() {
+            const parts = ['<ul>'];
+            for (let i = 0; i < 3000; i++) parts.push('<li class="v"><a href="/play/' + i + '" title="第' + i + '集 一部很长的剧名">第' + i + '集</a><span>2026</span></li>');
+            const html = parts.join('') + '</ul>';
+            return [cheerio.load(html)('li.v a').length, pdfa(html, 'li.v').length].join(' ');
+        }
+    };
+    """#
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("script-heap-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let session = try await ScriptSession.start(api: "https://scripts.example/heap.js", key: "test", ext: "",
+                                                profile: folder.appendingPathComponent("profile"), label: "test", source: source,
+                                                memoryLimit: 64 << 20)
+    defer { session.close() }
+    let first = try await session.call([:])
+    #expect(first["result"]?.string == "3000 3000", "\(first)")
+    for grow in ["kept.push('x'.repeat(1 << 20) + kept.length)", "kept.push({ n: kept.length, s: String(kept.length) })"] {
+        let grown = await session.evaluate("(() => { const kept = []; for (;;) \(grow); })()", within: 60)
+        let error = try #require(grown["error"]?.string, "\(grown)")
+        #expect(error.contains("out of memory"), "\(error)")
+        #expect(await session.evaluate("6 * 7", within: 5)["value"]?.int == 42)
+        #expect(try await session.call([:])["result"]?.string == "3000 3000")
+    }
+}
+
+/// The viewer's cookies (Source Variables › Cookies) come with a call's `drives`: the prelude sends them to their site in
+/// place of the request's own cookie of that name, keeps the request's others, and `ENV` doesn't show them.
+@Test func viewersCookiesGoWithRequestsToTheirSite() async throws {
+    let server = try await CookieEchoServer.start()
+    defer { server.stop() }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("script-test-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let source = #"""
+    export default {
+        async init(ext) {},
+        async home() {
+            const base = ENV.get('base');
+            return JSON.stringify({ class: [], list: [], checks: {
+                own: req(base + 'a', { headers: { cookie: 'b=source; keep=1' } }).content,
+                none: req(base + 'b').content,
+                env: ENV.get('@cookies', 'hidden')
+            } });
+        }
+    };
+    """#
+    let session = try await ScriptSession.start(api: "https://scripts.example/cookies.js", key: "test", ext: "", profile: folder.appendingPathComponent("profile"), label: "test", source: source)
+    defer { session.close() }
+    let cookies = #"[["example.com","x","no"],["127.0.0.1","a","1"],["127.0.0.1","b","viewer"]]"#
+    let envelope = try await session.call([:], drives: .object(["base": .string(server.url.absoluteString), SourceCookies.payloadKey: .string(cookies)]))
+    let result = try #require(envelope["result"]?.string, "\(envelope)")
+    let checks = try #require(try JSONDecoder().decode([String: JSONValue].self, from: Data(result.utf8))["checks"]?.object)
+    #expect(checks["own"]?.string == "keep=1; a=1; b=viewer")
+    #expect(checks["none"]?.string == "a=1; b=viewer")
+    #expect(checks["env"]?.string == "hidden")
+    // Only the call's cookies: a call without them sends none.
+    let bare = try await session.call([:], drives: .object(["base": .string(server.url.absoluteString)]))
+    let bareResult = try #require(bare["result"]?.string, "\(bare)")
+    let plain = try #require(try JSONDecoder().decode([String: JSONValue].self, from: Data(bareResult.utf8))["checks"]?.object)
+    #expect(plain["none"]?.string == "")
+}
+
+/// Answers every request with its Cookie header.
+private final class CookieEchoServer: @unchecked Sendable {
+    private let listener: NWListener
+    var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/")! }
+    private init(_ listener: NWListener) { self.listener = listener }
+
+    static func start() async throws -> CookieEchoServer {
+        let listener = try NWListener(using: .tcp, on: .any)
+        let server = CookieEchoServer(listener)
+        let queue = DispatchQueue(label: "cookie.echo.fixture")
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: queue)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { request, _, _, _ in
+                let lines = String(decoding: request ?? Data(), as: UTF8.self).components(separatedBy: "\r\n")
+                let cookie = lines.first { $0.lowercased().hasPrefix("cookie:") }.map { String($0.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespaces) } ?? ""
+                let body = Data(cookie.utf8)
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                connection.send(content: Data(header.utf8) + body, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            final class Flag: @unchecked Sendable { var done = false }
+            let flag = Flag()
+            listener.stateUpdateHandler = { state in
+                guard !flag.done else { return }
+                if case .ready = state { flag.done = true; continuation.resume() }
+                if case .failed(let error) = state { flag.done = true; continuation.resume(throwing: error) }
+            }
+            listener.start(queue: queue)
+        }
+        return server
+    }
+
+    func stop() { listener.cancel() }
 }

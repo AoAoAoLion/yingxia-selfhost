@@ -116,12 +116,14 @@ public enum ContainerRescue {
     }
 
     /// AVFoundation's "Cannot Open" (-11828, Core Media -12847) and "damaged" (-11829, -12848): what it says when it
-    /// can't tell, or can't read, the container.
+    /// can't tell, or can't read, the container. -11848 "incompatible asset" (Core Media -15517) is the same refusal
+    /// for a container it recognises but won't play, such as an MKV holding Dolby Vision (#3459): the file still
+    /// reaches the rescue, which sniffs its bytes and repackages it.
     public static func refusedContainer(_ error: Error?) -> Bool {
         var current = error as NSError?
         while let error = current {
-            if error.domain == "AVFoundationErrorDomain", [-11828, -11829].contains(error.code) { return true }
-            if [NSOSStatusErrorDomain, "CoreMediaErrorDomain"].contains(error.domain), [-12847, -12848].contains(error.code) { return true }
+            if error.domain == "AVFoundationErrorDomain", [-11828, -11829, -11848].contains(error.code) { return true }
+            if [NSOSStatusErrorDomain, "CoreMediaErrorDomain"].contains(error.domain), [-12847, -12848, -15517].contains(error.code) { return true }
             current = error.userInfo[NSUnderlyingErrorKey] as? NSError
         }
         return false
@@ -184,6 +186,21 @@ public enum ContainerRescue {
         case .repackage, .unknown:
             return await repackaged(url, headers: headers, head: head, renewal: renewal)
         }
+    }
+
+    /// A video that AVFoundation opened as a sound file. An MP4 behind a name that says MP3, AAC, FLAC or WAV
+    /// (`…S01E019.mp4.mp3` from a source that disguises its files, #2210), or without a name and served as audio/mpeg,
+    /// lists its sound track alone: the sound plays over a black screen and nothing fails. Its first bytes tell; the
+    /// MIME type that shows its picture (`MediaTypeHint`), or nil for a real sound file or one that can't be read.
+    public static func hiddenVideoType(for url: URL, headers: [String: String]) async -> String? {
+        await hiddenVideoType(for: url, headers: headers, session: CloudByteStream.session)
+    }
+
+    static func hiddenVideoType(for url: URL, headers: [String: String], session: URLSession) async -> String? {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), !Remux.isRemuxed(url),
+              let head = try? await Head.fetch(url, headers: headers, session: session), (200..<300).contains(head.status) else { return nil }
+        let kind = MediaSniff.kind(head.bytes)
+        return kind == .mp4 || kind == .quickTime ? kind.mimeType : nil
     }
 
     /// The local HLS master for a link that names a DASH manifest (`.mpd`), which AVPlayer would refuse; nil when it

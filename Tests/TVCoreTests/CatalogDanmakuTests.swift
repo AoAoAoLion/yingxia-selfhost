@@ -19,6 +19,17 @@ import Testing
     }
 }
 
+@Test func catalogAutomaticDanmakuReadsBareEMarkersInDriveFileNames() {
+    // Drive sources pass a whole file name as the episode (#3369); a bare E/EP marker is unambiguous.
+    for (name, expected) in [("E14", 14), ("EP14", 14), ("e08", 8), ("[5.1GB]E14.mkv【谷YU2026】", 14)] {
+        #expect(CatalogDanmakuMatcher.episodeNumber(name) == expected)
+    }
+    // A season number still must not be guessed: sizes, years and S##E## stay unmatched.
+    for name in ["[5.1GB]S01E08.mkv", "谷YU2026", "5.1GB", "1080P"] {
+        #expect(CatalogDanmakuMatcher.episodeNumber(name) == nil)
+    }
+}
+
 @Test func catalogAutomaticDanmakuMatchesCurrentEpisodeAndKeepsMissingTracksEmpty() {
     let episodes = [CatalogDanmakuEpisode(id: "1", title: "第1话 冒险结束"), CatalogDanmakuEpisode(id: "2", title: "第2话")]
     #expect(CatalogDanmakuMatcher.episode(name: "第 2 集", in: episodes)?.id == "2")
@@ -47,6 +58,17 @@ import Testing
     #expect(comments.map(\.mode) == [.scroll, .top, .bottom])
     #expect(throws: (any Error).self) { try CatalogDanmakuParser.parse(Data("<html>error</html>".utf8)) }
     #expect(throws: (any Error).self) { try CatalogDanmakuParser.parse(Data(repeating: 0, count: CatalogDanmakuParser.maximumBytes + 1)) }
+}
+
+/// A busy episode's file over the old 8 MB cap still loads instead of failing outright (#4209).
+@Test func catalogDanmakuFileOverTheOldCapLoads() throws {
+    // ~9 MB of XML comments, just over the old cap: it parses and thins to the comment limit.
+    let rows = (0..<60_000).map { "<d p=\"\(Double($0) * 0.05),1,25,16777215\">\(String(repeating: "x", count: 120))</d>" }
+    let data = Data(("<i>" + rows.joined() + "</i>").utf8)
+    #expect(data.count > 8 * 1024 * 1024)
+    let comments = try CatalogDanmakuParser.parse(data)
+    #expect(comments.count <= CatalogDanmakuParser.maximumComments)
+    #expect(comments.count > CatalogDanmakuParser.maximumComments - 500)
 }
 
 /// A list longer than the limit keeps comments to the end of the episode, thinning only the busy stretches (#1061).

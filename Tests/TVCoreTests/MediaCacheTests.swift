@@ -9,6 +9,8 @@ import Testing
     let now = Date()
     let old = cache.ticket()
     #expect(cache.store(Data([1,2,3]), for: "episode1", kind: .danmaku, scope: "series", ttl: 60, ticket: old, now: now))
+    // The index lands on disk off the lock (#3620); a second instance reads what it says.
+    cache.waitForPendingWrites()
     #expect(MediaCache(root: root, budget: 100).data(for: "episode1", kind: .danmaku, scope: "series", now: now) == Data([1,2,3]))
     cache.remove(scope: "series")
     #expect(cache.data(for: "episode1", kind: .danmaku, scope: "series") == nil)
@@ -37,6 +39,7 @@ import Testing
     cache.store(Data(repeating: 2, count: 60), for: "browsing", kind: .artwork, ttl: 100, ticket: cache.ticket(), now: now.addingTimeInterval(1))
     #expect(cache.data(for: "saved", kind: .danmaku, scope: "history", now: now) != nil)
     #expect(cache.data(for: "browsing", kind: .artwork, now: now) == nil)
+    // The index's save, still under way off the lock, is not counted (it was now and then: 62 or 227).
     #expect(cache.summary(now: now).bytes == 60)
 }
 
@@ -82,4 +85,44 @@ import Testing
     #expect(!pins.contains(config.sites[2], origin: URL(string: "https://other.example/sub")!))
     pins.toggle(config.sites[2], origin: config.origin)
     #expect(pins.arrange(config.sites, origin: config.origin).map(\.key) == ["a","b","c"])
+}
+
+@Test func summaryMeasuresTheStoreOnDiskSweepingOrphansAndLostFiles() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let cache = MediaCache(root: root, budget: 100)
+    let now = Date()
+    #expect(cache.store(Data([1, 2, 3]), for: "small", kind: .artwork, ttl: 100, ticket: cache.ticket(), now: now))
+    #expect(cache.store(Data(repeating: 4, count: 40), for: "big", kind: .danmaku, ttl: 100, ticket: cache.ticket(), now: now))
+    // A crash between writing a file and saving its index entry (#3744) leaves a file the index never
+    // saw: the storage card charged it to cache while `summary` did not count it and `prune` kept it.
+    let orphan = String(repeating: "e", count: 64)
+    try Data([9, 9, 9, 9]).write(to: root.appending(path: orphan))
+    cache.waitForPendingWrites()
+    #expect(cache.summary(now: now).bytes == 43) // measured on disk; the orphan is swept, not counted
+    #expect(!FileManager.default.fileExists(atPath: root.appending(path: orphan).path))
+    // iOS can purge Library/Caches on its own, losing files the index still counts.
+    cache.waitForPendingWrites()
+    for name in try FileManager.default.contentsOfDirectory(atPath: root.path) where MediaCache.isEntryName(name) {
+        try FileManager.default.removeItem(at: root.appending(path: name))
+    }
+    #expect(cache.summary(now: now).bytes == 0)
+}
+
+/// The storage card's Cache slice is what Clear Local Cache removes and nothing else (#6426): the rest of Caches holds
+/// what it never clears (on Apple TV subscriptions, plugin sign-ins and music scripts), and tmp holds work in progress.
+@Test func theCacheSliceIsWhatClearLocalCacheRemoves() {
+    let home = "/var/mobile/Containers/Data/Application/ABC"
+    let bundle = "com.jo32.yingxia.ios"
+    for path in ["/Library/Caches/YingxiaMedia-v1/ab/cd.bin", "/Library/Caches/com.tvbox.yingxia/MangaImages/0f3a",
+                 "/Library/Caches/\(bundle)/Cache.db", "/Library/Caches/\(bundle)/Cache.db-wal",
+                 "/Library/Caches/\(bundle)/fsCachedData/1A2B"] {
+        #expect(LocalCacheFiles.clears(home + path, bundleID: bundle), "\(path)")
+    }
+    for path in ["/Library/Caches/\(bundle)/WebKit/NetworkCache/x", "/Library/Caches/com.tvbox.yingxia/LXSources/a.js",
+                 "/Library/Caches/com.tvbox.yingxia/EmbeddedPlugins/k/profile/files/mybd_cookie", "/Library/Caches/Downloads/x.mp4",
+                 "/Library/Caches/Snapshots/s.ktx", "/tmp/relay-123-abc.mp4", "/Library/Application Support/YingxiaMedia-v1/x"] {
+        #expect(!LocalCacheFiles.clears(home + path, bundleID: bundle), "\(path)")
+    }
+    #expect(!LocalCacheFiles.clears(home + "/Library/Caches/\(bundle)/Cache.db", bundleID: nil))
 }

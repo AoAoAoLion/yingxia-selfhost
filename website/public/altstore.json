@@ -19,61 +19,64 @@
       "category": "entertainment",
       "versions": [
         {
-          "version": "1.8.34",
-          "buildVersion": "72",
-          "date": "2026-11-29",
-          "localizedDescription": "• 助手\n• 声音、画面和 AirPlay 修复\n• 任何屏幕都能播放杜比视界\n• 倍速播放更流畅\n• 豆瓣评分和收藏电影\n• 小说离线阅读等改进\n• 播放器细节\n• 其他修复\n\n• Assistant\n• Sound, picture and AirPlay fixes\n• Dolby Vision on any screen\n• Smoother fast playback\n• Douban ratings and favorite movies\n• Novels offline, and more\n• Player touches\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.34/Yingxia-1.8.34-ios.ipa",
-          "size": 188599314,
-          "sha256": "83dbe22d4a7c92fbb72fc0f0a4fb6fbb5a4ed98533b7fc2d1a94f20082c54e03",
+          "version": "1.8.50",
+          "buildVersion": "89",
+          "date": "2026-12-13",
+          "localizedDescription": "• 朗读\n\n• Read Aloud",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.50/Yingxia-1.8.50-ios.ipa",
+          "size": 234214482,
+          "sha256": "3ba7072400ffdf8b234323d8b51fe66687874253d0240016beb70dc7d89bca0a",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.33",
-          "buildVersion": "71",
-          "date": "2026-11-28",
-          "localizedDescription": "• 在线查找片头片尾时间\n• 更整洁的 iPhone 和 iPad 播放器\n• 播放更能自我恢复\n• 记住音轨语言\n• 画中画修复\n• 更多设置\n• 音乐、小说和网盘\n• 其他修复\n\n• Intro and outro times found online\n• A tidier iPhone and iPad player\n• Playback that recovers\n• Audio language remembered\n• Picture in Picture fixes\n• More settings\n• Music, novels and cloud files\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.33/Yingxia-1.8.33-ios.ipa",
-          "size": 187331317,
-          "sha256": "e54d75b14ff2d380edd4cb4afc5b1b28b167ecb3dec96d160d24f33e5f5ed8d4",
+          "version": "1.8.49",
+          "buildVersion": "88",
+          "date": "2026-12-13",
+          "localizedDescription": "• 映匣热评\n• RSS 订阅\n• 全局搜索更快\n• 加密脚本\n• 音乐播放器更简洁\n• YouTube 4K 等播放改进\n• 其他修复\n\n• Most Commented on Yingxia\n• RSS Feeds\n• Faster Global Search\n• Encrypt a Script\n• Tidier Music Player\n• YouTube in 4K, and More\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.49/Yingxia-1.8.49-ios.ipa",
+          "size": 217172139,
+          "sha256": "3738f467ee8cd95800be6143def8d5de91d84787563d4c52636ce65e600ee420",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.32",
-          "buildVersion": "70",
-          "date": "2026-11-27",
-          "localizedDescription": "• 大网盘文件拖动更顺滑\n• 更多链接能播放\n• 直播回看更好用，节目单更准\n• 字幕选择按剧记住\n• 其他修复\n\n• Smoother seeking in big drive files\n• More links play\n• Live TV replay and a better guide\n• Subtitles remembered per series\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.32/Yingxia-1.8.32-ios.ipa",
-          "size": 187033358,
-          "sha256": "520cbcd3f19f47a29ec095a7d47f14241afa6573ae91f0771e476034756d4dfc",
+          "version": "1.8.48",
+          "buildVersion": "87",
+          "date": "2026-12-12",
+          "localizedDescription": "• 映匣热播\n• 控件排成一行\n• 片源更好管理\n• 网盘登录由你掌控\n• 音乐随机播放\n• 其他修复\n\n• Popular on Yingxia\n• Controls in One Row\n• Tidier Sources\n• Your Drive Sign-ins Stay Yours\n• Shuffle in Music\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.48/Yingxia-1.8.48-ios.ipa",
+          "size": 216699123,
+          "sha256": "01eb6f96cbe0420e5ca7551f5b4dfb5958c57caaf68be70ae2784a53dc2c8841",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.31",
-          "buildVersion": "69",
-          "date": "2026-11-25",
-          "localizedDescription": "• 在设置里搜索\n• 自选默认倍速\n• 离线缓存按集管理\n• 漫画已读标记\n• Telegram 频道正常显示\n• 其他修复\n\n• Search in Settings\n• Pick the speed videos start at\n• Offline Cache, episode by episode\n• Read marks for manga\n• Telegram channels show up\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.31/Yingxia-1.8.31-ios.ipa",
-          "size": 186266299,
-          "sha256": "60bdadba378613c249d30fbe259448fde2cb6f23c4c7580c255231b667fdf7ae",
+          "version": "1.8.47",
+          "buildVersion": "86",
+          "date": "2026-12-11",
+          "localizedDescription": "• 看看谁看过\n• 推荐与分享\n• 图片徽章\n• 音乐细节改进\n• 按你的节奏更新订阅\n• 其他修复\n\n• See Who Watched\n• Recommend and Share\n• Picture Badges\n• Music Touches\n• Subscriptions on Your Schedule\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.47/Yingxia-1.8.47-ios.ipa",
+          "size": 216445024,
+          "sha256": "f0744e1fd58c067458530c626f6342a9a5455574f0f2f5ec0f00a63a48aae06a",
           "minOSVersion": "17.0"
         },
         {
-          "version": "1.8.30",
-          "buildVersion": "68",
-          "date": "2026-11-25",
-          "localizedDescription": "• 属于你的音乐库\n• 歌曲衔接更顺\n• 边缓存边看\n• 拖动进度条时看到画面\n• 播放器按你的习惯来\n• Telegram 公开频道\n• 其他修复\n\n• Your own music library\n• Songs flow into each other\n• Watch while it caches\n• See where you're seeking\n• A player that works your way\n• Public Telegram channels\n• Other fixes",
-          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.30/Yingxia-1.8.30-ios.ipa",
-          "size": 186083388,
-          "sha256": "84614b6ee8d5f3d5b9af3f82070de935e7973e297a20126012a9d39855ab3f95",
+          "version": "1.8.46",
+          "buildVersion": "85",
+          "date": "2026-12-09",
+          "localizedDescription": "• 你自己的音乐服务器\n• 均衡器与音效\n• 歌单与歌词\n• 胡桃木与石墨唱机\n• 其他修复\n\n• Your Own Music Servers\n• Equalizer and Sound Effects\n• Playlists and Lyrics\n• Walnut and Graphite Record Players\n• Other Fixes",
+          "downloadURL": "https://download.getmegaportal.com/yingxia/1.8.46/Yingxia-1.8.46-ios.ipa",
+          "size": 215778610,
+          "sha256": "0e67801e71a86b6874d3c8eff5b26b6a9b4a333960201549c1115aceb0fddcea",
           "minOSVersion": "17.0"
         }
       ],
       "appPermissions": {
         "entitlements": [],
         "privacy": {
-          "NSLocalNetworkUsageDescription": "Connect to the local media and subscription services you configure, and find Yingxia on your other devices.",
-          "NSPhotoLibraryAddUsageDescription": "Adds frames you save from videos, and sign-in codes, to Photos."
+          "NSFaceIDUsageDescription": "Unlocks Yingxia and its locked profiles.",
+          "NSLocalNetworkUsageDescription": "Connect to the local media and subscription services you configure, find Yingxia on your other devices, and receive links you send from a phone.",
+          "NSMicrophoneUsageDescription": "Lets you speak to the assistant instead of typing.",
+          "NSPhotoLibraryAddUsageDescription": "Adds frames you save from videos, and sign-in codes, to Photos.",
+          "NSSpeechRecognitionUsageDescription": "Turns what you say to the assistant into text."
         }
       }
     }

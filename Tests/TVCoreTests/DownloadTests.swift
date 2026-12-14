@@ -110,6 +110,13 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(Transfer.fileExtension(bare, mime: "audio/x-flac") == "flac")
     // Video detection is unchanged.
     #expect(Transfer.fileExtension(bare, mime: "", head: Data([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D])) == "mp4")
+    // A disc image keeps its name, by its bytes or the address's, or the cached copy
+    // is saved as media.mp4 and AVPlayer refuses it (#5179).
+    var disc = Data(count: DiscImage.headLength)
+    disc.replaceSubrange(32_769..<32_774, with: Data("CD001".utf8))
+    #expect(Transfer.fileExtension(bare, mime: "application/octet-stream", head: disc) == "iso")
+    #expect(Transfer.fileExtension(URL(string: "https://drive.example/E03.iso")!, mime: "application/octet-stream") == "iso")
+    #expect(Transfer.fileExtension(URL(string: "https://drive.example/movie.rmvb")!, mime: "") == "rmvb")
 }
 
 @Test func savedLyricsReadBackTheSame() throws {
@@ -190,7 +197,42 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     try FileManager.default.removeItem(at: root)
     library.forgetMissing()
     #expect(library.items.isEmpty)
-    #expect(FileManager.default.fileExists(atPath: root.appending(path: "downloads.json").path))
+    #expect(FileManager.default.fileExists(atPath: DownloadIndex.url(root: root).path))
+}
+
+@MainActor @Test func cachedEpisodePickerKeepsLinesAndExcludesUnfinishedDownloads() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "downloads-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let site = Site(key: "s", name: "S", type: 3, api: "csp_Test", raw: [:])
+    func item(_ id: String, videoID: String, episodeID: String, name: String, flag: String,
+              status: DownloadItem.Status) -> DownloadItem {
+        let episode = Episode(id: episodeID, name: name, address: "https://example.com/\(id).mp4", flag: flag)
+        return DownloadItem(id: id, title: "Show", episode: name, poster: nil, posterHeaders: [:],
+                            source: DownloadSource(site: site, videoID: videoID, episode: episode), created: Date(),
+                            status: status, media: status == .completed ? "media.mp4" : nil)
+    }
+    let downloads = [
+        item("episode-1", videoID: "show", episodeID: "1", name: "Episode 1", flag: "Main", status: .completed),
+        item("episode-2-main", videoID: "show", episodeID: "2", name: "Episode 2", flag: "Main", status: .completed),
+        item("episode-2-alt", videoID: "show", episodeID: "2", name: "Episode 2", flag: "Alternate", status: .completed),
+        item("episode-3", videoID: "show", episodeID: "3", name: "Episode 3", flag: "Main", status: .completed),
+        item("episode-4", videoID: "show", episodeID: "4", name: "Episode 4", flag: "Main", status: .paused),
+        item("other-show", videoID: "other", episodeID: "1", name: "Episode 1", flag: "Main", status: .completed),
+    ]
+    for download in downloads where download.status == .completed {
+        let folder = root.appending(path: download.id)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("mp4".utf8).write(to: folder.appending(path: "media.mp4"))
+    }
+    try JSONEncoder().encode(downloads).write(to: root.appending(path: "downloads.json"))
+    let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+    let library = DownloadLibrary(root: root, defaults: defaults)
+
+    let episodes = library.completedEpisodes(inShowOf: URL(string: "tvbox-download://episode-2-main")!)
+    #expect(Set(episodes.map(\.id)) == ["episode-1", "episode-2-main", "episode-2-alt", "episode-3"])
+    #expect(Set(episodes.filter { $0.source.episodeID == "2" }.map(\.source.flag)) == ["Main", "Alternate"])
+    #expect(episodes.allSatisfy { $0.status == .completed })
+    #expect(library.completedEpisodes(inShowOf: URL(string: "https://example.com/video")!).isEmpty)
 }
 
 @MainActor @Test func downloadsAtATimeCanBeChanged() throws {
@@ -278,6 +320,35 @@ let localMediaTestRoot = FileManager.default.temporaryDirectory.appending(path: 
     #expect(entry.resumePosition(for: item.source.episode) == 600)
     #expect(item.historyContext(in: Subscription(origin: origin, importedAt: Date(), sites: [], lives: [], raw: [:])) == nil)
     #expect(item.historyContext(in: nil) == nil)
+}
+
+/// #4484: a cached show's Play goes on from the episode watched last, or the one after it once that is finished, as
+/// Continue does online; a saved episode resumes where it stopped unless it was finished or barely started.
+@Test func cachedShowPlayGoesOnFromTheEpisodeWatchedLast() {
+    let site = Site(key: "s", name: "S", type: 3, api: "csp_Test", raw: [:])
+    let items = (1...3).map { number in
+        let episode = Episode(id: "\(number)", name: "第 \(number) 集", address: "https://example.com/\(number).mp4", flag: "line")
+        return DownloadItem(id: "e\(number)", title: "Show", episode: episode.name, poster: nil, posterHeaders: [:],
+                            source: DownloadSource(site: site, videoID: "v", episode: episode), created: Date(), status: .completed, media: "media.mp4")
+    }
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    func at(_ position: Double, _ minutes: Double) -> DownloadWatchProgress {
+        DownloadWatchProgress(position: position, duration: 1500, updatedAt: start.addingTimeInterval(minutes * 60))
+    }
+    func next(_ progress: [String: DownloadWatchProgress]) -> String? {
+        DownloadItem.continuation(in: items) { progress[$0.id] }?.id
+    }
+    #expect(next([:]) == nil)
+    // The one watched last, not the furthest along or the first.
+    #expect(next(["e1": at(1500, 0), "e2": at(300, 10), "e3": at(900, 5)]) == "e2")
+    // Finished: the next one saved.
+    #expect(next(["e1": at(1500, 10), "e2": at(300, 5)]) == "e2")
+    #expect(next(["e1": at(1499.5, 10)]) == "e2")
+    // The last one finished: Play starts over from the first.
+    #expect(next(["e2": at(300, 0), "e3": at(1500, 10)]) == nil)
+    #expect(at(600, 0).resumePosition == 600)
+    #expect(at(1499.5, 0).resumePosition == nil)
+    #expect(at(0.5, 0).resumePosition == nil)
 }
 
 @MainActor @Test func downloadedEpisodesPlayOnInEpisodeOrderWhateverTheirSizeTags() throws {

@@ -192,14 +192,7 @@ enum M115 {
     }
 
     static func derive(_ seed: [UInt8], _ size: Int) -> [UInt8] {
-        // Explicit types and a loop: the nested arithmetic inside a map closure blew the type checker's budget.
-        var out = [UInt8](repeating: 0, count: size)
-        for index in 0..<size {
-            let forward: UInt8 = table[size * index]
-            let backward: UInt8 = table[size * (size - index - 1)]
-            out[index] = (seed[index] &+ forward) ^ backward
-        }
-        return out
+        (0..<size).map { (seed[$0] &+ table[size * $0]) ^ table[size * (size - $0 - 1)] }
     }
 
     /// XOR with `key` repeated, restarting it after the first `count % 4` bytes.

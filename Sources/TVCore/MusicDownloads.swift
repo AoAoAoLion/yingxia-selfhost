@@ -57,6 +57,10 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
     @ObservationIgnored private var running: [String: (run: UUID, task: Task<Void, Never>, meter: DownloadMeter)] = [:]
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var savedAt = Date.distantPast
+    /// The songs' and albums' rows (`DownloadIndex`); nil keeps them in their JSON files.
+    @ObservationIgnored private var indexFile: Database?
+    @ObservationIgnored private let songRows = DownloadIndex.List<MusicDownload>("songs", id: \.id)
+    @ObservationIgnored private let collectionRows = DownloadIndex.List<MusicDownloadedCollection>("collections", id: \.id)
     /// Called each time a download starts running. The iOS app uses it to keep downloads going in the background.
     @ObservationIgnored public var onStart: (@MainActor () -> Void)?
 
@@ -238,11 +242,27 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
     private func resolve(_ id: String, run: UUID) async throws -> Channel {
         guard let track = item(id: id)?.track else { throw CancellationError() }
         let preferences = MusicPreferences.load()
-        let selection = try await MusicResolver(preferences: preferences).select(track, preference: preferences.quality)
+        // A song of the listener's own server downloads the original file from there.
+        let resolver = MusicResolver(preferences: preferences), selection: MusicPlaybackSelection
+        do {
+            if let own = try await MusicOwnPlayback.selection(for: track, download: true) {
+                selection = own
+            } else {
+                selection = try await resolver.select(track, preference: preferences.quality)
+            }
+        } catch MusicProviderError.noChannels where resolver.hasChannels {
+            // LX Music sources were asked and had nothing for this song: said as the player says it, not as
+            // "none of your subscriptions lists music channels", which sent listeners looking for a subscription (#5175).
+            throw NoSourceCouldPlay()
+        }
         guard running[id]?.run == run else { throw CancellationError() }
         update(id) { $0.candidate = selection.candidate; $0.probe = selection.probe }
         Diagnostics.shared.record(.info, "music", "download \(selection.candidate.provider.rawValue) \(selection.probe.format.label)")
         return Channel(name: track.title, url: selection.stream.url, headers: selection.stream.headers)
+    }
+
+    private struct NoSourceCouldPlay: LocalizedError {
+        var errorDescription: String? { L10n.text("No LX Music source could play it.") }
     }
 
     private func apply(_ note: TransferNote, to id: String, run: UUID) {
@@ -284,6 +304,13 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
 
     // MARK: Playback
 
+    /// The saved file on this device, for exporting it.
+    public func file(for item: MusicDownload) -> URL? {
+        guard item.status == .completed, let media = item.media else { return nil }
+        let file = folder(item.id).appending(path: media)
+        return FileManager.default.fileExists(atPath: file.path) ? file : nil
+    }
+
     /// The saved file as the song's channel, when it is on this device.
     public func localSelection(for track: MusicTrack) -> MusicPlaybackSelection? {
         guard let item = item(for: track), item.status == .completed, let media = item.media,
@@ -311,7 +338,9 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
     private nonisolated static func saveArtwork(_ url: URL?) async {
         guard let url else { return }
         let file = artworkFile(for: url)
-        guard !FileManager.default.fileExists(atPath: file.path), let data = try? await HTTPClient().get(url).0 else { return }
+        guard !FileManager.default.fileExists(atPath: file.path) else { return }
+        let fetched: Data? = MusicOwnArtwork.handles(url) ? await MusicOwnArtwork.data(for: url) : try? await HTTPClient().get(url).0
+        guard let data = fetched else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? data.write(to: file, options: .atomic)
     }
@@ -328,10 +357,20 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
     }
 
     private func load() {
-        if let data = try? Data(contentsOf: collectionIndex), let stored = try? JSONDecoder().decode([MusicDownloadedCollection].self, from: data) {
-            collections = stored
+        let stored: [MusicDownload]
+        if let database = DownloadIndex.open(root: root), let rows = try? database.write({ db in
+            (try songRows.load(db, importing: index), try collectionRows.load(db, importing: collectionIndex))
+        }) {
+            indexFile = database
+            collections = rows.1
+            stored = rows.0
+        } else {
+            if let data = try? Data(contentsOf: collectionIndex), let decoded = try? JSONDecoder().decode([MusicDownloadedCollection].self, from: data) {
+                collections = decoded
+            }
+            guard let data = try? Data(contentsOf: index), let decoded = try? JSONDecoder().decode([MusicDownload].self, from: data) else { return }
+            stored = decoded
         }
-        guard let data = try? Data(contentsOf: index), let stored = try? JSONDecoder().decode([MusicDownload].self, from: data) else { return }
         items = stored.compactMap { item in
             var item = item
             if item.status == .completed {
@@ -350,8 +389,12 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
         }
     }
 
+    /// The songs that changed since the last save, as rows; without the index file, the whole list as JSON.
     private func save() {
         savedAt = Date()
+        if let database = DownloadIndex.current(&indexFile, root: root, lists: [songRows, collectionRows]) {
+            return DownloadIndex.write([songRows.changes(items)], to: database)
+        }
         guard let data = try? JSONEncoder().encode(items) else { return }
         // The folder itself may have been deleted in Finder.
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -359,6 +402,9 @@ public struct MusicDownloadedCollection: Codable, Identifiable, Hashable, Sendab
     }
 
     private func saveCollections() {
+        if let database = DownloadIndex.current(&indexFile, root: root, lists: [songRows, collectionRows]) {
+            return DownloadIndex.write([collectionRows.changes(collections)], to: database)
+        }
         guard let data = try? JSONEncoder().encode(collections) else { return }
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try? data.write(to: collectionIndex, options: .atomic)

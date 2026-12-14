@@ -17,10 +17,22 @@ struct DiscoverBrowseView: View {
     @State private var sort = "popularity.desc"
     @State private var layout = "grid"
     @State private var generation = UUID()
+    /// The request the results on screen are for. `.task` runs again each time the page comes back on screen (a title
+    /// pushed over it popped, the search closed): reloading from the first page then emptied the grid and sent it back
+    /// to the top (#1649).
+    @State private var shownRequest: TMDBCatalog.Filter?
     init(title: String, filter: TMDBCatalog.Filter, logo: URL? = nil) {
         self.title = title; self.logo = logo; openingGenres = filter.genres; _filter = State(initialValue: filter)
     }
     private var request: TMDBCatalog.Filter { var value = filter; value.sort = sort; return value }
+    /// The page's title follows its genre filter (#5303): opened as 家庭 and switched to 科幻， it said 家庭
+    /// over science fiction. A brand or studio page keeps its name — there the genre is only a filter —
+    /// and so does a genre page back on the genre it opened with, whose title may be a feed's own.
+    private var shownTitle: String {
+        guard !openingGenres.isEmpty, filter.genres != openingGenres,
+              filter.genres.count == 1, let name = DiscoverGenres.names[filter.genres.first!] else { return title }
+        return L10n.text(name)
+    }
     private var noResults: some View {
         EmptyResults(symbol: "film", title: L10n.text("No Results"),
                      action: filter.genres == openingGenres ? nil : L10n.text("Reset Filters"), actionSymbol: "xmark") { filter.genres = openingGenres }
@@ -32,7 +44,7 @@ struct DiscoverBrowseView: View {
     }
     var body: some View {
         #if os(tvOS)
-        DiscoverTVGrid(title: title, items: items, identifier: "discover.browse.item", showsRating: true, reachedEnd: { await load(reset: false) }) {
+        DiscoverTVGrid(title: shownTitle, items: items, identifier: "discover.browse.item", showsRating: true, reachedEnd: { await load(reset: false) }) {
             if filter.company.isEmpty {
                 chip(L10n.text("Content Type"), value: filter.kind == .tv ? "tv" : "movie", active: false,
                      options: [("movie", L10n.text("Movies")), ("tv", L10n.text("Series"))]) { filter.kind = $0 == "tv" ? .tv : .movie }
@@ -51,7 +63,7 @@ struct DiscoverBrowseView: View {
         .background { DiscoverSearchAtmosphere() }
         .foregroundStyle(.white).preferredColorScheme(.dark)
         .onChange(of: filter.kind) { _, kind in filter.genres.formIntersection(DiscoverGenres.ids(for: kind)) }
-        .task(id: request) { await load(reset: true) }
+        .task(id: request) { await reload() }
         #else
         GeometryReader { geometry in
             ScrollView {
@@ -89,13 +101,16 @@ struct DiscoverBrowseView: View {
                 .overlay(alignment: .bottomTrailing) { sortMenu.padding(20) }
         }
         .background { DiscoverSearchAtmosphere() }
-        .navigationTitle(title)
+        .navigationTitle(shownTitle)
         #if !os(macOS)
         .toolbar(.visible, for: .navigationBar)
-        .toolbarBackground(.hidden, for: .navigationBar)
         #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        // The page paints itself dark whatever the system setting: the bar takes the dark scheme's ink in both modes,
+        // and keeps its background, so the results don't run under the clock once scrolled (as DiscoverListView,
+        // #3972).
+        .toolbarColorScheme(.dark, for: .navigationBar)
         #endif
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -126,7 +141,7 @@ struct DiscoverBrowseView: View {
             }
         }
         .onChange(of: filter.kind) { _, kind in filter.genres.formIntersection(DiscoverGenres.ids(for: kind)) }
-        .task(id: request) { await load(reset: true) }
+        .task(id: request) { await reload() }
         #endif
     }
     private static let sorts = [("popularity.desc", "Popularity ↓"), ("vote_average.desc", "Rating ↓"), ("vote_count.desc", "Most Votes"),
@@ -147,7 +162,8 @@ struct DiscoverBrowseView: View {
     private func tile(_ item: TMDBCatalog.Item) -> some View {
         VStack(spacing: 5) {
             PosterImage(url: item.poster).aspectRatio(2.0 / 3.0, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 9))
-            Text(item.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                .overlay(alignment: .bottomLeading) { AudienceCoverBadge(work: item.key, size: 18).padding(5) }
+            Text(item.displayName).font(.system(size: 12, weight: .medium)).lineLimit(1)
             Text(item.date ?? item.year.map(String.init) ?? "—").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
         }.frame(maxWidth: .infinity)
     }
@@ -163,6 +179,12 @@ struct DiscoverBrowseView: View {
         } label: {
             Image(systemName: "line.3.horizontal.decrease").font(.system(size: 20)).frame(width: 48, height: 48).glassSurface(.regular, in: Circle())
         }.accessibilityLabel(L10n.text("Sort By")).accessibilityIdentifier("discover.browse.sort")
+    }
+    /// A new filter or sort starts over; the same one, shown again, keeps its results and scroll position.
+    @MainActor private func reload() async {
+        guard shownRequest != request || items.isEmpty else { return }
+        shownRequest = request
+        await load(reset: true)
     }
     @MainActor private func load(reset: Bool) async {
         if reset { generation = UUID(); page = 0; totalPages = 1; items = [] }

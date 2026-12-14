@@ -128,6 +128,24 @@ private func downloadHTTP() -> HTTPClient {
     #expect(try Data(contentsOf: folder.appendingPathComponent(PluginChecksum.sha256(original) + ".bin")) == original)
 }
 
+// #5072: the expired copy served while the background refresh runs must not then sit in memory for
+// another lifetime, hiding the refreshed plugin until the app relaunches.
+@Test func backgroundPluginRefreshIsNotHiddenByMemoryCache() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = URL(string: "https://example.com/changed/\(UUID()).jar")!
+    let first = PluginDownloads(lifetime: 0, directory: folder)
+    #expect(try await first.data(at: url, http: downloadHTTP()) == Data("plugin".utf8))
+    let cache = PluginDownloads(directory: folder)
+    #expect(try await cache.data(at: url, http: downloadHTTP()) == Data("plugin".utf8))
+    var update = Data()
+    try await eventually {
+        update = (try? await cache.data(at: url, http: downloadHTTP())) ?? Data()
+        return update == Data("plugin-v2".utf8)
+    }
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 2)
+}
+
 private func eventually(_ condition: () async throws -> Bool) async throws {
     let deadline = Date().addingTimeInterval(5)
     while try await !condition() {
@@ -230,3 +248,110 @@ private final class TransferSamples: @unchecked Sendable {
     #expect(try await PluginDownloads(directory: directory).data(at: url, http: http) == Data("plugin-v2".utf8))
     #expect(DownloadProtocol.counts.count(url.absoluteString) == 1)
 }
+
+// #3455: a declared MD5 names the plugin's current version. A stored copy that doesn't match is downloaded again; a
+// fresh download that still doesn't match runs (a stale MD5 in the subscription) and isn't downloaded again for it.
+@Test func declaredPluginChecksumsReplaceStaleStoredCopies() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let origin = URL(string: "https://example.com/config.json")!
+    let jar = "https://example.com/changed/\(UUID()).jar"
+    let url = URL(string: jar)!
+    #expect(try await PluginDownloads(directory: folder).data(at: url, http: downloadHTTP()) == Data("plugin".utf8))
+    let declared = PluginChecksum.md5(Data("plugin-v2".utf8))
+    let site = Site(key: "a", name: "A", type: 3, api: "csp_A", raw: ["jar": .string(jar + ";md5;" + declared.uppercased())])
+    #expect(try site.pluginURL(origin: origin, fallback: nil) == url)
+    #expect(DeclaredChecksums.shared.md5(for: url) == declared)
+    #expect(try await PluginDownloads(directory: folder).data(at: url, http: downloadHTTP()) == Data("plugin-v2".utf8))
+    #expect(DownloadProtocol.counts.count(jar) == 2)
+    #expect(try await PluginDownloads(directory: folder).data(at: url, http: downloadHTTP()) == Data("plugin-v2".utf8))
+    #expect(DownloadProtocol.counts.count(jar) == 2)
+
+    let stale = "https://example.com/\(UUID()).jar"
+    let config = try Subscription.parse(Data(#"{"spider":"\#(stale);md5;0123456789abcdef0123456789abcdef","sites":[{"key":"a","name":"A","type":3,"api":"csp_A"}]}"#.utf8), origin: origin)
+    let spider = try #require(config.spiderURL)
+    #expect(DeclaredChecksums.shared.md5(for: spider) == "0123456789abcdef0123456789abcdef")
+    let cache = PluginDownloads(lifetime: 0, directory: folder)
+    #expect(try await cache.data(at: spider, http: downloadHTTP()) == Data("plugin".utf8))
+    #expect(try await PluginDownloads(directory: folder).data(at: spider, http: downloadHTTP()) == Data("plugin".utf8))
+    #expect(DownloadProtocol.counts.count(stale) == 1)
+}
+
+@Test func catPawOpenChecksumsAreDeclaredForTheirBundles() throws {
+    let checksum = PluginChecksum.md5(Data("bundle".utf8))
+    let address = URL(string: "https://example.com/\(UUID())/index.js.md5")!
+    let bundle = try #require(CatPawOpen.bundle(Data(checksum.utf8), at: address))
+    #expect(bundle.lastPathComponent == "index.js")
+    #expect(DeclaredChecksums.shared.md5(for: bundle) == checksum)
+}
+
+// #3456: a module that can't be refreshed stands in however old it is, and using it keeps it from being trimmed; only
+// the least recently downloaded or used beyond the limits are deleted.
+@Test func scriptModuleCacheIsBoundedAndCleaned() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let now = Date()
+    func stored(_ address: String, daysAgo: Double) throws -> URL {
+        let file = ScriptModuleCache.file(for: address, in: folder)
+        ScriptModuleCache.save("// " + address, to: file)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-daysAgo * 86_400)], ofItemAtPath: file.path)
+        return file
+    }
+    let old = try stored("https://example.com/old.js", daysAgo: 400)
+    let recent = try stored("https://example.com/recent.js", daysAgo: 1)
+    #expect(ScriptModuleCache.source(recent, within: ScriptModuleCache.fresh, now: now) == nil)
+    ScriptModuleCache.trim(folder)
+    #expect(FileManager.default.fileExists(atPath: old.path))
+    // The year-old copy stands in for a failed download, and is now the most recently used.
+    #expect(ScriptModuleCache.fallback(old, now: now) == "// https://example.com/old.js")
+    #expect(ScriptModuleCache.source(old, within: ScriptModuleCache.fresh, now: now) == "// https://example.com/old.js")
+    ScriptModuleCache.trim(folder, fileLimit: 1)
+    #expect(FileManager.default.fileExists(atPath: old.path))
+    #expect(!FileManager.default.fileExists(atPath: recent.path))
+    #expect(ScriptModuleCache.fallback(recent) == nil)
+    let size = try #require(try old.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+    ScriptModuleCache.trim(folder, byteLimit: size - 1)
+    #expect(!FileManager.default.fileExists(atPath: old.path))
+}
+
+/// Settings › Local Cache › Plugin Cache (#4721, #4890): the stored packages are measured and cleared, and a package
+/// cleared from disk comes down again on the next launch's request.
+@Test func pluginCacheClearsStoredPackagesAndTheyComeBack() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = URL(string: "https://example.com/\(UUID()).jar")!
+    let first = PluginDownloads(directory: folder)
+    let data = try await first.data(at: url, http: downloadHTTP())
+    #expect(await first.diskBytes() > 0)
+    await first.clearDisk()
+    #expect(await first.diskBytes() == 0)
+    #expect(FileManager.default.fileExists(atPath: folder.path))
+    let restarted = PluginDownloads(directory: folder)
+    #expect(try await restarted.data(at: url, http: downloadHTTP()) == data)
+    #expect(DownloadProtocol.counts.count(url.absoluteString) == 2)
+    #expect(await restarted.diskBytes() > 0)
+}
+
+#if os(macOS)
+/// Clearing the plugin cache takes only the session folders no plugin process owns: a starting or running session's
+/// stays, and one whose process ended becomes clearable.
+@Test func pluginCacheKeepsRunningSessionFolders() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let running = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let left = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    JarHostSessions.started(running)
+    for folder in [running, left] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: folder.appendingPathComponent("plugin.jar"))
+    }
+    #expect(JarHostSessions.leftovers(in: root).map(\.lastPathComponent) == [left.lastPathComponent])
+    JarHostSessions.removeLeftovers(in: root)
+    #expect(FileManager.default.fileExists(atPath: running.appendingPathComponent("plugin.jar").path))
+    #expect(!FileManager.default.fileExists(atPath: left.path))
+    JarHostSessions.ended(running)
+    #expect(JarHostSessions.leftovers(in: root).count == 1)
+    JarHostSessions.removeLeftovers(in: root)
+    #expect(!FileManager.default.fileExists(atPath: running.path))
+}
+#endif

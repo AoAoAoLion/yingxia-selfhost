@@ -3,8 +3,10 @@ import Foundation
 /// Baidu Netdisk through the web API its own pages use (`pan.baidu.com/api/…`), signed in with the cookies (BDUSS,
 /// STOKEN) saved under Cloud Drive Accounts, the same sign-in plugins get. Files and folders are known by their
 /// path, as the drive itself names them. Videos play as the drive's own HLS copy (`/api/streaming`): Baidu slows
-/// down downloads of the original for accounts without a membership, but streams its copy at full speed, in the
-/// best quality the account may play. Everything else, and a video with no copy, plays from the original file.
+/// down downloads of the original for accounts without SVIP, but streams its copy at full speed, in the best
+/// quality the account may play (1080p at most). An SVIP account downloads originals at full speed, so its videos
+/// play the file itself, in 4K with HDR and every track. Everything else, and a video with no copy, plays from the
+/// original file.
 actor BaiduFiles {
     static let shared = BaiduFiles()
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
@@ -19,6 +21,10 @@ actor BaiduFiles {
     static let qualities = ["M3U8_AUTO_1080", "M3U8_AUTO_720", "M3U8_AUTO_480"]
     /// The longest an account without a membership is asked to wait before the copy plays (`adTime`).
     static let longestWait = 30
+    /// How long an account's membership is trusted before it's asked again.
+    static let membershipLifetime: TimeInterval = 3600
+    /// Upper bound on the redirects `send` follows itself, before URLSession's own -1007 would fire.
+    static let redirectLimit = 8
 
     private let session: URLSession
     private let account: @Sendable () -> String
@@ -26,6 +32,11 @@ actor BaiduFiles {
     /// The saved cookie the jar was built from; signing in again starts a new jar.
     private var signedIn = ""
     private var jar = CookieJar()
+    /// Whether the sign-in it was asked for is an SVIP, and when it was asked.
+    private var membership: (cookie: String, svip: Bool, asked: Date)?
+    /// The names of the cookies the last request carried and of those its answer set, for the diagnostic line of a
+    /// request Baidu answered as not signed in (#5520). Names only.
+    private var lastCookies: (sent: [String], set: [String]) = ([], [])
 
     init(session: URLSession? = nil, account: (@Sendable () -> String)? = nil,
          wait: (@Sendable (Int) async throws -> Void)? = nil) {
@@ -33,7 +44,10 @@ actor BaiduFiles {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.httpShouldSetCookies = false
             configuration.timeoutIntervalForRequest = 20
-            return URLSession(configuration: configuration)
+            // send() follows redirects itself: it has to fold each hop's Set-Cookie into the jar
+            // before the next request, and stop a /s/<code> <> /share/init loop before URLSession's
+            // own limit turns it into NSURLErrorHTTPTooManyRedirects (-1007).
+            return URLSession(configuration: configuration, delegate: BaiduNoRedirect(), delegateQueue: nil)
         }()
         self.account = account ?? { ((try? CloudDriveAccounts.load()) ?? CloudDriveAccounts()).baiduCookie ?? "" }
         self.wait = wait ?? { try await Task.sleep(for: .seconds($0)) }
@@ -71,8 +85,22 @@ actor BaiduFiles {
         return CloudFile(id: path, name: name, isFolder: folder, size: folder ? 0 : number(item["size"]) ?? 0, modified: modified)
     }
 
-    /// A video plays as the drive's HLS copy when it has one; otherwise, and for songs, the original file.
+    /// A video plays as the drive's HLS copy when it has one; otherwise, and for songs, the original file. An SVIP
+    /// account plays a video's original when the app can play it, and the copy only when the original can't be had.
     func stream(_ path: String, name: String) async throws -> URL {
+        if CloudFile.kind(of: name) == .video, CloudFile.playsOriginal(name), await isSVIP() {
+            do {
+                let source = try await original(path, name: name)
+                Diagnostics.shared.record(.info, "files", "baidu SVIP: playing the original")
+                return CloudStreams.register(source) { [self] in try? await original(path, name: name) }
+            } catch CloudFilesError.signInRequired(let drive) {
+                // The copy would ask with the same sign-in: say so rather than fail twice.
+                throw CloudFilesError.signInRequired(drive)
+            } catch {
+                Diagnostics.shared.record(.info, "files", "baidu SVIP original failed, trying the HLS copy: \(error.localizedDescription)")
+                return CloudStreams.registerPlaylist(try await playlist(path), headers: headers)
+            }
+        }
         if CloudFile.kind(of: name) == .video {
             do {
                 let copy = try await playlist(path)
@@ -93,6 +121,13 @@ actor BaiduFiles {
     /// when it's ready; an account without a membership is first asked to wait (errno 133, `adTime` seconds) and
     /// then asks again with the `adToken` it was given, as Baidu's own player does.
     func playlist(_ path: String) async throws -> URL {
+        do { return try await bestCopy(path) } catch CloudFilesError.signInRequired(let drive) {
+            guard startOver() else { throw CloudFilesError.signInRequired(drive) }
+            return try await bestCopy(path)
+        }
+    }
+
+    private func bestCopy(_ path: String) async throws -> URL {
         var token: String?
         var last: Error = TVError.unsupported(L10n.text("%@ hasn't prepared a version of this video that Apple devices can play.", name))
         for quality in Self.qualities {
@@ -108,7 +143,10 @@ actor BaiduFiles {
                 let answer = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
                 let code = Self.number(answer["errno"]) ?? -1
                 Diagnostics.shared.record(.info, "files", "baidu streaming \(quality) status=\(status) errno=\(code)")
-                if Self.signedOut(code) { throw CloudFilesError.signInRequired(name) }
+                if Self.signedOut(code) {
+                    Diagnostics.shared.record(.info, "files", "baidu streaming refused: cookies sent=\(lastCookies.sent.sorted().joined(separator: ",")) set=\(lastCookies.set.sorted().joined(separator: ","))")
+                    throw CloudFilesError.signInRequired(name)
+                }
                 // Asked to wait first; asked once per quality, so a token that never works doesn't loop.
                 if code == 133, let offered = answer["adToken"] as? String, !offered.isEmpty, token != offered {
                     token = offered
@@ -120,6 +158,22 @@ actor BaiduFiles {
             }
         }
         throw last
+    }
+
+    /// Whether the signed-in account is an SVIP (`/api/loginStatus`: `login_info.is_svip` 1, or `vip_type` 2 as Baidu's
+    /// open API names SVIP), asked once an hour per sign-in. An answer that can't be had counts as no: the copy plays,
+    /// as it always did.
+    func isSVIP() async -> Bool {
+        let saved = account().trimmingCharacters(in: .whitespacesAndNewlines)
+        if let membership, membership.cookie == saved, -membership.asked.timeIntervalSinceNow < Self.membershipLifetime {
+            return membership.svip
+        }
+        guard let answer = try? await json("/loginStatus", []) else { return false }
+        let info = answer["login_info"] as? [String: Any]
+        let svip = Self.number(info?["is_svip"]) == 1 || Self.number(info?["vip_type"]) == 2
+        membership = (saved, svip, Date())
+        Diagnostics.shared.record(.info, "files", "baidu membership svip=\(svip)")
+        return svip
     }
 
     /// The original file's download link, which Baidu hands to its own clients' User-Agent.
@@ -174,28 +228,77 @@ actor BaiduFiles {
     /// a few calls the drive's own pages make (`/share/verify`, `/share/list`, `/share/transfer`) with their
     /// own referrer and form bodies; unlike `fetch`, this returns the response so a share page's final URL
     /// (after its redirect to `/share/init`) can be read for the `surl`.
+    ///
+    /// Redirects are followed here rather than by URLSession: a share page's 302 sets the permission
+    /// cookies (BAIDUID/BDCLND) that the very next hop needs, so the jar must be updated *between*
+    /// hops and the next request rebuilt with it. Left to URLSession, those Set-Cookie headers are
+    /// never seen by the jar — the session has `httpShouldSetCookies = false` — and Baidu keeps
+    /// bouncing `/s/<code>` <> `/share/init` until the session gives up with -1007 (#2811 follow-up).
     private func send(_ url: URL, method: String = "GET", body: String? = nil,
                       referer: String? = nil, extraHeaders: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
         let saved = account().trimmingCharacters(in: .whitespacesAndNewlines)
         guard saved.contains("BDUSS") else { throw CloudFilesError.signInRequired(name) }
         if saved != signedIn { signedIn = saved; jar = CookieJar(saved) }
-        var request = URLRequest(url: url)
-        request.httpMethod = method
         var fields = headers
         if let referer = referer { fields["Referer"] = referer }
         for (key, value) in extraHeaders { fields[key] = value }
-        for (field, value) in fields { request.setValue(value, forHTTPHeaderField: field) }
-        if let body = body {
-            request.httpBody = body.data(using: .utf8)
-            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        // Build every hop from the current jar, so a cookie set by the previous hop is carried.
+        func build(_ target: URL, _ httpMethod: String, _ httpBody: String?, _ cookie: String) -> URLRequest {
+            var value = URLRequest(url: target)
+            value.httpMethod = httpMethod
+            for (field, header) in fields { value.setValue(field == "Cookie" ? cookie : header, forHTTPHeaderField: field) }
+            if let httpBody {
+                value.httpBody = httpBody.data(using: .utf8)
+                value.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            }
+            return value
         }
-        let (data, response) = try await session.data(for: request)
-        let http = response as? HTTPURLResponse ?? HTTPURLResponse(url: url, statusCode: 0, httpVersion: nil, headerFields: nil)!
-        jar.update(http)
-        return (data, http)
+
+        var request = build(url, method, body, jar.header)
+        var visited = Set([url.absoluteString])
+        for _ in 0..<Self.redirectLimit {
+            let sent = jar.cookieNames
+            let (data, response) = try await session.data(for: request)
+            let http = response as? HTTPURLResponse ?? HTTPURLResponse(url: url, statusCode: 0, httpVersion: nil, headerFields: nil)!
+            lastCookies = (sent, jar.update(http))
+            guard (300..<400).contains(http.statusCode),
+                  let location = http.value(forHTTPHeaderField: "Location"),
+                  let next = URL(string: location, relativeTo: http.url ?? request.url) else {
+                return (data, http)
+            }
+            // A hop back to a URL already visited is a loop, not a redirect worth following.
+            guard visited.insert(next.absoluteString).inserted else {
+                Diagnostics.shared.record(.warning, "files", "baidu redirect loop at \(next.absoluteString); stopped")
+                return (data, http)
+            }
+            // 302/303 turn a POST into a GET (the drive's verify/transfer pages do this).
+            let nextMethod = http.statusCode == 302 || http.statusCode == 303 ? "GET" : method
+            request = build(next, nextMethod, nextMethod == "GET" ? nil : body, jar.header)
+        }
+        Diagnostics.shared.record(.warning, "files", "baidu redirected more than \(Self.redirectLimit) times; stopped")
+        throw TVError.http(302)
     }
 
     private func json(_ path: String, _ query: [(String, String)], web: String = "1") async throws -> [String: Any] {
+        do { return try await answer(path, query, web: web) } catch CloudFilesError.signInRequired(let drive) {
+            guard startOver() else { throw CloudFilesError.signInRequired(drive) }
+            return try await answer(path, query, web: web)
+        }
+    }
+
+    /// Starts again from the saved sign-in, as relaunching the app does, when the cookies Baidu set during this run
+    /// are what it now turns down: after a few minutes in the background the drive answered "not signed in" (-6)
+    /// until the app was restarted (#3200). False when there was nothing but the saved sign-in to drop.
+    private func startOver() -> Bool {
+        let saved = CookieJar(signedIn)
+        guard !signedIn.isEmpty, saved.header != jar.header else { return false }
+        jar = saved
+        Diagnostics.shared.record(.info, "files", "baidu turned down this run's cookies; trying the saved sign-in")
+        return true
+    }
+
+    private func answer(_ path: String, _ query: [(String, String)], web: String) async throws -> [String: Any] {
         let (data, status) = try await fetch(address(path, query, web: web))
         let answer = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         let code = Self.number(answer["errno"]) ?? -1
@@ -446,5 +549,15 @@ struct BaiduShareLink {
     /// Letters, digits, `-` and `_`, as Baidu's share codes and extraction codes are.
     static func isToken(_ text: String) -> Bool {
         !text.isEmpty && text.count <= 64 && text.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }
+    }
+}
+
+/// Refuses the session's automatic redirect so `send` can follow each hop itself: it needs to fold
+/// the hop's Set-Cookie into the jar before building the next request with that jar.
+final class BaiduNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }

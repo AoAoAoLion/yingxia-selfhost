@@ -38,6 +38,33 @@ public enum MangaLibrary {
         public init(comic: MangaComic, added: Date = Date()) { self.comic = comic; self.added = added }
     }
 
+    /// One chapter of a comic kept to come back to (#3721).
+    public struct Bookmark: Codable, Hashable, Sendable, Identifiable {
+        public var comic: MangaComic
+        public var chapterID: String
+        public var chapterTitle: String
+        /// Where the chapter was in the list, for a source whose chapter IDs changed since.
+        public var chapterIndex: Int
+        public var added: Date
+        public var id: String { comic.identity + "\n" + chapterID }
+        public init(comic: MangaComic, chapterID: String, chapterTitle: String, chapterIndex: Int, added: Date = Date()) {
+            self.comic = comic; self.chapterID = chapterID; self.chapterTitle = chapterTitle; self.chapterIndex = chapterIndex; self.added = added
+        }
+    }
+
+    /// Adds `bookmark` first, or takes it away if its chapter was bookmarked. Says whether it is bookmarked now.
+    @discardableResult public static func toggle(_ bookmark: Bookmark, in bookmarks: inout [Bookmark]) -> Bool {
+        if bookmarks.contains(where: { $0.id == bookmark.id }) { bookmarks.removeAll { $0.id == bookmark.id }; return false }
+        bookmarks.insert(bookmark, at: 0)
+        return true
+    }
+
+    /// The comics with bookmarks, each once with its latest bookmark, the latest first: the Comics page's shelf.
+    public static func bookmarkedComics(_ bookmarks: [Bookmark]) -> [Bookmark] {
+        var seen = Set<String>()
+        return bookmarks.sorted { $0.added > $1.added }.filter { seen.insert($0.comic.identity).inserted }
+    }
+
     /// Chapters the viewer has finished, by comic: read to the end of a chapter, or marked by hand. The progress
     /// only keeps one position, so earlier chapters need a set of their own to show as read.
     public struct ReadChapters: Codable, Equatable, Sendable {
@@ -46,6 +73,16 @@ public enum MangaLibrary {
         public init() {}
         public func isRead(_ chapter: String, of comic: String) -> Bool { read[comic]?.contains(chapter) ?? false }
         public mutating func mark(_ chapter: String, of comic: String) { read[comic, default: []].insert(chapter) }
+        /// Mark as Read Up to Here (#3720): `chapter` and every chapter before it in `order` (reading order). Says
+        /// whether any mark was new.
+        @discardableResult public mutating func mark(upTo chapter: String, in order: [String], of comic: String) -> Bool {
+            guard let end = order.firstIndex(of: chapter) else { return false }
+            let marks = Set(order[...end].filter { !$0.isEmpty })
+            let before = read[comic] ?? []
+            guard !marks.isSubset(of: before) else { return false }
+            read[comic] = before.union(marks)
+            return true
+        }
         public mutating func unmark(_ chapter: String, of comic: String) {
             read[comic]?.remove(chapter)
             if read[comic]?.isEmpty == true { read[comic] = nil }
@@ -79,11 +116,11 @@ public actor MangaImages {
     private var thumbnailRequests: [String: (url: String, headers: [String: String])] = [:]
     private var thumbnailOrder: [String] = []
     private var thumbnailBytes = 0
-    private var writes = 0
-    private static var folder: URL { URL.cachesDirectory.appending(path: "com.tvbox.yingxia/MangaImages", directoryHint: .isDirectory) }
-    private static let limit: Int64 = 1_000_000_000
+    /// The reading cache: one file per image, named by its key's hash, indexed by size and last use (`MangaImageIndex`).
+    static var folder: URL { URL.cachesDirectory.appending(path: "com.tvbox.yingxia/MangaImages", directoryHint: .isDirectory) }
 
-    private static func file(_ key: String) -> URL { folder.appendingPathComponent(PluginChecksum.sha256(Data(key.utf8))) }
+    private static func name(_ key: String) -> String { PluginChecksum.sha256(Data(key.utf8)) }
+    private static func file(_ key: String) -> URL { folder.appendingPathComponent(name(key)) }
 
     /// Covers on a list: asks the source for their request headers in one call.
     public func prepareCovers(source: String, urls: [String]) async {
@@ -112,34 +149,65 @@ public actor MangaImages {
     }
 
     public func cached(source: String, url: String) -> Data? {
+        if let saved = Self.saved(source: source, url: url, kind: .cover, comic: nil, chapter: nil) { return saved }
         let request = MangaImageRequest(source: source, url: url, page: false, comic: nil, chapter: nil)
         return Self.cachedData(request)
     }
 
-    private static func cachedData(_ request: MangaImageRequest) -> Data? {
-        let path = Self.file(request.key)
-        guard let size = try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= request.maximumBytes else { return nil }
-        return try? Data(contentsOf: path)
+    /// A page of a chapter cached for reading offline (#3700), or a cached comic's cover: read from its file before the
+    /// reading cache or the source.
+    private static func saved(source: String, url: String, kind: Kind, comic: String?, chapter: String?) -> Data? {
+        let index = ComicDownloadIndex.shared
+        let file = kind == .page ? comic.flatMap { index.file(comic: MangaComic.identity(source: source, id: $0), chapter: chapter, url: url) }
+            : index.cover(source: source, url: url)
+        return file.flatMap { try? Data(contentsOf: $0) }
     }
 
-    public func data(source: String, url: String, kind: Kind, comic: String? = nil, chapter: String? = nil) async throws -> Data {
+    private static func cachedData(_ request: MangaImageRequest) -> Data? {
+        let name = Self.name(request.key), path = folder.appendingPathComponent(name)
+        guard let size = try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= request.maximumBytes,
+              let data = try? Data(contentsOf: path) else { return nil }
+        // Read again: the trim keeps it longer.
+        MangaImageIndex.shared.used(name, bytes: size)
+        return data
+    }
+
+    /// `keeps` false: not written to the reading cache (a page fetched to be cached for offline reading is kept there).
+    public func data(source: String, url: String, kind: Kind, comic: String? = nil, chapter: String? = nil, keeps: Bool = true) async throws -> Data {
         try Task.checkCancellation()
+        if let saved = Self.saved(source: source, url: url, kind: kind, comic: comic, chapter: chapter) { return saved }
         let request = MangaImageRequest(source: source, url: url, page: kind == .page, comic: comic, chapter: chapter)
+        // A comic of Cloud Files reads its pages from the archive or folder, and keeps them here unless they are on
+        // this device already.
+        if ComicFiles.handles(source), ComicFiles.isLocal(url) {
+            return try await work.data(key: request.key, page: request.page) { try await ComicFiles.data(url) }
+        }
         if let cached = Self.cachedData(request) { try Task.checkCancellation(); return cached }
         let thumbnail = kind == .cover ? thumbnailRequests[source + "\n" + url] : nil
-        let data = try await work.data(key: request.key, page: request.page) {
+        do {
+            return try await fetch(request, source: source, url: url, kind: kind, comic: comic, chapter: chapter, keeps: keeps, thumbnail: thumbnail)
+        } catch {
+            // A page that didn't come is in the diagnostic log, by host and status (#5308).
+            if kind == .page { MangaImageFailures.shared.fetchFailed(source: source, url: url, error: error) }
+            throw error
+        }
+    }
+
+    private func fetch(_ request: MangaImageRequest, source: String, url: String, kind: Kind, comic: String?, chapter: String?, keeps: Bool,
+                       thumbnail: (url: String, headers: [String: String])?) async throws -> Data {
+        try await work.data(key: request.key, page: request.page) {
             let file = Self.file(request.key)
             if let data = Self.cachedData(request) { return data }
-            let data = try await Self.download(source: source, url: url, kind: kind, comic: comic, chapter: chapter,
-                                               thumbnail: thumbnail, maximumBytes: request.maximumBytes)
+            let data = ComicFiles.handles(source) ? try await ComicFiles.data(url)
+                : try await Self.download(source: source, url: url, kind: kind, comic: comic, chapter: chapter,
+                                          thumbnail: thumbnail, maximumBytes: request.maximumBytes)
             try Task.checkCancellation()
-            try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
-            try? data.write(to: file, options: .atomic)
+            if keeps {
+                try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+                if (try? data.write(to: file, options: .atomic)) != nil { MangaImageIndex.shared.stored(Self.name(request.key), bytes: data.count) }
+            }
             return data
         }
-        writes += 1
-        if writes % 80 == 0 { Task.detached(priority: .background) { Self.trim() } }
-        return data
     }
 
     private static func download(source: String, url: String, kind: Kind, comic: String?, chapter: String?,
@@ -176,7 +244,7 @@ public actor MangaImages {
         guard data.count <= maximumBytes else { throw URLError(.dataLengthExceedsMaximum) }
         try Task.checkCancellation()
         guard CGImageSourceCreateWithData(data as CFData, nil).map({ CGImageSourceGetCount($0) > 0 }) == true else {
-            throw TVError.unsupported(L10n.text("The source sent something that is not an image."))
+            throw MangaNotAnImage()
         }
         return data
     }
@@ -193,24 +261,11 @@ public actor MangaImages {
         return CGImageDestinationFinalize(destination) ? data as Data : nil
     }
 
-    /// Oldest files first until the cache is under its limit.
-    nonisolated static func trim() {
-        let manager = FileManager.default
-        guard let files = try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey]) else { return }
-        var entries = files.compactMap { file -> (URL, Int64, Date)? in
-            guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
-            return (file, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast)
-        }
-        var total = entries.reduce(0) { $0 + $1.1 }
-        guard total > limit else { return }
-        entries.sort { $0.2 < $1.2 }
-        for entry in entries where total > limit * 8 / 10 {
-            try? manager.removeItem(at: entry.0)
-            total -= entry.1
-        }
-    }
+    /// Least recently read files first until the cache is under its limit (`MangaImageIndex`).
+    nonisolated static func trim() { MangaImageIndex.shared.trim() }
 
-    public nonisolated static func clearCache() { try? FileManager.default.removeItem(at: folder) }
+    /// Every file of the reading cache, and its index (Clear local cache, #4985).
+    public nonisolated static func clearCache() { MangaImageIndex.shared.clear() }
     public nonisolated static func cacheSize() -> Int64 {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         return files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }

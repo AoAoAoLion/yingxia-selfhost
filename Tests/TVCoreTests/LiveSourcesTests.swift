@@ -78,3 +78,55 @@ private let huya = LiveSource(name: "Huya", url: URL(string: "huya://rooms")!)
     // Names that would leave the folder are not written.
     #expect(!ImportedFiles.adopt(["../x.m3u": "x", ".hidden": "x", "": "x"]))
 }
+
+/// A config picked with its supporting script (#2902): only the config is a subscription, but the
+/// script it names syncs with it, or the config arrives on another device without it (#4651).
+@Test @MainActor func aConfigsSupportingScriptSyncsWithIt() throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let tag = UUID().uuidString.prefix(8)
+    let script = folder.appending(path: "spider-\(tag).js"), stray = folder.appending(path: "stray-\(tag).js")
+    let config = folder.appending(path: "config-\(tag).json")
+    try Data("export default {}".utf8).write(to: script)
+    try Data("export default {}".utf8).write(to: stray)
+    try Data("{\"sites\":[{\"key\":\"a\",\"api\":\"./spider-\(tag).js\"}]}".utf8).write(to: config)
+    let addresses = try [config, script, stray].map { try ImportedFiles.add($0).absoluteString }
+    defer { addresses.forEach(ImportedFiles.remove) }
+    // Only the config is a subscription; its script rides along, an unnamed one does not.
+    let texts = ImportedFiles.syncedTexts(for: [addresses[0]])
+    #expect(texts[config.lastPathComponent] != nil)
+    #expect(texts[script.lastPathComponent] == "export default {}")
+    #expect(texts[stray.lastPathComponent] == nil)
+}
+
+/// The name search behind it is a plain byte search, Chinese names and all (13a901daef53).
+@Test func importedFileNamesAreFoundInConfigBytes() {
+    let config = Array("{\"sites\":[{\"api\":\"./影视-1.js\"},{\"api\":\"./a.py\"}]}".utf8)
+    #expect(ImportedFiles.mentions(config, "影视-1.js"))
+    #expect(ImportedFiles.mentions(config, "a.py"))
+    #expect(!ImportedFiles.mentions(config, "影视-2.js"))
+    #expect(!ImportedFiles.mentions(config, ""))
+    #expect(!ImportedFiles.mentions([], "a.py"))
+    #expect(!ImportedFiles.mentions(Array("a.p".utf8), "a.py"))
+}
+
+/// Play Last Channel (#3985): the channel is kept with its playlist and found again in the playlist as loaded later.
+@Test func lastLiveChannelIsKeptAndFoundAgain() throws {
+    let suite = "last.live." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    #expect(LastLiveChannel.load(from: defaults) == nil)
+    let one = Channel(name: "CCTV1", group: "央视频道", url: URL(string: "https://a.example/1.m3u8")!)
+    let news = playlist("News", "https://one.example/tv.m3u")
+    LastLiveChannel(source: news.id, channel: one).save(to: defaults)
+    let kept = try #require(LastLiveChannel.load(from: defaults))
+    #expect(kept.source == news.id && kept.channel == one)
+    // The same address; else the same name in its group, as a playlist that signs its addresses anew lists it.
+    let renewed = Channel(name: "CCTV1", group: "央视频道", url: URL(string: "https://a.example/1.m3u8?t=2")!)
+    let other = Channel(name: "CCTV1", group: "体育", url: URL(string: "https://b.example/1.m3u8")!)
+    #expect(kept.match(in: [other, one]) == one)
+    #expect(kept.match(in: [other, renewed]) == renewed)
+    #expect(kept.match(in: [other]) == other)
+    #expect(kept.match(in: [Channel(name: "CCTV2", url: URL(string: "https://a.example/2.m3u8")!)]) == nil)
+}

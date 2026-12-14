@@ -3,11 +3,24 @@ import AVKit
 import TVCore
 #if os(macOS)
 import IOKit.pwr_mgt
+import CoreAudio
 #endif
 
 @MainActor @Observable final class PlaybackSession: SkipTimesEditing {
     /// A queue, so the next episode can wait behind this one and play straight on.
     let player: AVQueuePlayer
+    /// The mpv engine while it plays the episode instead of `player` (`MPVPlayback`): a file the repackager would
+    /// otherwise convert from HDR to SDR. Play, pause, seeks, speed and volume go to it; `player` stays empty.
+    private(set) var mpv: MPVPlayback?
+    #if os(tvOS)
+    /// AVKit's player drives mpv through a stand-in item on Apple TV (`MPVStandInSync`).
+    @ObservationIgnored private var mpvStandIn: MPVStandInSync?
+    #endif
+    @ObservationIgnored private var mpvSoundObservations: [NSKeyValueObservation] = []
+    /// mpv failed on this episode: it plays converted, through AVPlayer, as before.
+    @ObservationIgnored private var mpvFailed = false
+    /// mpv plays this file only because Player Engine is set to mpv: AVPlayer would show it as it is.
+    @ObservationIgnored private var mpvByChoice = false
     /// The video player's volume, remembered across launches. Every change goes through the KVO observer below:
     /// AVKit's own slider, the Mac wheel and arrow keys, and the Sleep Timer's fade (which restores its starting level).
     private static func storedVolume() -> Float {
@@ -23,6 +36,16 @@ import IOKit.pwr_mgt
         "-"
         #else
         AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
+        #endif
+    }
+    /// The session's mode and the system volume, for the same reports (#5314, #5768): every video and every song logs
+    /// them as it starts, so one report shows what each played with.
+    nonisolated static func audioLevels() -> String {
+        #if os(macOS)
+        ""
+        #else
+        let session = AVAudioSession.sharedInstance()
+        return " mode=\(session.mode.rawValue) output=\(String(format: "%.2f", session.outputVolume))"
         #endif
     }
     #if !os(macOS)
@@ -52,6 +75,8 @@ import IOKit.pwr_mgt
     #if os(macOS)
     /// Keeps the Mac from dimming, starting the screen saver and locking while a video plays (#565).
     private let displayAwake = DisplayAwake()
+    /// Pauses when the headphones come out (#3053). iOS does this on its own; macOS needs the CoreAudio watch below.
+    private let headphoneUnplugPause = HeadphoneUnplugPause()
     #endif
     private let sleepFade = PlaybackSleepFade()
     private var sleepFadeRevision: UUID?
@@ -116,13 +141,26 @@ import IOKit.pwr_mgt
         case waiting
         /// The video has no TMDB title (yet), so there is nothing to ask the services.
         case unmatched
+        /// The title is known, but its season or episode cannot be mapped safely.
+        case unmappedEpisode
         case looking
         /// What the services had: no skips when none had times for this episode.
         case found(PlaybackSkipLookup.Snapshot)
     }
     private(set) var onlineSkipStatus = OnlineSkipStatus.off
+    /// The source title and cache key used by this episode, also for correcting a missing match in the skip sheet.
+    var onlineSkipMatch: (key: String, title: String)? {
+        guard let channel = skipChannel, let key = skipMatchKey?(channel) else { return nil }
+        return (key, channel.historyContext?.videoName ?? channel.name)
+    }
+
     /// Looks the playing episode up now, not at its next time sample: the sheet holds samples back while it is open.
+    /// A missing identity is read again after the viewer corrects it, including a kept "not found" answer (#4416).
     func lookUpSkipsOnlineNow() {
+        if onlineSkipStatus == .unmatched || onlineSkipStatus == .unmappedEpisode {
+            skipLookup?.cancel(); skipLookup = nil; skipLookupRevision = UUID()
+            skipLookupStarted = false; remoteSkips = []
+        }
         skipLookupNotBefore = .distantPast
         loadRemoteSkipsIfNeeded(duration: duration)
     }
@@ -134,12 +172,28 @@ import IOKit.pwr_mgt
     }
     private(set) var skipNotice: SkipNotice?
     private var introNoticeUntil: Date?
+    /// The series whose intro skip has already been announced. Episodes of one title share a scope, so a
+    /// run of episodes says "skipped" once instead of on every change (#2977). Cleared when the viewer
+    /// undoes a skip, so the undo stays available for that episode too.
+    private var introNoticeScope: String?
     /// How long the intro's notice stays.
     private static let introNoticeLength: TimeInterval = 6
     /// The episode's chapters (Bilibili's 分段章节), for the player's Chapters menu and Apple TV's chapter markers.
     private(set) var chapters: [PlaybackChapter] = []
     /// The Bilibili part playing, whose progress goes back to the signed-in account.
     private var bilibiliPart: BilibiliAPI.Part?
+    /// Trakt (#2957): where the playing video is on TMDB (nil for a live stream or a video with no match key), and the
+    /// scrobbles its plays, pauses and stop have sent. Only the main profile checks in (`scrobblesToTrakt`), as only its
+    /// library syncs.
+    @ObservationIgnored private var traktPlayback: TraktPlayback?
+    @ObservationIgnored private var traktSession = TraktScrobbleSession()
+    @ObservationIgnored var scrobblesToTrakt = false
+    /// The same TMDB match for the title's audience (App/WatchAudience.swift), whether or not Trakt is signed in; main
+    /// profile only, like Trakt.
+    @ObservationIgnored private var audiencePlayback: TraktPlayback?
+    /// The Emby, Jellyfin or Plex item playing (#3658), which hears how far playback got, and the reports sent so far.
+    @ObservationIgnored private var serverItem: MediaServerItem?
+    @ObservationIgnored private var serverSession = MediaServerReportSession()
 
     /// Skips the source's credits playing now: to their end, or for ending credits that run out the video, to the end.
     func skipSourceSegment() {
@@ -156,6 +210,7 @@ import IOKit.pwr_mgt
     func undoIntroSkip() {
         guard case .introSkipped(let from) = skipNotice else { return }
         skipNotice = nil; introNoticeUntil = nil
+        introNoticeScope = nil
         Diagnostics.shared.record(.info, "player", "skip intro undone")
         jump(to: from)
     }
@@ -168,6 +223,10 @@ import IOKit.pwr_mgt
     }
 
     private func showIntroSkipped(from time: Double) {
+        // Say "skipped" once per title, not on every episode of a run (#2977). The next episode's
+        // Undo stays reachable for the one episode that was announced; later ones skip quietly.
+        if let scope = skipScope, scope == introNoticeScope { return }
+        introNoticeScope = skipScope
         skipNotice = .introSkipped(from: time)
         introNoticeUntil = Date().addingTimeInterval(Self.introNoticeLength)
     }
@@ -186,6 +245,7 @@ import IOKit.pwr_mgt
     /// Plays from `seconds`, as a chapter in the Chapters menu does.
     func jump(to seconds: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
+        if let mpv { return mpv.seek(to: seconds) }
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
@@ -243,7 +303,7 @@ import IOKit.pwr_mgt
             guard !Task.isCancelled else { return }
             guard let media = PlaybackSkipLookup.Media(match: match, details: details, episodeName: episodeName, duration: duration) else {
                 // A title without a season and episode the services can name.
-                if let self, self.skipLookupRevision == revision { self.onlineSkipStatus = .unmatched }
+                if let self, self.skipLookupRevision == revision { self.onlineSkipStatus = .unmappedEpisode }
                 return
             }
             for await snapshot in PlaybackSkipLookup.lookup(media) {
@@ -350,7 +410,7 @@ import IOKit.pwr_mgt
         }
     }
 
-    var error: String? { didSet { if error != nil { countPlay(.failed) } } }
+    var error: String? { didSet { if error != nil { countPlay(.failed); releaseSound() } } }
     /// Technical details behind the latest failure (host, HTTP status, domain/code chain) for Show details (#2560).
     private(set) var errorDetails: String?
     /// This play on its way to the first frame, counted for the play success rate (`PlayAttempt`).
@@ -396,12 +456,38 @@ import IOKit.pwr_mgt
     private func showPicture(delay: TimeInterval, frame: Bool = false) {
         guard !showsPicture else { return }
         showsPicture = true
+        releaseSound()
         countPlay(.started)
         // How long the viewer waited, and from where it plays: a slow resume shows up in a report (#1455). Whether a frame
         // was there tells a picture from sound over a black screen (#2737).
         let seconds = player.currentTime().seconds
         let waited = max(0, Date().timeIntervalSince(openedAt) - delay)
         Diagnostics.shared.record(.info, "player", "picture after=\(String(format: "%.2f", waited))s at=\(seconds.isFinite ? Int(seconds) : -1)s frame=\(frame)")
+    }
+    /// The sound is held back while a playlist plays with no picture yet (#3582): one whose picture this device can't
+    /// draw plays its sound alone for the seconds `checkSegmentedPicture` takes to tell, and it was heard over the
+    /// waiting screen before the repackaged video came. The player is muted for that while, and `muted` keeps
+    /// showing the viewer's own choice; the sound comes back with the picture, an error, or the viewer's unmute.
+    @ObservationIgnored private var soundHeld = false
+    /// The item whose stream lists a picture, or may list one (`HLSPicture.listed` couldn't tell):
+    /// only its sound is held. Radio — a stream known to list none — never is.
+    @ObservationIgnored private var listsPicture: ObjectIdentifier?
+    /// Whether the item playing now lists a picture, in its tracks or in its stream.
+    private var itemListsPicture: Bool {
+        guard let item = player.currentItem else { return false }
+        return listsPicture == ObjectIdentifier(item) || item.tracks.contains { $0.assetTrack?.mediaType == .video }
+    }
+    private func holdSound() {
+        guard !soundHeld, !showsPicture, !player.isMuted else { return }
+        soundHeld = true
+        player.isMuted = true
+        Diagnostics.shared.record(.info, "player", "sound held until the picture shows")
+    }
+    private func releaseSound() {
+        guard soundHeld else { return }
+        soundHeld = false
+        player.isMuted = false
+        Diagnostics.shared.record(.info, "player", "sound back muted=\(player.isMuted)")
     }
     /// Reveals an audio-only stream once checks confirm there is no video picture waiting to be repackaged.
     private func revealAudioIfPlaying() {
@@ -464,16 +550,29 @@ import IOKit.pwr_mgt
     private var switchNotice: String?
     /// Qualities the stream can switch between (Bilibili), and the one chosen; nil is automatic.
     private(set) var qualities: [StreamQuality] = []
+    /// The quality label the viewer last picked in the player (#3274), remembered across playbacks so a
+    /// resume from Continue Watching — and any new playback — starts at the same label when the stream
+    /// offers it. Matched by label, not id: ids are source-specific, labels are heights ("1080P", "4K").
+    /// Picking Auto clears it. A label that matches nothing is simply not applied.
+    private enum PreferredQuality {
+        static let key = "preferredQualityLabel"
+        static var label: String? {
+            get { UserDefaults.standard.string(forKey: key) }
+            set { UserDefaults.standard.set(newValue, forKey: key) }
+        }
+    }
     /// A live channel's lines (#679), the one playing, and those tried since the channel or the line was chosen. Empty
     /// for a channel of one address.
     private(set) var lines: [Channel] = []
     private(set) var line = 0
     private var triedLines: Set<Int> = []
-    /// When the line playing became ready. One that isn't ready after `lineWait` gives way to the next, as one that
-    /// fails does: a dead IPTV address can keep AVPlayer waiting a minute before it says so.
+    /// Lines given up on only for loading too slowly (`LineWait`): once every other line has failed, one gets another turn.
+    private var slowLines: Set<Int> = []
+    /// When the line playing became ready. Until then it is watched once a second (`LineWait`): one nothing comes from
+    /// gives way to the next after 15 s, as one that fails does at once (a dead IPTV address can keep AVPlayer waiting a
+    /// minute before it says so); one whose video comes in as fast as it plays keeps its turn, for up to a minute.
     private var lineReadyAt: ContinuousClock.Instant?
     private var lineWatch: Task<Void, Never>?
-    static let lineWait: Duration = .seconds(15)
     /// The sound tracks of a file that groups none of them (`UngroupedAudio`), for the player's Audio choice, and the
     /// one playing. Empty when AVFoundation offers the choice itself, or there is none.
     private(set) var audioChoices: [UngroupedAudio.Choice] = []
@@ -484,13 +583,107 @@ import IOKit.pwr_mgt
     var hasOwnSubtitles: Bool { mediaTracks.legible?.options.isEmpty == false }
     /// A live stream: played at the live edge, without scrubbing.
     private(set) var isLive = false
-    /// The item is ready and has a finite duration, so there is a timeline to scrub. A live stream that
-    /// isn't a platform room (an IPTV channel, say) only shows itself here, as an indefinite duration.
+    /// The ready item has a positive, finite duration for the seek controls.
     private(set) var hasTimeline = false
+    /// The programme's scheduled duration, shown as progress while its media duration is unavailable.
+    private(set) var replayProgressDuration: Double?
+    private(set) var canSeekReplay = false
+    @ObservationIgnored private var replayCanReopen = false
+    @ObservationIgnored private var replayOffset = 0.0
+    @ObservationIgnored private var replaySeek: Task<Void, Never>?
+    private var replaySeekTarget: Double?
+    @ObservationIgnored private var replaySeekID: UUID?
+    @ObservationIgnored private var replayReopenPaused = false
+    @ObservationIgnored private var replayTimeOrigin: Double?
+    @ObservationIgnored private var timelineObservation: NSKeyValueObservation?
+
+    var replayElapsed: Double {
+        if let replaySeekTarget { return replaySeekTarget }
+        guard let origin = replayTimeOrigin, let seconds = item?.currentTime().seconds, seconds.isFinite else { return replayOffset }
+        return replayOffset + max(0, seconds - origin)
+    }
+
+    func seekReplay(to seconds: Double) {
+        guard canSeekReplay, let duration = replayProgressDuration, let channel = playing,
+              let item, player.currentItem === item, seconds.isFinite else { return }
+        let target = min(max(0, seconds), max(0, duration - 0.1))
+        let active = generation
+        replaySeek?.cancel()
+        let requestID = UUID()
+        replaySeekID = requestID
+        replaySeekTarget = target
+        replaySeek = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.replaySeekID == requestID { self.replaySeekTarget = nil; self.replaySeekID = nil }
+            }
+            // Reopenable catch-up URLs address the entire programme; a short sliding HLS seekable range does not.
+            if !self.replayCanReopen, let origin = self.replayTimeOrigin {
+                let seconds = origin + target - self.replayOffset
+                let ranges = item.seekableTimeRanges.lazy.map(\.timeRangeValue)
+                let position = ranges.compactMap { range -> Double? in
+                    let start = range.start.seconds, end = range.end.seconds
+                    guard start.isFinite, end.isFinite, end > start else { return nil }
+                    if seconds >= start, seconds < end { return seconds }
+                    guard !self.replayCanReopen else { return nil }
+                    return min(max(start, seconds), max(start, end - 0.1))
+                }.min { abs($0 - seconds) < abs($1 - seconds) }
+                if let position, await self.player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                                                       toleranceBefore: .zero, toleranceAfter: .zero) { return }
+            }
+            guard self.generation == active, self.player.currentItem === item, self.timelineObservation != nil, !Task.isCancelled else { return }
+            let offset = min(target.rounded(.down), max(0, duration.rounded(.up) - 1))
+            // The same URL must also be reopened when returning to the beginning of the original interval.
+            guard let reopened = ProgramCatchup.seek(channel, to: offset) else { return }
+            let paused = self.player.timeControlStatus == .paused
+            self.detachItem(); self.observation = nil; self.timeObservation = nil
+            self.player.pause(); self.player.removeAllItems(); self.item = nil
+            // Close the old upstream before opening the next interval. In particular, a 4K TS adapter
+            // keeps reading even after its player item is detached, until its remux session is stopped.
+            self.stopRescue(); self.rescueAttempt = PlaybackRescue.Attempt()
+            if let previous = self.automatic { Remux.stop(previous); CloudStreams.stop(previous) }
+            self.automatic = nil
+            let previousProxy = self.proxy
+            self.proxy = nil; self.proxyOrigin = nil; self.canRetryDirectHLS = false
+            self.replayReopenPaused = paused
+            self.recoveryPause.noteReconnect(currentlyPaused: paused, fromFailure: false, at: ProcessInfo.processInfo.systemUptime)
+            self.replayOffset = offset
+            self.loading = true; self.showsPicture = false; self.pictureReadiness.reset(); self.openedAt = .now
+            self.lineReadyAt = nil; self.repackagedForPicture = false
+            if let previousProxy { await previousProxy.stop() }
+            guard self.generation == active, self.replaySeekID == requestID, !Task.isCancelled else { return }
+            let prepared: Prepared
+            do {
+                prepared = try await self.prepare(reopened)
+            } catch {
+                guard self.generation == active, self.replaySeekID == requestID, !Task.isCancelled else { return }
+                Diagnostics.shared.failure("player", "replay seek preparation", error)
+                self.loading = false
+                self.error = error.localizedDescription
+                return
+            }
+            guard self.generation == active, self.replaySeekID == requestID, !Task.isCancelled else {
+                return Self.stopAdapter(prepared)
+            }
+            if prepared.matroska {
+                Self.stopAdapter(prepared)
+                self.loading = false
+                self.error = L10n.text("Playback was interrupted.")
+                return
+            }
+            self.rangeRetried = false; self.rung = nil; self.rungTried = false; self.rescues = 0; self.pictureLookedAt = false
+            self.loopbackRecovered = nil; self.dropRecovery = PlaybackDropRecovery(); self.reopenedAfterDrop = false
+            self.adoptHLSAdapter(prepared, channel: reopened, generation: active)
+            self.playing = reopened; self.automatic = prepared.url
+            self.externalSubtitles.playing(prepared.url)
+            self.configure(reopened, url: prepared.url, generation: active)
+        }
+    }
     /// Mirrors the player, for play, mute and volume controls drawn outside AVKit's controls.
     private(set) var paused = false
     private(set) var muted = false
     private(set) var volume: Float = 1
+    @ObservationIgnored private var volumeSave: Task<Void, Never>?
     private(set) var quality: Int?
     private var playing: Channel?
     /// What plays now, its live room or plugin address already resolved: what a TV is sent (#749).
@@ -505,6 +698,10 @@ import IOKit.pwr_mgt
     @ObservationIgnored private var relayAddress: (url: URL, address: URL)?
     @ObservationIgnored private var relayedForAirPlay: URL?
     @ObservationIgnored private var airPlayRelay: Task<Void, Never>?
+    @ObservationIgnored private var airPlayRestore: Task<Void, Never>?
+    @ObservationIgnored private var airPlayRestoreID: UUID?
+    @ObservationIgnored private var wasOnAirPlay = false
+    @ObservationIgnored private var restoreAfterAirPlay = false
     @ObservationIgnored private var routeObserver: NSObjectProtocol?
     @ObservationIgnored private var externalObservation: NSKeyValueObservation?
     @ObservationIgnored private var loggedRoute: String?
@@ -521,8 +718,15 @@ import IOKit.pwr_mgt
     private var rangeRetried = false
     /// How often a link AVPlayer refused to open was looked at again (`retryUnopened`).
     private var rescues = 0
+    /// The episode's link was read for a VP9 picture to convert (`retryConvertingPicture`).
+    private var pictureLookedAt = false
     /// An episode resolved again by its source, for a fresh link when the one playing expires; set for catalog episodes.
     var renewLink: (@MainActor (Channel) async -> Channel?)?
+    /// Starts the episode's plugin afresh, for one whose own local playback server stays dead (`recoverLoopback`).
+    var restartPlugin: (@MainActor (Channel) async -> Bool)?
+    /// When a plugin was last started afresh for its dead local server. Kept across lines: every line of such a source
+    /// names the same server.
+    private var pluginRestarted: ContinuousClock.Instant?
     /// Fresh links for the episodes playing and queued (`LinkRenewal`), by address.
     private var linkRenewals: [URL: LinkRenewal] = [:]
     /// Whether the episode's link was read by this device after AVPlayer gave up on it, and how (`rescueLink`).
@@ -532,8 +736,12 @@ import IOKit.pwr_mgt
     /// How often the episode opened again after its connection dropped (`resumeAfterDrop`), and whether it did yet.
     private var dropRecovery = PlaybackDropRecovery()
     private var reopenedAfterDrop = false
+    /// When the episode last asked its source for a fresh link after the server refused the one playing (`renewRefusedLink`).
+    private var refusalRenewedAt: ContinuousClock.Instant?
     /// How long a drive file has waited with no bytes coming (`reopenIfSilent`, #2109).
     @ObservationIgnored private var silentStall = SilentStall()
+    /// How long the player has waited at one position while the video kept coming in (`leaveIfStuck`, #4716).
+    @ObservationIgnored private var stuckPlayback = StuckPlayback()
     /// Remembers whether playback was already paused when a reconnect started, so it stays paused (#1641).
     private var recoveryPause = PlaybackRecoveryPause()
     /// Whether AVPlayer shows the picture of the file it just opened is being checked; the saved position waits.
@@ -555,11 +763,23 @@ import IOKit.pwr_mgt
         /// The latest failure while loading media: an HTTP status, or a network error description.
         var failure: String?
         var httpStatus: Int?
+        /// Before the first frame, seconds of video in ahead of the play position (`OpeningStart`): AVPlayer counts
+        /// a segment's bytes only once all of it is in, so a slow first segment shows here first.
+        var loaded: TimeInterval = 0
     }
     private(set) var transfer = Transfer()
+    /// How fast the opening video comes in, and whether this item was asked for the short buffer it then starts on.
+    @ObservationIgnored private var openingStart = OpeningStart()
+    @ObservationIgnored private var openingBuffer = false
     /// What the player did for this episode so far, newest last: the wait's small print.
     private(set) var steps: [String] = []
     /// Adds a step to the wait's small print; once the picture shows there is no wait to tell about.
+    /// The step while a file AVPlayer can't open (MKV and the like) is read: mpv may play it as it is, and only for
+    /// AVPlayer is it repackaged (`attach`).
+    private static var openingNote: String {
+        L10n.text(MPVPlayback.enabled ? "Reading the video" : "Repackaging the video for this device")
+    }
+
     private func note(_ step: String) {
         guard loading || !showsPicture, steps.last != step else { return }
         steps.append(step)
@@ -582,15 +802,30 @@ import IOKit.pwr_mgt
 
     func togglePlayback() {
         cancelSleepFade()
+        if let mpv {
+            mpv.toggle()
+            paused = mpv.paused
+            return
+        }
         if player.timeControlStatus == .paused {
             if let item = player.currentItem, item.duration.seconds.isFinite,
                player.currentTime().seconds >= item.duration.seconds - 0.1 {
                 // Stopped at the end by the Sleep Timer with the next episode queued: Play goes on to it.
                 if upcoming != nil, player.items().count > 1 { player.advanceToNextItem() } else { player.seek(to: .zero) }
             }
+            replayReopenPaused = false
             recoveryPause.clear()
             #if !os(macOS)
-            try? AVAudioSession.sharedInstance().setActive(true)
+            // A muted preview may have left the session mixing (`MutedPreviewAudio`) while this player was paused.
+            let session = AVAudioSession.sharedInstance()
+            if session.category != .playback {
+                try? session.setCategory(.playback, mode: .moviePlayback)
+            }
+            try? session.setActive(true)
+            // Reports of video far louder than music on iPad + wired EarPods (#5314, #5768): record what
+            // the system actually applied, for logs the viewer sends from Settings.
+            Diagnostics.shared.record(.info, "player",
+                "audio start category=\(session.category.rawValue) mode=\(session.mode.rawValue) output=\(session.outputVolume) player=\(player.volume) route=\(Self.audioRoute())")
             #endif
             player.play()
         } else { player.pause() }
@@ -599,6 +834,11 @@ import IOKit.pwr_mgt
     }
 
     func skip(_ seconds: Double) {
+        if let mpv { return mpv.skip(by: seconds) }
+        if canSeekReplay {
+            seekReplay(to: replayElapsed + seconds)
+            return
+        }
         guard let item = player.currentItem, item.status == .readyToPlay else { return }
         let current = player.currentTime().seconds
         guard current.isFinite else { return }
@@ -638,6 +878,12 @@ import IOKit.pwr_mgt
     func choose(quality: Int?) {
         guard let channel = playing, quality != self.quality,
               let url = quality.flatMap({ id in qualities.first { $0.id == id }?.url }) ?? automatic else { return }
+        // Remember the pick (#3274): its label, or clear the preference when Auto is picked.
+        if let quality, let label = qualities.first(where: { $0.id == quality })?.label {
+            PreferredQuality.label = label
+        } else if quality == nil {
+            PreferredQuality.label = nil
+        }
         if LiveCatalog.isRoom(url) {
             // A live quality is another stream address, fetched now; live has no position to keep.
             let active = generation
@@ -659,13 +905,24 @@ import IOKit.pwr_mgt
         if paused { player.pause() }
     }
 
+    /// Start at the quality the viewer last picked (#3274), when this stream offers that label.
+    /// Safe to call right after `qualities` is populated: `choose` detaches and reconfigures but
+    /// leaves `pendingResume` alone, so the resume seek still lands when the new item is ready.
+    private func applyRememberedQuality() {
+        guard quality == nil, let label = PreferredQuality.label,
+              let match = qualities.first(where: { $0.label == label }) else { return }
+        choose(quality: match.id)
+    }
+
     /// Stops listening to the current item, before another replaces it in the same playback.
     private func detachItem() {
+        releaseSound()
         cancelSleepFade()
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let failureObserver { NotificationCenter.default.removeObserver(failureObserver) }
         endObserver = nil; failureObserver = nil
         tracksObservation = nil; observedAudioTracks = []
+        clearTimeline()
         checkingSegmentsActive = false; repackagingSegments = false
         sampler?.cancel(); sampler = nil
     }
@@ -685,6 +942,32 @@ import IOKit.pwr_mgt
         let active = generation
         Diagnostics.shared.record(.warning, "player", "live retry room=\(room.url.absoluteString) played=\(played.map { "\(Int($0.components.seconds))s" } ?? "-")")
         note(L10n.text("The connection dropped. Reconnecting"))
+        Task {
+            do {
+                let resolved = try await LiveCatalog.resolve(room)
+                guard self.generation == active else { return }
+                self.liveRetrying = false
+                self.configure(resolved.channel, url: resolved.channel.url, generation: active)
+            } catch {
+                guard self.generation == active else { return }
+                self.liveRetrying = false
+                self.error = error.localizedDescription; self.loading = false
+            }
+        }
+        return true
+    }
+
+    /// The viewer asked for a fresh live address themselves (#3268): the same path a dropped room takes
+    /// (`retryLive`), but on demand and without waiting for a failure to report itself. False when nothing
+    /// live is playing to refresh, or one is already being fetched.
+    @discardableResult
+    func refreshLive() -> Bool {
+        guard !liveRetrying, let room = liveRoom else { return false }
+        liveRetrying = true; loading = true; retrying(via: "live")
+        detachItem(); observation = nil
+        let active = generation
+        Diagnostics.shared.record(.warning, "player", "live refresh room=\(room.url.absoluteString)")
+        note(L10n.text("Asking the platform for a fresh live address"))
         Task {
             do {
                 let resolved = try await LiveCatalog.resolve(room)
@@ -721,17 +1004,26 @@ import IOKit.pwr_mgt
     /// `gatewayOnly`: only the plugin-again rung, asked first in the failure chain (cheapest; nothing else matches 502-504).
     private func retryThroughProxy(after failure: Error?, channel: Channel, url: URL, generation active: UUID, gatewayOnly: Bool = false,
                                    otherwise giveUp: @escaping @MainActor (String?) -> Void) -> Bool {
-        guard !rungTried, proxy == nil, liveRoom == nil, ["http", "https"].contains(url.scheme), !Remux.isRemuxed(url),
+        // The Mac's proxy already served the master, but a rendition chosen by AVPlayer can outlast its timeout.
+        let slowRendition = !gatewayOnly && lineReadyAt == nil && HLSProxy.playlistTimedOut(failure)
+            && proxy?.serves(url) == true ? proxyOrigin : nil
+        guard !rungTried, slowRendition != nil || (proxy == nil && liveRoom == nil), ["http", "https"].contains(url.scheme), !Remux.isRemuxed(url),
               !LocalMediaServer.shared.serves(url) else { return false }
         let loopback = ["127.0.0.1", "localhost"].contains(url.host() ?? "")
         let status = transfer.httpStatus ?? item?.errorLog()?.events.last?.errorStatusCode
+        #if os(tvOS)
+        let onDemandPlaylist = !isLive && !loopback && url.pathExtension.lowercased() == "m3u8"
+        #else
+        let onDemandPlaylist = false
+        #endif
         let chosen: String
-        if !gatewayOnly, HLSProxy.recovers(failure) { chosen = "hls-proxy" }
+        if !gatewayOnly, slowRendition != nil || HLSProxy.recovers(failure, onDemandPlaylist: onDemandPlaylist) { chosen = "hls-proxy" }
         else if loopback, HLSProxy.gatewayFailure(failure) || [502, 503, 504].contains(status ?? 0) { chosen = "plugin-again" }
         else { return false }
         rungTried = true; rung = chosen; retrying(via: chosen)
         detachItem(); observation = nil; loading = true
         Diagnostics.shared.record(.warning, "player", "retry rung=\(chosen) host=\(url.host() ?? "-") \(failure.map(Self.describe) ?? "-")")
+        let oldAdapter = slowRendition == nil ? nil : proxy
         preparation = Task { [weak self] in
             guard chosen == "hls-proxy" else {
                 try? await Task.sleep(for: .seconds(1))
@@ -739,9 +1031,12 @@ import IOKit.pwr_mgt
                 self.configure(channel, url: url, generation: active)
                 return
             }
-            let adapter = HLSProxy(headers: channel.headers.merging(CloudStreams.playlistHeaders(for: url) ?? [:]) { $1 })
+            await oldAdapter?.stop()
+            guard !Task.isCancelled else { return }
+            let upstream = slowRendition ?? url
+            let adapter = HLSProxy(headers: channel.headers.merging(CloudStreams.playlistHeaders(for: upstream) ?? [:]) { $1 })
             let address: URL
-            do { address = try await adapter.start(url: url, patience: .retry) }
+            do { address = try await adapter.start(url: upstream, patience: slowRendition == nil ? .retry : .retryRenditions) }
             catch {
                 guard let self, self.generation == active, !Task.isCancelled else { return }
                 Diagnostics.shared.record(.warning, "player", "retry rung=hls-proxy gave up host=\(url.host() ?? "-") \(error.localizedDescription)")
@@ -749,7 +1044,7 @@ import IOKit.pwr_mgt
                 return
             }
             guard let self, self.generation == active, !Task.isCancelled else { await adapter.stop(); return }
-            self.proxy = adapter; self.proxyOrigin = url
+            self.proxy = adapter; self.proxyOrigin = upstream
             self.renewLive(adapter, channel: channel, generation: active)
             if self.automatic == url { self.automatic = address }
             self.configure(channel, url: address, generation: active)
@@ -760,6 +1055,9 @@ import IOKit.pwr_mgt
     /// proxy rung couldn't get past it either, its reason as the upstream one), then a live room's fresh address or
     /// the next line, else the error on screen.
     private func giveUp(_ failure: Error?, item: AVPlayerItem, channel: Channel, url: URL, refused: Bool, network: Bool, proxyReason: String?) {
+        if renewRefusedLink(after: failure, refused: refused, channel: channel, generation: generation, otherwise: { [weak self] in
+            self?.giveUp(failure, item: item, channel: channel, url: url, refused: refused, network: network, proxyReason: proxyReason)
+        }) { return }
         rung = nil
         let detail = failure.map(Self.describe) ?? "-"
         // The proxy's own last failure when the once-a-second sample missed it (a lookup that failed at once).
@@ -798,6 +1096,91 @@ import IOKit.pwr_mgt
             let repairs = await proxy?.repairs ?? []
             Diagnostics.shared.record(.warning, "player", "recovered rung=\(rung) host=\(proxy?.stats.snapshot.host ?? url.host() ?? "-") repairs=\(repairs.isEmpty ? "-" : repairs.joined(separator: ","))")
         }
+    }
+
+    /// Plays `renewed`, a fresh link to the episode `channel` from its source, from `position`. True once it is handled
+    /// (playing, an MKV the device can't play, or a playback that moved on meanwhile); false when it can't be prepared,
+    /// logged under `context`, for the caller's fallback.
+    private func reopen(_ channel: Channel, renewed: Channel, at position: Double, generation active: UUID, context: String) async -> Bool {
+        let reopened = Channel(name: channel.name, group: channel.group, url: renewed.url, logo: channel.logo,
+                               headers: renewed.headers, skipScope: channel.skipScope, historyContext: channel.historyContext,
+                               resumePosition: position > 0 ? position : channel.resumePosition,
+                               subtitles: renewed.subtitles.isEmpty ? channel.subtitles : renewed.subtitles,
+                               skips: renewed.skips.isEmpty ? channel.skips : renewed.skips,
+                               bilibiliPart: channel.bilibiliPart)
+        do {
+            let prepared = try await prepare(reopened)
+            guard generation == active, !Task.isCancelled else { Self.stopAdapter(prepared); return true }
+            if prepared.matroska {
+                Self.stopAdapter(prepared)
+                handleUnplayableMatroska()
+                return true
+            }
+            if position > 0 { pendingResume = position }
+            // A renewed source can add or replace native markers for this same episode.
+            sourceSkips = reopened.skips; skipOffer = nil
+            adoptHLSAdapter(prepared, channel: reopened, generation: active)
+            playing = reopened; automatic = prepared.url
+            configure(reopened, url: prepared.url, generation: active)
+            return true
+        } catch {
+            guard generation == active, !Task.isCancelled else { return true }
+            Diagnostics.shared.failure("player", context, error)
+            return false
+        }
+    }
+
+    /// A link its server refused (HTTP 401, 403, 404 or 410), before it played or while it played. For a catalog episode
+    /// that is usually a signed link that expired: an "interrupted" 403 is one that played first. The source is asked for
+    /// a fresh link, which plays from where this one was, at most once a minute, so a source whose links are refused at
+    /// once still ends in its error. When the source gives no link, the same one, or one that can't be prepared,
+    /// `otherwise` goes on as the failure would have.
+    private func renewRefusedLink(after failure: Error?, refused: Bool, channel: Channel, generation active: UUID,
+                                  otherwise: @escaping @MainActor () -> Void) -> Bool {
+        guard refused || [401, 403, 404, 410].contains(transfer.httpStatus ?? 0),
+              !isLive, renewLink != nil, channel.historyContext != nil, !LiveCatalog.isRoom(channel.url),
+              refusalRenewedAt.map({ $0.duration(to: .now) > .seconds(60) }) ?? true else { return false }
+        refusalRenewedAt = .now
+        retrying(via: "renew")
+        let current = player.currentTime().seconds
+        let position = current.isFinite && current > 1 ? current : (pendingResume ?? 0)
+        detachItem(); observation = nil; loading = true
+        Diagnostics.shared.record(.warning, "player", "link refused at=\(Int(position))s \(failure.map(Self.describe) ?? "-"); asking the source for a fresh one")
+        preparation = Task { [weak self] in
+            guard let self else { return }
+            let renewed = await self.renewLink?(channel)
+            guard self.generation == active, !Task.isCancelled else { return }
+            if let renewed, renewed.url != channel.url {
+                if await self.reopen(channel, renewed: renewed, at: position, generation: active, context: "refused renew prepare") { return }
+            } else {
+                Diagnostics.shared.record(.warning, "player", "refused link not renewed: the source gave \(renewed == nil ? "no link" : "the same link")")
+            }
+            guard self.generation == active, !Task.isCancelled else { return }
+            otherwise()
+        }
+        return true
+    }
+
+    /// A playlist the optional ad filter cannot play can still use AVPlayer's original address once.
+    private func retryDirectHLS(after failure: Error?, channel: Channel, url: URL, generation active: UUID) -> Bool {
+        guard canRetryDirectHLS, let adapter = proxy, adapter.serves(url), let upstream = proxyOrigin else { return false }
+        let position = player.currentTime().seconds
+        let paused = player.timeControlStatus == .paused
+        if pendingResume == nil, !isLive, position.isFinite, position > 1 { pendingResume = position; exactResume = true }
+        recoveryPause.noteReconnect(currentlyPaused: paused, fromFailure: true, at: ProcessInfo.processInfo.systemUptime)
+        canRetryDirectHLS = false
+        rungTried = true; rung = "hls-direct"; retrying(via: "hls-direct")
+        proxy = nil; proxyOrigin = nil
+        detachItem(); observation = nil; loading = true
+        Diagnostics.shared.record(.warning, "player", "hls proxy startup refused host=\(upstream.host() ?? "-"); opening directly")
+        preparation = Task { [weak self] in
+            await adapter.stop()
+            guard let self, self.generation == active, !Task.isCancelled else { return }
+            if self.automatic == url { self.automatic = upstream }
+            self.externalSubtitles.playing(upstream)
+            self.configure(channel, url: upstream, generation: active)
+        }
+        return true
     }
 
     /// A link AVPlayer gave up on at once that this device can still read (`PlaybackRescue`): a server that still
@@ -839,6 +1222,16 @@ import IOKit.pwr_mgt
     private func rescueFailed(after failure: Error?, channel: Channel, url: URL, generation active: UUID) -> Bool {
         guard let rung = rescueAttempt.rung, let origin = rescueAttempt.origin, url == rescueAttempt.address, !rescueAttempt.ready else { return false }
         if let code = Self.urlErrorCode(failure), [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(code) { return false }
+        if Self.refusedVariant(failure), let alternate = PlaybackRescue.retryWithoutHLGAttribute(url) {
+            detachItem(); observation = nil
+            rescueAttempt.address = alternate
+            rescueAttempt.rung = "rescue-ts-implicit-hlg"
+            if automatic == url { automatic = alternate }
+            retrying(via: "rescue-ts-implicit-hlg")
+            Diagnostics.shared.record(.warning, "player", "rescue retrying HLG using HEVC metadata host=\(origin.host() ?? "-") \(failure.map(Self.describe) ?? "-")")
+            configure(channel, url: alternate, generation: active)
+            return true
+        }
         if Self.unsupportedFormat(failure) || Self.refusedFile(failure) { return false }
         Diagnostics.shared.record(.warning, "player", "rescue failed rung=\(rung) host=\(origin.host() ?? "-") \(failure.map(Self.describe) ?? "-")")
         detachItem(); observation = nil
@@ -889,34 +1282,21 @@ import IOKit.pwr_mgt
                 // Give a waking plugin server a brief beat, then ask the source for a fresh playback link.
                 try? await Task.sleep(for: .milliseconds(500))
                 guard self.generation == active, !Task.isCancelled else { return }
-                let renewed = await self.renewLink?(channel)
+                var renewed = await self.renewLink?(channel)
                 guard self.generation == active, !Task.isCancelled else { return }
-                if let renewed {
-                    let reopened = Channel(name: channel.name, group: channel.group, url: renewed.url, logo: channel.logo,
-                                           headers: renewed.headers, skipScope: channel.skipScope, historyContext: channel.historyContext,
-                                           resumePosition: position > 0 ? position : channel.resumePosition,
-                                           subtitles: renewed.subtitles.isEmpty ? channel.subtitles : renewed.subtitles,
-                                           skips: renewed.skips.isEmpty ? channel.skips : renewed.skips,
-                                           bilibiliPart: channel.bilibiliPart)
-                    do {
-                        let prepared = try await self.prepare(reopened)
-                        guard self.generation == active, !Task.isCancelled else { return Self.stopAdapter(prepared) }
-                        if prepared.matroska {
-                            Self.stopAdapter(prepared)
-                            self.handleUnplayableMatroska()
-                            return
-                        }
-                        if position > 0 { self.pendingResume = position }
-                        // A renewed source can add or replace native markers for this same episode.
-                        self.sourceSkips = reopened.skips; self.skipOffer = nil
-                        self.playing = reopened; self.automatic = prepared.url
-                        self.configure(reopened, url: prepared.url, generation: active)
-                        return
-                    } catch {
-                        guard self.generation == active, !Task.isCancelled else { return }
-                        Diagnostics.shared.failure("player", "loopback renew prepare", error)
-                    }
+                // The source answered with a loopback port nothing listens on: its plugin still names the server the
+                // system took. Started afresh, the plugin opens its server again; then it is asked once more.
+                if let link = renewed, self.pluginRestarted.map({ $0.duration(to: .now) > .seconds(60) }) ?? true,
+                   await PlaybackFailure.loopbackPortRefuses(link.url) {
+                    guard self.generation == active, !Task.isCancelled else { return }
+                    self.pluginRestarted = .now
+                    let restarted = await self.restartPlugin?(channel) ?? false
+                    Diagnostics.shared.record(.warning, "player", "renewed link names a dead loopback port=\(link.url.port ?? 0); plugin restarted=\(restarted)")
+                    guard self.generation == active, !Task.isCancelled else { return }
+                    if restarted { renewed = await self.renewLink?(channel) }
+                    guard self.generation == active, !Task.isCancelled else { return }
                 }
+                if let renewed, await self.reopen(channel, renewed: renewed, at: position, generation: active, context: "loopback renew prepare") { return }
                 let fallbackError = NSError(domain: NSURLErrorDomain, code: code)
                 if self.tryNextLine(after: fallbackError) { return }
                 let summary = PlaybackFailure.describe(fallbackError, host: url.host(), isLoopback: true)
@@ -928,9 +1308,9 @@ import IOKit.pwr_mgt
             do {
                 if let adapter { fresh = try await adapter.relisten(url) }
                 else {
-                    fresh = Remux.isRemuxed(url) ? try await Remux.relisten(url)
+                    fresh = PlaybackRescue.owns(url) ? try await PlaybackRescue.relisten(url)
+                        : Remux.isRemuxed(url) ? try await Remux.relisten(url)
                         : LocalMediaServer.shared.serves(url) ? try await LocalMediaServer.shared.relisten(url)
-                        : PlaybackRescue.owns(url) ? try await PlaybackRescue.relisten(url)
                         : try await EmbeddedJarHost.shared.recoverProxy(url)
                 }
             }
@@ -979,9 +1359,11 @@ import IOKit.pwr_mgt
     /// A drive file AVPlayer waits on while its stream brings in nothing and nothing fails (`SilentStall`, #2109): the
     /// stream lets go of the downloads it waited on and the episode opens again where it was, as after a dropped
     /// connection (`resumeAfterDrop`) and counted with those. Closing the player and opening the episode again was the
-    /// only way on before.
+    /// only way on before. A catalog episode with more than one line is watched the same way: a line that stalls
+    /// with no error never reaches the error path that switches lines, so once the reopenings are used up the next
+    /// line is tried instead (#2803). Single-line streams are untouched.
     private func reopenIfSilent(_ item: AVPlayerItem, received: Int64, channel: Channel, url: URL, generation active: UUID) -> Bool {
-        guard url.scheme == CloudStreams.scheme, !isLive, !savedDownload else { return false }
+        guard url.scheme == CloudStreams.scheme || lines.count > 1, !isLive, !savedDownload else { return false }
         let waiting = item.status == .readyToPlay && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
             && player.reasonForWaitingToPlay == .toMinimizeStalls && pendingResume == nil && !restoringPosition && !seekingSegment
         guard silentStall.update(waiting: waiting, received: received, now: ProcessInfo.processInfo.systemUptime) else { return false }
@@ -989,6 +1371,9 @@ import IOKit.pwr_mgt
         let host = transfer.host ?? "-"
         guard current.isFinite, let delay = dropRecovery.delayAfterStall(position: current) else {
             Diagnostics.shared.record(.warning, "player", "stalled host=\(host) next to no bytes for \(Int(SilentStall.limit))s; reopened \(dropRecovery.attempts) times already")
+            // The reopenings are used up: if another line exists, try it rather than sitting on the slow one.
+            // Only after the reopenings are exhausted, never on the first stall.
+            if tryNextLine(after: nil) { return true }
             return false
         }
         reopenedAfterDrop = true; retrying(via: "stall")
@@ -1004,6 +1389,34 @@ import IOKit.pwr_mgt
             self.configure(channel, url: url, generation: active)
         }
         return true
+    }
+
+    /// An episode that waits at one position for a minute while more than a minute of its video came in (`StuckPlayback`,
+    /// #4716) won't play by waiting longer: the next line, the catalog's next line, else a message saying so, as for a
+    /// picture that never draws. Before, the spinner ran until the viewer gave up.
+    private func leaveIfStuck(_ item: AVPlayerItem, received: Int64, required: Double?, channel: Channel) -> Bool {
+        guard !isLive, !savedDownload, item.status == .readyToPlay else { return false }
+        let reason = player.reasonForWaitingToPlay
+        let waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate && reason != .waitingForCoordinatedPlayback
+            && pendingResume == nil && !restoringPosition && !seekingSegment
+        let position = player.currentTime().seconds
+        guard stuckPlayback.update(waiting: waiting, position: position, received: received, required: required,
+                                   now: ProcessInfo.processInfo.systemUptime) else { return false }
+        let size = item.presentationSize
+        Diagnostics.shared.record(.warning, "player", "stuck host=\(transfer.host ?? "-") at=\(Int(position))s for \(Int(StuckPlayback.limit))s "
+            + "while the video came in; reason=\(reason?.rawValue ?? "-") ahead=\(bufferedAhead().map { String(format: "%.0fs", $0) } ?? "-") "
+            + "size=\(Int(size.width))x\(Int(size.height))")
+        player.pause()
+        let failure = TVError.unsupported("the video keeps loading but doesn't play on this device")
+        // However long it played before, it is stuck now: not a line that dropped after playing a while, which lets every
+        // line be tried again (two stuck lines would take turns for good).
+        lineReadyAt = nil
+        if tryNextLine(after: failure) { return true }
+        if tryCatalogFallback(after: failure, channel: channel) { return true }
+        loading = false
+        errorSymbol = "play.slash.fill"
+        error = L10n.text("The video kept loading but didn't play on this device. Try another line.")
+        return false
     }
 
     /// The URL error code behind a failure, through its underlying errors.
@@ -1050,15 +1463,61 @@ import IOKit.pwr_mgt
             let prepared: Prepared
             do {
                 if let room { channel = try await LiveCatalog.resolve(room).channel }
-                prepared = try await self.prepare(channel)
+                prepared = try await self.prepare(channel, liveChannel: self.isLive || self.startsFromLivePlaylist)
             }
             catch {
                 guard self.generation == active, !Task.isCancelled else { return }
                 self.error = error.localizedDescription; self.loading = false; return
             }
             guard self.generation == active, !Task.isCancelled, !prepared.matroska else { return Self.stopAdapter(prepared) }
+            self.adoptHLSAdapter(prepared, channel: channel, generation: active)
             self.configure(channel, url: prepared.url, generation: active)
             self.automatic = prepared.url
+        }
+        return true
+    }
+
+    /// HLS whose every variant is VP9, as YouTube's 1440p and 4K: AVPlayer decodes no VP9 in HLS and refuses the stream,
+    /// with an error that differs by device. Once per episode, for a link that may be a playlist and failed with no
+    /// network error, its master playlist is read; one of VP9 alone opens again with its picture converted (`HLSRemux`),
+    /// its sound played from the source. Any other link goes on through the rest of the chain (`otherwise`).
+    private func retryConvertingPicture(after failure: Error?, channel: Channel, url: URL, generation active: UUID,
+                                        otherwise rest: @escaping @MainActor () -> Void) -> Bool {
+        let media = ["mp4", "m4v", "mov", "mkv", "webm", "flv", "avi", "ts", "mp3", "m4a", "aac", "flac"]
+        guard !pictureLookedAt, !isLive, failure != nil, Self.urlErrorCode(failure) == nil, ["http", "https"].contains(url.scheme),
+              !media.contains(url.pathExtension.lowercased()), !Remux.isRemuxed(url) else { return false }
+        pictureLookedAt = true
+        let source = proxy?.serves(url) == true ? proxyOrigin ?? url : url
+        preparation = Task { [weak self] in
+            let converts = await HLSRemux.convertsPicture(source, headers: channel.headers)
+            guard let self, self.generation == active, !Task.isCancelled else { return }
+            guard converts else { return rest() }
+            self.retrying(via: "vp9")
+            self.detachItem(); self.observation = nil
+            Diagnostics.shared.record(.warning, "player", "hls of vp9 alone; converting host=\(source.host() ?? "-") \(failure.map(Self.describe) ?? "-")")
+            self.note(L10n.text("Repackaging the video for this device"))
+            self.loading = true
+            var remuxed: URL?
+            do { remuxed = try await HLSRemux.open(source, headers: channel.headers) }
+            catch { if !Task.isCancelled { Diagnostics.shared.record(.warning, "player", "vp9 not converted \(Self.describe(error))") } }
+            guard self.generation == active, !Task.isCancelled else {
+                if let remuxed { Remux.stop(remuxed) }
+                return
+            }
+            guard let remuxed else {
+                if self.tryNextLine(after: failure) { return }
+                let summary = PlaybackFailure.describe(failure, host: self.transfer.host ?? channel.url.host())
+                if self.tryCatalogFallback(after: failure, channel: channel, details: summary.details) { return }
+                self.loading = false
+                self.errorSymbol = summary.symbol
+                self.errorDetails = summary.details
+                self.error = summary.message
+                return
+            }
+            self.repackagedForPicture = true
+            self.configure(channel, url: remuxed, generation: active)
+            self.externalSubtitles.playing(remuxed)
+            self.automatic = remuxed
         }
         return true
     }
@@ -1091,6 +1550,7 @@ import IOKit.pwr_mgt
                 self.error = summary.message
                 return
             }
+            self.repackagedForPicture = true
             self.configure(channel, url: remuxed, generation: active)
             self.externalSubtitles.playing(remuxed)
             self.automatic = remuxed
@@ -1227,6 +1687,17 @@ import IOKit.pwr_mgt
         }
     }
 
+    /// The viewer picked another of the source's qualities in the player (`Store.switchQuality`): this stream stops,
+    /// so its sound doesn't play on under the waiting screen, and the wait names the quality coming.
+    func beginQualitySwitch(to name: String) {
+        player.pause()
+        detachItem(); observation = nil
+        beginLineSwitch(to: name)
+        // The waiting screen, as Try Again shows it, rather than the stopped picture.
+        showsPicture = false; openedAt = .now
+        Diagnostics.shared.record(.info, "player", "catalog quality switch to \(name)")
+    }
+
     /// Tries the next safe line of the same catalog episode (bounded by `PlaybackLineFallback`), returning true if
     /// a switch started (#2560). Offline failures affect every line and never trigger an automatic switch.
     private func tryCatalogFallback(after failure: Error?, channel: Channel, details: String? = nil) -> Bool {
@@ -1257,10 +1728,13 @@ import IOKit.pwr_mgt
         error = L10n.text("This video is an MKV file, which Apple devices can't play."); loading = false
     }
 
+    /// The speed picked in a player's menu (or by the assistant): this title's speed from now on (#3813).
     func setSpeed(_ speed: Float) {
         clearBoost()
         setDefaultSpeed(speed)
+        mpv?.setSpeed(speed)
         if player.rate != 0 { player.rate = player.defaultRate }
+        if let skipScope, !isLive { TitleSpeed.remember(speed, for: skipScope, defaults: skipDefaults) }
     }
 
     /// The fastest the item plays (`PlaybackSpeed.withoutFastForward` for one that can't fast-forward), or nil.
@@ -1268,13 +1742,15 @@ import IOKit.pwr_mgt
     /// The speed chosen in the menu while the item plays slower (`speedLimit`); nil while it plays as chosen.
     private(set) var speedWanted: Float?
     /// The speed chosen in the menu. AVPlayer's default rate, which `play()` starts at, follows it as far as the
-    /// item allows, and goes back up to it with the next item that can play faster.
-    var chosenSpeed: Float { speedWanted ?? player.defaultRate }
+    /// item allows, and goes back up to it with the next item that can play faster. Observed, so the menus show a
+    /// title's own speed once its episode begins (#3813).
+    private(set) var chosenSpeed: Float = 1
     @ObservationIgnored private var speedLimitObservations: [NSKeyValueObservation] = []
     private func setDefaultSpeed(_ speed: Float) {
         let playable = PlaybackSpeed.playable(speed, limit: speedLimit)
         speedWanted = playable < speed ? speed : nil
         player.defaultRate = playable
+        if chosenSpeed != speed { chosenSpeed = speed }
     }
     /// Whether the item can play faster than 2× is known once it is ready: a slideshow at 3× from an HLS stream without
     /// I-frame playlists (#2550, #2679) becomes 2×, and a file gets the chosen speed back.
@@ -1332,6 +1808,25 @@ import IOKit.pwr_mgt
         if let itemAhead { return itemAhead + cloudAhead }
         return cloudAhead > 0 ? cloudAhead : nil
     }
+    /// Seconds of video in ahead of the play position, fed to `openingStart` once a second. Before the first frame,
+    /// once the video comes in clearly faster than it plays, AVPlayer is asked for a short buffer and starts on it
+    /// instead of waiting for the whole first segment and more (#3796). Not for a live stream, which has no margin to
+    /// spare, nor for a stream that sets its own buffer or reads through the app (`CloudStreams`, `Remux`).
+    private func startEarlyIfKeepingUp(_ item: AVPlayerItem, streamed: Bool) -> TimeInterval {
+        let ahead = bufferedAhead() ?? 0
+        let keepingUp = openingStart.update(loaded: ahead, now: ProcessInfo.processInfo.systemUptime)
+        guard keepingUp, !showsPicture, !openingBuffer, !isLive, !streamed, item.preferredForwardBufferDuration == 0 else { return openingStart.loaded }
+        openingBuffer = true
+        item.preferredForwardBufferDuration = OpeningStart.buffer
+        Diagnostics.shared.record(.info, "player", String(format: "opening buffer=%.0fs loaded=%.1fs pace=%.2fx", OpeningStart.buffer, ahead, openingStart.pace ?? 0))
+        return openingStart.loaded
+    }
+    /// Back to AVPlayer's own buffer choice once the early start plays: the short one would keep it from reading ahead.
+    private func endOpeningBuffer() {
+        guard openingBuffer else { return }
+        openingBuffer = false
+        item?.preferredForwardBufferDuration = 0
+    }
     private func clearBoost() { throttle = nil; boostAsked = nil; boost = nil; boostWanted = nil; boostAtLimit = false }
     /// Once a second while a hold plays faster than normal: slower before the buffered video runs out, and faster
     /// again while the download keeps up.
@@ -1360,7 +1855,8 @@ import IOKit.pwr_mgt
             bufferedAhead().map { String(format: "%.1f", $0) } ?? "-", item.canPlayFastForward ? "yes" : "no", item.audioTimePitchAlgorithm.rawValue))
     }
     #endif
-    private var generation = UUID()
+    /// A new generation is a new play: any sound held for the last one's picture comes back (#3582).
+    private var generation = UUID() { didSet { releaseSound() } }
     init() {
         let player = AVQueuePlayer()
         #if !os(macOS)
@@ -1393,6 +1889,14 @@ import IOKit.pwr_mgt
         #endif
         self.player = player
         enhancer = VideoEnhancer(player: player)
+        #if os(macOS)
+        headphoneUnplugPause.onUnplug = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.player.currentItem != nil, self.player.rate > 0 else { return }
+                self.player.pause()
+            }
+        }
+        #endif
         queueObservation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1443,7 +1947,7 @@ import IOKit.pwr_mgt
         jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: nil, queue: .main) { [weak self] note in
             let jumped = (note.object as AnyObject?).map(ObjectIdentifier.init)
             MainActor.assumeIsolated {
-                guard let self, let jumped, let item = self.player.currentItem, ObjectIdentifier(item) == jumped else { return }
+                guard let self, self.mpv == nil, let jumped, let item = self.player.currentItem, ObjectIdentifier(item) == jumped else { return }
                 let seconds = self.player.currentTime().seconds
                 if self.clockMark?.jumped(to: seconds, at: ProcessInfo.processInfo.systemUptime) == true { self.resumeAfterJump() }
                 self.markClock()
@@ -1478,12 +1982,15 @@ import IOKit.pwr_mgt
                     Diagnostics.shared.record(.info, "player", "route outputs=\(outputs) external=\(self.player.isExternalPlaybackActive) "
                         + "allowed=\(self.player.allowsExternalPlayback) reach=\(reach)")
                 }
-                self.followAirPlay()
+                self.airPlayRouteChanged()
             }
         }
-        externalObservation = player.observe(\.isExternalPlaybackActive, options: [.new]) { player, _ in
+        externalObservation = player.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] player, _ in
             let active = player.isExternalPlaybackActive
-            Task { @MainActor in Diagnostics.shared.record(.info, "player", "external playback active=\(active)") }
+            Task { @MainActor [weak self] in
+                Diagnostics.shared.record(.info, "player", "external playback active=\(active)")
+                self?.restoreLocalHLSAfterAirPlay()
+            }
         }
         #if DEBUG
         let qaRoute = UserDefaults.standard.double(forKey: "qaAirPlayRoute")
@@ -1501,11 +2008,18 @@ import IOKit.pwr_mgt
             MainActor.assumeIsolated { self?.recordThermalState() }
         }
         externalSubtitles.cues = subtitles
+        externalSubtitles.secondaryCues = secondarySubtitles
+        // The assistant translating subtitles is told the video's name: names and terms come out right.
+        let title: () -> String? = { [weak self] in self?.playing.map { $0.historyContext?.videoName ?? $0.name } }
+        subtitles.videoTitle = title
+        secondarySubtitles.videoTitle = title
+        subtitles.secondary = secondarySubtitles
         externalSubtitles.player = player
         externalSubtitles.changed = { [weak self] in self?.followSubtitleDelay() }
         subtitles.mediaSelectionChanged = { [weak self] in self?.mediaTracks.selectionChanged() }
         subtitles.nativeChosen = { [weak self] in self?.externalSubtitles.nativeChosen() }
         subtitles.clockChanged = { [weak self] in self?.followSubtitleDelay() }
+        secondarySubtitles.clockChanged = { [weak self] in self?.followSubtitleDelay() }
         followSubtitleDelay()
     }
     private var styleObserver: NSObjectProtocol?
@@ -1572,6 +2086,14 @@ import IOKit.pwr_mgt
     /// frame or so. Otherwise the lines go up as AVPlayer hands them over, so no clock runs: it would only wake the
     /// main thread.
     private func followSubtitleDelay() {
+        if let mpv {
+            // mpv draws the file's own subtitles with their delay; lines the app draws (a file beside the video)
+            // follow its clock, and the file's own are off while one of those shows.
+            mpv.setSubtitleDelay(SubtitleDelay.load())
+            mpv.subtitleClock = subtitles.needsClock || secondarySubtitles.needsClock
+                ? { [weak self] time in self?.subtitles.advance(to: time) } : nil
+            if externalSubtitles.selected != nil, mpv.selectedSubtitle != nil { mpv.selectSubtitle(nil) }
+        }
         let interval: Double? = subtitles.needsClock ? 0.05 : SubtitleDelay.load() > 0 ? 0.25 : nil
         guard interval != subtitleClockInterval else { return }
         if let observer = subtitleTimeObserver { player.removeTimeObserver(observer); subtitleTimeObserver = nil }
@@ -1674,6 +2196,63 @@ import IOKit.pwr_mgt
     let externalSubtitles = ExternalSubtitles()
     /// The subtitle lines the player's overlay draws (`SubtitleOverlay`).
     let subtitles = SubtitleCues()
+    /// Shares the player's clock while keeping the second subtitle's source and timing independent.
+    let secondarySubtitles = SubtitleCues(slot: .secondary)
+    var secondarySubtitleTrack: String? { secondarySubtitles.secondaryTrackID }
+
+    var secondarySubtitleTracks: [SubtitleCues.SecondaryTrack] {
+        guard let item = player.currentItem, let url = (item.asset as? AVURLAsset)?.url else { return [] }
+        let group = mediaTracks.legible
+        return SubtitleCues.secondaryTracks(url).map { track in
+            var track = track
+            if let group, let option = group.group.options.first(where: {
+                AVMetadataItem.metadataItems(from: $0.commonMetadata, filteredByIdentifier: .commonIdentifierTitle).first?.stringValue == track.name
+            }) ?? (group.group.options.indices.contains(track.position) ? group.group.options[track.position] : nil) {
+                track.title = group.name(option)
+            }
+            return track
+        }
+    }
+
+    func chooseSecondarySubtitleTrack(_ id: String?) {
+        guard let id else {
+            externalSubtitles.select(nil, in: .secondary)
+            // Off is a choice too, remembered for this title as the main subtitle's is (#4168).
+            SubtitleChoice.remember(nil, for: subtitleScope, key: SubtitleChoice.secondaryKey)
+            return
+        }
+        guard let track = secondarySubtitleTracks.first(where: { $0.id == id }) else { return }
+        externalSubtitles.select(nil, in: .secondary)
+        secondarySubtitles.showSecondaryTrack(track, timing: externalSubtitles.secondaryTiming, at: player.currentTime().seconds)
+        SubtitleChoice.remember(secondaryDescription(track), for: subtitleScope, key: SubtitleChoice.secondaryKey)
+    }
+
+    /// A secondary track as the remembered-choice record sees it: its own name, and the language the legible
+    /// group gives the same track when it lists one.
+    private func secondaryDescription(_ track: SubtitleCues.SecondaryTrack) -> TrackLabel.Option {
+        let listed = mediaTracks.legible?.descriptions.first {
+            ($0.title ?? $0.displayName) == track.title || $0.title == track.name
+        }
+        return TrackLabel.Option(displayName: track.title, language: listed?.language, title: track.name)
+    }
+
+    /// The remembered secondary subtitle, restored as the main one is: the same track by name in this title,
+    /// else the first in its language. Only an embedded track — a subtitle file picked for the slot stays the
+    /// viewer's to pick again. Nothing is restored over a choice already made for this episode.
+    private func restoreSecondarySubtitleChoice(scope: String?) {
+        guard secondarySubtitleTrack == nil, externalSubtitles.secondarySelected == nil,
+              case .track(let choice) = SubtitleChoice.preference(for: scope, key: SubtitleChoice.secondaryKey)
+        else { return }
+        let tracks = secondarySubtitleTracks
+        let picked = tracks.first { $0.name == choice.name || $0.title == choice.name }
+            ?? choice.language.flatMap { language in
+                tracks.first { secondaryDescription($0).language == language }
+            }
+        guard let picked else { return }
+        secondarySubtitles.showSecondaryTrack(picked, timing: externalSubtitles.secondaryTiming,
+                                              at: player.currentTime().seconds)
+    }
+
     /// The saved subtitle style as the rule AVPlayer lays over every subtitle cue it draws itself.
     private static func subtitleRules() -> [AVTextStyleRule] {
         AVTextStyleRule(textMarkupAttributes: SubtitleStyle.load().attributes).map { [$0] } ?? []
@@ -1683,21 +2262,24 @@ import IOKit.pwr_mgt
     @ObservationIgnored private var observedAudioTracks: [CMPersistentTrackID] = []
     private var failureObserver: NSObjectProtocol?
     private var preparation: Task<Void, Never>?
-    /// The local HLS proxy the stream plays through: always on the Mac, elsewhere after a direct failure (`retryThroughProxy`).
+    /// The local HLS proxy the stream plays through, including ad filtering and recovery.
     private var proxy: HLSProxy?
     /// The retry rung this playback took (`retryThroughProxy`), until it plays or fails.
     private var rung: String?
     /// What `proxy` fetches: the stream's own address, for `rescueLink` when the proxy answered 495 for its certificate.
     private var proxyOrigin: URL?
+    private var canRetryDirectHLS = false
     private var rungTried = false
     /// The session on screen, which casts from the Bilibili app control.
     static weak var current: PlaybackSession?
-    func start(_ channel: Channel) {
+    private var startsFromLivePlaylist = false
+    func start(_ channel: Channel, livePlaylist: Bool = false) {
         Self.current = self
         // The queue has already moved on to this episode by itself; never swallow an explicit restart after an error.
         if let advanced, advanced == channel, error == nil { self.advanced = nil; return }
+        startsFromLivePlaylist = livePlaylist && channel.replay == nil
         lines = channel.alternates.isEmpty ? [] : channel.lines
-        line = 0; triedLines = [0]
+        line = 0; triedLines = [0]; slowLines = []
         open(channel)
     }
 
@@ -1705,19 +2287,21 @@ import IOKit.pwr_mgt
     func choose(line index: Int) {
         guard lines.indices.contains(index), index != line else { return }
         Diagnostics.shared.record(.info, "player", "line \(index + 1)/\(lines.count) chosen")
-        line = index; triedLines = [index]
+        line = index; triedLines = [index]; slowLines = []
         open(lines[index])
     }
 
     /// The channel's next line not tried since it was chosen, when this one failed or hasn't started (#679); false when
-    /// there is none left. A line that played a while before it dropped leaves every line to try again.
-    private func tryNextLine(after failure: Error?) -> Bool {
+    /// there is none left. A line that played a while before it dropped leaves every line to try again. Once every
+    /// other line was tried, one given up on only for loading slowly gets another turn.
+    private func tryNextLine(after failure: Error?, reason: String? = nil) -> Bool {
         guard lines.count > 1 else { return false }
-        if let readyAt = lineReadyAt, readyAt.duration(to: .now) > .seconds(60) { triedLines = [line] }
-        guard let next = (1..<lines.count).map({ (line + $0) % lines.count }).first(where: { !triedLines.contains($0) }) else { return false }
-        Diagnostics.shared.record(.warning, "player", "line \(line + 1)/\(lines.count) \(failure.map(Self.describe) ?? "not ready"); trying line \(next + 1)")
+        if let readyAt = lineReadyAt, readyAt.duration(to: .now) > .seconds(60) { triedLines = [line]; slowLines = [] }
+        let others = (1..<lines.count).map { (line + $0) % lines.count }
+        guard let next = others.first(where: { !triedLines.contains($0) }) ?? others.first(where: slowLines.contains) else { return false }
+        Diagnostics.shared.record(.warning, "player", "line \(line + 1)/\(lines.count) \(failure.map(Self.describe) ?? reason ?? "not ready"); trying line \(next + 1)")
         let failed = line
-        line = next; triedLines.insert(next)
+        line = next; triedLines.insert(next); slowLines.remove(next)
         // The same play goes on, on another line: one attempt, not one per line.
         let carried = attempt?.outcome == nil ? attempt : nil; attempt = nil
         open(lines[next])
@@ -1727,36 +2311,65 @@ import IOKit.pwr_mgt
         return true
     }
 
+    /// One look at a line that isn't ready yet (`LineWait`), with what the sampler last read: false once the watch is
+    /// over, because the line is ready, failed, or gave way, or no other line is left to give way to.
+    private func checkLine(_ wait: inout LineWait, told: inout Bool, generation activeGeneration: UUID) -> Bool {
+        guard generation == activeGeneration, lineReadyAt == nil, error == nil else { return false }
+        let verdict = wait.update(loaded: transfer.loaded, received: transfer.received, now: ProcessInfo.processInfo.systemUptime)
+        let reading = String(format: "%.1fs in, pace %@", transfer.loaded, wait.pace.map { String(format: "%.2fx", $0) } ?? "-")
+        guard case .next(let reason) = verdict else {
+            if !told, wait.elapsed >= LineWait.deadline {
+                told = true
+                Diagnostics.shared.record(.info, "player", "line \(line + 1)/\(lines.count) still loading (\(reading)); waiting for it")
+            }
+            return true
+        }
+        if reason == .tooSlow { slowLines.insert(line) }
+        if tryNextLine(after: nil, reason: "\(reason.rawValue) (\(reading))") { return false }
+        Diagnostics.shared.record(.info, "player", "line \(line + 1)/\(lines.count) \(reason.rawValue); no other line left, staying")
+        return false
+    }
+
     private func open(_ channel: Channel) {
+        replayReopenPaused = false
         savedDownload = channel.url.scheme == DownloadLibrary.scheme
         stop(); error = nil; errorDetails = nil; errorSymbol = "play.slash.fill"; loading = true; showsPicture = false; pictureReadiness.reset(); openedAt = .now; sourceDanmaku = []; qualities = []; quality = nil; switchNotice = nil
-        let live = channel.replay == nil && (LiveCatalog.isRoom(channel.url) || channel.group == L10n.text("Bilibili Live"))
+        let live = channel.replay == nil && (startsFromLivePlaylist || LiveCatalog.isRoom(channel.url) || channel.group == L10n.text("Bilibili Live"))
         begin(channel, live: live)
         isLive = live
         // Live: a live room, or a channel of a live playlist (only on-demand episodes have a history context).
         attempt = PlayAttempt(live: live || channel.historyContext == nil, address: channel.url)
-        liveRoom = LiveCatalog.isRoom(channel.url) ? channel : nil; liveReopen = LiveReopen(); liveRetrying = false; rangeRetried = false; rung = nil; rungTried = false; rescues = 0
+        liveRoom = LiveCatalog.isRoom(channel.url) ? channel : nil; liveReopen = LiveReopen(); liveRetrying = false; rangeRetried = false; rung = nil; rungTried = false; rescues = 0; pictureLookedAt = false; refusalRenewedAt = nil
         stopRescue(); rescueAttempt = PlaybackRescue.Attempt()
-        loopbackRecovered = nil; dropRecovery = PlaybackDropRecovery(); reopenedAfterDrop = false; recoveryPause.clear(); silentStall.reset()
+        loopbackRecovered = nil; dropRecovery = PlaybackDropRecovery(); reopenedAfterDrop = false; recoveryPause.clear(); silentStall.reset(); stuckPlayback.reset()
         ErrorReports.shared.playing(live: isLive, format: channel.url.pathExtension, source: channel.historyContext?.sourceKey,
                                     danmaku: UserDefaults.standard.object(forKey: DanmakuPreference.key) == nil || UserDefaults.standard.bool(forKey: DanmakuPreference.key),
                                     sharper: UserDefaults.standard.bool(forKey: VideoEnhancement.upscaleKey))
         let activeGeneration = generation
+        let liveChannel = live
+        let preparingAt = ContinuousClock.now
         lineReadyAt = nil
         if lines.count > 1 {
             lineWatch = Task { [weak self] in
-                try? await Task.sleep(for: Self.lineWait)
-                guard let self, !Task.isCancelled, self.generation == activeGeneration, self.lineReadyAt == nil, self.error == nil else { return }
-                _ = self.tryNextLine(after: nil)
+                var wait = LineWait(), told = false
+                while !Task.isCancelled {
+                    guard self?.checkLine(&wait, told: &told, generation: activeGeneration) == true else { return }
+                    try? await Task.sleep(for: .seconds(1))
+                }
             }
         }
         Diagnostics.shared.record(.info, "player", "start name=\(channel.name) group=\(channel.group) url=\(channel.url.absoluteString) headers=\(channel.headers.keys.sorted().joined(separator: ","))")
+        let serverPosition = serverPosition(channel)
         preparation = Task { [weak self] in
             guard let self else { return }
             // A live room becomes its current stream address now; the address expires.
             var channel = channel
             var liveQualities: [StreamQuality] = [], liveQuality: Int?
             if let (platform, id) = LiveCatalog.room(channel.url), let chat = LiveChats.make(platform, room: id, address: channel.url) { self.listen(chat, generation: activeGeneration) }
+            #if DEBUG
+            // `-qaFakeChat <per second>`: made-up chat on any video, as a busy live room's comes in (#4501, #5041, #5010).
+            if QAFakeChat.rate > 0 { self.listen(QAFakeChat(), generation: activeGeneration) }
+            #endif
             if LiveCatalog.isRoom(channel.url) {
                 self.note(L10n.text("Finding the live stream"))
                 do { (channel, liveQualities, liveQuality) = try await LiveCatalog.resolve(channel) }
@@ -1770,7 +2383,7 @@ import IOKit.pwr_mgt
                 channel = await LiveCatalog.playable(channel)
             }
             let prepared: Prepared
-            do { prepared = try await self.prepare(channel) }
+            do { prepared = try await self.prepare(channel, liveChannel: liveChannel) }
             catch {
                 guard self.generation == activeGeneration, !Task.isCancelled else { return }
                 if self.tryNextLine(after: error) { return }
@@ -1780,23 +2393,27 @@ import IOKit.pwr_mgt
                 self.errorSymbol = summary.symbol; self.errorDetails = summary.details
                 self.error = summary.message; self.loading = false; return
             }
+            if let serverPosition, self.generation == activeGeneration { await self.applyServerPosition(serverPosition, channel: channel) }
             guard self.generation == activeGeneration, !Task.isCancelled else { return Self.stopAdapter(prepared) }
-            #if os(macOS)
-            self.proxy = prepared.adapter; self.proxyOrigin = prepared.adapterOrigin
-            if let adapter = prepared.adapter { self.renewLive(adapter, channel: channel, generation: activeGeneration) }
-            #endif
             // Drives keep originals as uploaded. One that couldn't be repackaged for AVPlayer: say so now, or
             // switch to the drive's transcoded line, instead of letting AVPlayer fail with a vague error.
             if prepared.matroska { self.handleUnplayableMatroska(); return }
+            self.adoptHLSAdapter(prepared, channel: channel, generation: activeGeneration)
             let address = prepared.url
+            let elapsed = preparingAt.duration(to: .now).components
+            Diagnostics.shared.record(.info, "player", "prepared ms=\(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000)")
             self.configure(channel, url: address, generation: activeGeneration)
             self.playing = channel; self.automatic = address
             self.externalSubtitles.begin(channel, playing: address)
             self.loadPartExtras(channel, generation: activeGeneration)
             self.qualities = liveQualities.isEmpty ? DashStreams.qualities(for: address) : liveQualities
             self.quality = liveQuality
+            applyRememberedQuality()
             if DanmakuSource.has(channel.url), let comments = await DanmakuSource.comments(for: channel.url),
                self.generation == activeGeneration { self.sourceDanmaku = comments }
+            #if DEBUG
+            if QADanmaku.rate > 0 { self.sourceDanmaku = QADanmaku.comments(rate: QADanmaku.rate) }
+            #endif
         }
     }
     private func configure(_ channel: Channel, url: URL, generation activeGeneration: UUID) {
@@ -1827,16 +2444,23 @@ import IOKit.pwr_mgt
             }
             return
         }
+        // With "Match Dynamic Range for HDR Only", an SDR video after an HDR one in the same player: the TV goes back to
+        // the mode chosen in Settings (#3835).
+        if DisplayCriteria.hdrOnly, Remux.hdrPicture(url) == nil { HDRDisplay.reset() }
         #endif
         attach(channel, url: url, generation: activeGeneration)
     }
 
     private func attach(_ channel: Channel, url: URL, generation activeGeneration: UUID) {
         cancelSleepFade()
+        if startMPVIfConverting(channel, url: url, generation: activeGeneration) { return }
+        // Read with `openingNote`, and now AVPlayer's: repackaged as it plays.
+        if MPVPlayback.enabled, Remux.isRemuxed(url) { note(L10n.text("Repackaging the video for this device")) }
         #if os(iOS)
         let relayed = relayAddress.flatMap { $0.url == url ? $0.address : nil }
         relayAddress = nil
         attached = (channel, url, activeGeneration); relayedForAirPlay = relayed == nil ? nil : url
+        if Self.airPlayRoute { wasOnAirPlay = true }
         #else
         let relayed: URL? = nil
         #endif
@@ -1851,7 +2475,7 @@ import IOKit.pwr_mgt
         if qaSpeed > 0 { setDefaultSpeed(qaSpeed) }
         #endif
         if pendingResume == nil {
-            if !recoveryPause.consumeStayPaused() { player.play() }
+            if !replayReopenPaused, !recoveryPause.consumeStayPaused() { player.play() }
         } else { seekAhead() }
         #if DEBUG
         // `-qaSeek <seconds>` starts playback there, for screenshots.
@@ -1881,6 +2505,63 @@ import IOKit.pwr_mgt
     }
 
     #if os(iOS)
+    /// Restore optional HLS filtering once AirPlay has actually handed playback back to this device.
+    private func airPlayRouteChanged() {
+        let onAirPlay = Self.airPlayRoute
+        if onAirPlay {
+            wasOnAirPlay = true; restoreAfterAirPlay = false
+            airPlayRestore?.cancel(); airPlayRestore = nil; airPlayRestoreID = nil
+            followAirPlay()
+        } else {
+            if wasOnAirPlay { restoreAfterAirPlay = true }
+            wasOnAirPlay = false
+            restoreLocalHLSAfterAirPlay()
+        }
+    }
+
+    private func restoreLocalHLSAfterAirPlay() {
+        guard restoreAfterAirPlay, !Self.airPlayRoute, !player.isExternalPlaybackActive, airPlayRestore == nil,
+              let attached, attached.generation == generation, let currentItem = item, player.currentItem === currentItem else { return }
+        let (channel, url, active) = attached
+        // Only the optional filter for a directly reachable on-demand HLS URL; other adapters have their own lifecycle.
+        guard AdSkip.enabled, !isLive, proxy == nil, ["http", "https"].contains(url.scheme),
+              url.pathExtension.lowercased() == "m3u8", channel.url.scheme != DownloadLibrary.scheme,
+              CastRelay.airPlayReach(url) == .direct else { restoreAfterAirPlay = false; return }
+        restoreAfterAirPlay = false
+        let id = UUID()
+        airPlayRestoreID = id
+        airPlayRestore = Task { [weak self] in
+            let adapter = HLSProxy(headers: channel.headers.merging(CloudStreams.playlistHeaders(for: url) ?? [:]) { $1 })
+            let address: URL
+            do { address = try await adapter.start(url: url, patience: .adFiltering) }
+            catch {
+                await adapter.stop()
+                guard let self, self.airPlayRestoreID == id else { return }
+                self.airPlayRestore = nil; self.airPlayRestoreID = nil
+                return
+            }
+            guard let self, !Task.isCancelled, self.airPlayRestoreID == id, self.generation == active,
+                  self.item === currentItem, self.player.currentItem === currentItem, self.attached?.url == url,
+                  !Self.airPlayRoute, !self.player.isExternalPlaybackActive, AdSkip.enabled, self.proxy == nil else {
+                if let self, self.airPlayRestoreID == id { self.airPlayRestore = nil; self.airPlayRestoreID = nil }
+                await adapter.stop(); return
+            }
+            self.airPlayRestore = nil; self.airPlayRestoreID = nil
+            let position = self.player.currentTime().seconds
+            let paused = currentItem.status == .readyToPlay && self.pendingResume == nil && self.player.timeControlStatus == .paused
+            if self.pendingResume == nil, position.isFinite, position > 1 {
+                self.pendingResume = position; self.exactResume = true
+            }
+            self.recoveryPause.noteReconnect(currentlyPaused: paused, fromFailure: false, at: ProcessInfo.processInfo.systemUptime)
+            self.detachItem(); self.observation = nil
+            self.proxy = adapter; self.proxyOrigin = url; self.canRetryDirectHLS = true
+            self.renewLive(adapter, channel: channel, generation: active)
+            if self.automatic == url { self.automatic = address }
+            self.externalSubtitles.playing(address)
+            self.configure(channel, url: address, generation: active)
+        }
+    }
+
     /// AirPlay chosen while a stream served on this device's loopback plays (a repackaged file, a download, a plugin's
     /// proxy), or such a stream opened while AirPlay is on. The receiver can't reach that address, so it had only the
     /// sound (#1941, #2034). The stream opens again where it was from `CastRelay`, which serves it to the local network,
@@ -1890,6 +2571,20 @@ import IOKit.pwr_mgt
               relayedForAirPlay != attached.url, CastRelay.airPlayReach(attached.url) == .relay,
               Self.airPlayRoute, !Self.screenCaptured else { return }
         let (channel, url, active) = attached
+        if canRetryDirectHLS, let adapter = proxy, adapter.serves(url), let upstream = proxyOrigin {
+            let position = player.currentTime().seconds
+            let paused = item?.status == .readyToPlay && pendingResume == nil && player.timeControlStatus == .paused
+            if pendingResume == nil, !isLive, position.isFinite, position > 1 {
+                pendingResume = position; exactResume = true
+            }
+            recoveryPause.noteReconnect(currentlyPaused: paused, fromFailure: false, at: ProcessInfo.processInfo.systemUptime)
+            canRetryDirectHLS = false; proxy = nil; proxyOrigin = nil
+            if automatic == url { automatic = upstream }
+            detachItem(); observation = nil
+            Task { await adapter.stop() }
+            configure(channel, url: upstream, generation: active)
+            return
+        }
         let playlist = url.pathExtension.lowercased() == "m3u8" || Remux.isSegmented(url)
         airPlayRelay = Task { [weak self] in
             let address = try? await CastRelay.shared.address(for: url, headers: channel.headers, playlist: playlist, towards: nil)
@@ -1911,6 +2606,9 @@ import IOKit.pwr_mgt
         }
     }
 
+    #endif
+
+    #if !os(macOS)
     #if DEBUG
     private static var qaAirPlayChosen = false
     #endif
@@ -1939,8 +2637,10 @@ import IOKit.pwr_mgt
     private func makeItem(_ channel: Channel, url: URL, fetchingFrom relayed: URL? = nil) -> AVPlayerItem {
         // Some providers require request headers. AVURLAsset's HTTP-header option is
         // best-effort and is not a guarantee for every redirected HLS segment.
+        // A subscription `hosts` redirect names where the stream really comes from; the relay's
+        // loopback address is already final and is never redirected.
         let asset = CloudStreams.asset(for: url) ?? CENCStreams.asset(for: url) ?? DashStreams.asset(for: url) ?? LiveRepair.asset(for: url)
-            ?? AVURLAsset(url: relayed ?? url, options: Self.assetOptions(headers: channel.headers)
+            ?? AVURLAsset(url: relayed ?? HostRedirects.shared.rewrite(url), options: Self.assetOptions(headers: channel.headers)
                 .merging(MediaTypeHint.mimeType(for: url).map { [AVURLAssetOverrideMIMETypeKey: $0] } ?? [:]) { $1 })
         let item = AVPlayerItem(asset: asset)
         if url.scheme == CloudStreams.scheme {
@@ -1967,24 +2667,40 @@ import IOKit.pwr_mgt
 
     /// The video's codec and size, for reports of sound without a picture (a codec the decoder
     /// refuses, such as HEVC tagged `hev1` in MP4, plays its audio only). Returns the codecs of a picture
-    /// AVPlayer can't decode; none when it decodes one, or there is none.
-    private static func recordVideoFormat(_ item: AVPlayerItem) async -> [String] {
-        guard let tracks = try? await item.asset.loadTracks(withMediaType: .video) else { return [] }
-        if tracks.isEmpty { Diagnostics.shared.record(.info, "player", "video none"); return [] }
-        var refused: [String] = [], decodes = false
+    /// AVPlayer can't decode; none when it decodes one, or there is none. And the picture's size as shown, turned
+    /// by its track's transform (`PictureShape`); nil for HLS, whose asset has no tracks.
+    private static func recordVideoFormat(_ item: AVPlayerItem) async -> (refused: [String], shown: CGSize?) {
+        guard let tracks = try? await item.asset.loadTracks(withMediaType: .video) else { return ([], nil) }
+        if tracks.isEmpty { Diagnostics.shared.record(.info, "player", "video none"); return ([], nil) }
+        var refused: [String] = [], decodes = false, shown: CGSize?
         for track in tracks {
             let formats = (try? await track.load(.formatDescriptions)) ?? []
             let size = (try? await track.load(.naturalSize)) ?? .zero
+            let transform = (try? await track.load(.preferredTransform)) ?? .identity
             let playable = (try? await track.load(.isPlayable)) ?? false
             let codecs = formats.map { format -> String in
                 let code = CMFormatDescriptionGetMediaSubType(format)
                 return String(decoding: [24, 16, 8, 0].map { UInt8((code >> $0) & 0xff) }, as: UTF8.self)
             }
-            Diagnostics.shared.record(.info, "player", "video codec=\(codecs.joined(separator: ",")) size=\(Int(size.width))x\(Int(size.height)) playable=\(playable)")
+            let turned = PictureShape.shown(natural: size, transform: transform)
+            let turn = turned.width == size.width ? "" : " shown=\(Int(turned.width))x\(Int(turned.height))"
+            Diagnostics.shared.record(.info, "player", "video codec=\(codecs.joined(separator: ",")) size=\(Int(size.width))x\(Int(size.height))\(turn) playable=\(playable)")
             if playable { decodes = true } else { refused += codecs }
+            if shown == nil, turned.width > 0, turned.height > 0 { shown = turned }
         }
-        return decodes ? [] : refused
+        return (decodes ? [] : refused, shown)
     }
+
+    /// Whether the picture is wider than tall as it shows, for which way an iPhone's full screen turns (#3805,
+    /// #3806): the playing file's track, known as soon as the item is ready (before the first frame, when Start in
+    /// Full Screen may already ask), else the player's own size. Nil while neither is.
+    var pictureLandscape: Bool? {
+        let item = player.currentItem
+        let track = trackPicture.flatMap { item.map(ObjectIdentifier.init) == $0.item ? $0.size : nil }
+        return PictureShape.landscape(track: track, presented: item?.presentationSize ?? .zero)
+    }
+    /// The shown size of the item's video track (`recordVideoFormat`), with the item it belongs to.
+    @ObservationIgnored private var trackPicture: (item: ObjectIdentifier, size: CGSize)?
 
     /// A file AVPlayer reads by itself and `Remux` can read too: not HLS, and not already repackaged.
     private static func repackagable(_ url: URL) -> Bool {
@@ -2025,6 +2741,13 @@ import IOKit.pwr_mgt
                 self.revealPictureIfReady(); self.revealAudioIfPlaying()
                 return
             }
+            // Where it was, as the other repackagings do: an intro already skipped (a queued next episode skips it the
+            // moment it starts, before its picture is found missing) otherwise played again from 0 (#2921).
+            let position = item.currentTime().seconds
+            if self.pendingResume == nil, item.duration.isNumeric, position.isFinite, position > 1 {
+                self.pendingResume = position
+                self.exactResume = true
+            }
             self.detachItem(); self.observation = nil
             self.repackagedForPicture = true
             self.configure(channel, url: remuxed, generation: active)
@@ -2038,7 +2761,7 @@ import IOKit.pwr_mgt
     private func followSound(_ sound: PlayableSound.Check, item: AVPlayerItem, channel: Channel, url: URL, generation active: UUID) async {
         let level = player.isMuted ? " muted" : player.volume < 1 ? " volume=\(player.volume)" : ""
         Diagnostics.shared.record(sound.verdict == .plays ? .info : .warning, "player",
-                                  "audio codec=\(sound.summary) \(sound.verdict) route=\(Self.audioRoute())\(level)")
+                                  "audio codec=\(sound.summary) \(sound.verdict) route=\(Self.audioRoute())\(level)\(Self.audioLevels())")
         ungroupedUnplayable = sound.ungroupedUnplayable
         if sound.verdict == .switched, !audioChoices.isEmpty { audioChoice = UngroupedAudio.playing(item) }
         // An audio-only file is never silent for want of sound it lacks.
@@ -2100,6 +2823,17 @@ import IOKit.pwr_mgt
         let isAdOrRepair = LiveRepair.upstream(url) != nil
         checkingSegmentsActive = isAdOrRepair || upstream.pathExtension.lowercased() == "m3u8"
             || ["VOD", "LIVE"].contains(item.accessLog()?.events.last?.playbackType ?? "")
+        // Whether the playlist lists a picture AVPlayer may not show: read alongside, so its sound can wait for it
+        // (#3582). A plain file isn't read here: it would be downloaded whole. "Can't tell" (encrypted or
+        // fragmented segments, an unreachable playlist, no program map in the first segment's head) waits too:
+        // treated as radio, such a stream's sound played over the waiting screen (#5172). Only a stream
+        // known to list no picture is exempt.
+        if checkingSegmentsActive { Task { [weak self] in
+            guard await HLSPicture.listed(upstream, headers: channel.headers) != false,
+                  let self, self.generation == active, self.item === item else { return }
+            self.listsPicture = ObjectIdentifier(item)
+            if self.checkingSegmentsActive, !self.showsPicture, self.player.timeControlStatus == .playing { self.holdSound() }
+        } }
         Task { [weak self] in
             var pictureless = 0
             for _ in 0..<120 {
@@ -2121,17 +2855,21 @@ import IOKit.pwr_mgt
                 if !video.isEmpty, await !Self.mayBeHEVC(video) {
                     guard self.generation == active, self.item === item else { return }
                     self.checkingSegmentsActive = false
+                    self.releaseSound()
                     self.revealAudioIfPlaying()
                     return
                 }
                 guard self.generation == active, self.item === item else { return }
                 // The first frames land a beat after sound starts; four checks without any is no picture.
                 guard self.player.timeControlStatus == .playing else { pictureless = 0; continue }
+                // A listed picture that may be HEVC and draws nothing yet (a non-HEVC one returned above).
+                if playlist, self.itemListsPicture { self.holdSound() }
                 pictureless += 1
                 guard pictureless >= 4 else { continue }
                 // Only a playlist can be repackaged; a plain file mustn't be read whole to find that out.
                 guard playlist else {
                     self.checkingSegmentsActive = false
+                    self.releaseSound()
                     self.revealAudioIfPlaying()
                     return
                 }
@@ -2140,6 +2878,7 @@ import IOKit.pwr_mgt
             }
             if let self, self.generation == active, self.item === item {
                 self.checkingSegmentsActive = false
+                self.releaseSound()
                 self.revealAudioIfPlaying()
             }
         }
@@ -2156,6 +2895,32 @@ import IOKit.pwr_mgt
             if codecs.contains(where: { ["hvc1", "hev1", "dvh1", "dvhe"].contains($0) }) { return true }
         }
         return false
+    }
+
+    /// A video AVFoundation took for a sound file: an MP4 behind a `.mp3` name or an audio/mpeg type lists its sound
+    /// track alone, and its sound played over a black screen with nothing failing (#2210). Once such an item is ready
+    /// with sound and no picture, its first bytes are read (`ContainerRescue.hiddenVideoType`); a video opens again,
+    /// AVPlayer told what it is, where it was. A real sound file plays on.
+    private func checkHiddenVideo(_ item: AVPlayerItem, channel: Channel, url: URL, generation active: UUID) {
+        guard !isLive, ["http", "https"].contains(url.scheme?.lowercased() ?? ""), MediaTypeHint.mimeType(for: url) == nil else { return }
+        Task { [weak self] in
+            guard let tracks = try? await item.asset.load(.tracks), tracks.contains(where: { $0.mediaType == .audio }),
+                  !tracks.contains(where: { $0.mediaType == .video }) else { return }
+            guard let self, self.generation == active, self.item === item else { return }
+            guard let type = await ContainerRescue.hiddenVideoType(for: url, headers: channel.headers),
+                  self.generation == active, self.item === item else { return }
+            Diagnostics.shared.record(.warning, "player", "video opened as sound; opening again as \(type) host=\(url.host() ?? "-")")
+            MediaTypeHint.set(type, for: url)
+            self.retrying(via: "container")
+            let position = self.player.currentTime().seconds
+            self.player.pause(); self.loading = true; self.showsPicture = false; self.pictureReadiness.reset()
+            if self.pendingResume == nil, item.duration.isNumeric, position.isFinite, position > 1 {
+                self.pendingResume = position
+                self.exactResume = true
+            }
+            self.detachItem(); self.observation = nil
+            self.configure(channel, url: url, generation: active)
+        }
     }
 
     private func repackageSegments(_ item: AVPlayerItem, channel: Channel, url: URL, generation active: UUID) {
@@ -2175,6 +2940,7 @@ import IOKit.pwr_mgt
             guard let remuxed else {
                 // Not repackaged (an audio-only stream, radio): it never paused, so its sound plays on.
                 self.repackagingSegments = false
+                self.releaseSound()
                 self.revealAudioIfPlaying()
                 return
             }
@@ -2231,10 +2997,43 @@ import IOKit.pwr_mgt
                       self.pictureReadiness.hasObserver, Self.inFront else { continue }
                 dark += 0.5
                 guard dark >= Self.repackagedPicturePatience else { continue }
+                // A ready HLG stream can play sound without drawing a picture or reporting an error. Retry the
+                // same segments without the optional master attribute, once, before reporting no picture.
+                if self.rescueAttempt.address == url, self.rescueAttempt.rung == "rescue-ts",
+                   let alternate = PlaybackRescue.retryWithoutHLGAttribute(url) {
+                    self.detachItem(); self.observation = nil
+                    self.rescueAttempt.address = alternate; self.rescueAttempt.rung = "rescue-ts-implicit-hlg"
+                    self.rescueAttempt.ready = false
+                    if self.automatic == url { self.automatic = alternate }
+                    self.loading = true; self.showsPicture = false; self.pictureReadiness.reset()
+                    self.retrying(via: "rescue-ts-implicit-hlg")
+                    Diagnostics.shared.record(.warning, "player", "rescue HLG picture did not draw; retrying without master attribute")
+                    self.configure(channel, url: alternate, generation: active)
+                    return
+                }
+                if self.retryRemuxHLG(item, channel: channel, url: url, generation: active) { return }
                 self.repackagedPictureFailed(item, channel: channel, url: url)
                 return
             }
         }
+    }
+
+    /// Retry a repackaged HLS stream with the same segments and HDR metadata, without the optional HLG master flag.
+    private func retryRemuxHLG(_ item: AVPlayerItem, channel: Channel, url: URL, generation active: UUID) -> Bool {
+        guard repackagedForPicture, player.currentItem === item, let alternate = Remux.masterWithoutHLG(for: url) else { return false }
+        let position = player.currentTime().seconds
+        if !isLive, pendingResume == nil, item.duration.isNumeric, position.isFinite, position > 1 {
+            pendingResume = position; exactResume = true
+        }
+        recoveryPause.noteReconnect(currentlyPaused: player.timeControlStatus == .paused, fromFailure: true, at: ProcessInfo.processInfo.systemUptime)
+        player.pause(); detachItem(); observation = nil
+        loading = true; showsPicture = false; pictureReadiness.reset()
+        if automatic == url { automatic = alternate }
+        externalSubtitles.playing(alternate)
+        retrying(via: "hls-implicit-hlg")
+        Diagnostics.shared.record(.warning, "player", "repackaged HLG picture refused; retrying without master attribute")
+        configure(channel, url: alternate, generation: active)
+        return true
     }
 
     private func repackagedPictureFailed(_ item: AVPlayerItem, channel: Channel, url: URL) {
@@ -2293,16 +3092,67 @@ import IOKit.pwr_mgt
                 if self.restoreSubtitleChoice(item, tracks: self.mediaTracks.legible, scope: self.subtitleScope) {
                     self.externalSubtitles.nativeChosen()
                 }
+                self.restoreSecondarySubtitleChoice(scope: self.subtitleScope)
+            }
+        }
+    }
+
+    private func clearTimeline() {
+        timelineObservation = nil
+        hasTimeline = false
+        replayProgressDuration = nil
+        replayTimeOrigin = nil
+        canSeekReplay = false
+        replayCanReopen = false
+    }
+
+    /// The share of a programme's scheduled length its media holds when a replay counts as the whole programme:
+    /// servers cut at their own segments, a few seconds either side of the guide's times.
+    private static let completeReplayShare = 0.95
+
+    private func updateTimeline(_ item: AVPlayerItem, replay: ProgrammeReplay?) {
+        let ready = item.status == .readyToPlay
+        let duration = item.duration.seconds
+        let ranges = item.seekableTimeRanges.lazy.map(\.timeRangeValue)
+        let hasRange = ranges.contains { $0.duration.seconds > 0 }
+        let scheduled = replay.map { $0.end.timeIntervalSince($0.start) }
+        // A playlist that holds the programme from start to end is scrubbed as any video is, with its skip buttons and
+        // speeds and no new request. One that holds less of it (a sliding window, a first part) is reopened at the
+        // position asked for, when its address can be.
+        let complete = scheduled.map { duration.isFinite && duration >= $0 * Self.completeReplayShare } ?? false
+        let timeline = ready && duration.isFinite && duration > 0
+            && (replay == nil || (replayOffset == 0 && hasRange && (!replayCanReopen || complete)))
+        if hasTimeline != timeline { hasTimeline = timeline }
+        let fallback = ready && !timeline ? scheduled.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } : nil
+        if replayProgressDuration != fallback { replayProgressDuration = fallback }
+        let seekable = fallback != nil && (replayCanReopen || hasRange)
+        if canSeekReplay != seekable { canSeekReplay = seekable }
+        if fallback != nil, replayTimeOrigin == nil {
+            // Keep the first media timestamp even if the stream's window moves. A stream
+            // with no seekable range can still report its timestamp once playback starts.
+            replayTimeOrigin = ranges.map { $0.start.seconds }.first { $0.isFinite }
+            if replayTimeOrigin == nil, player.currentItem === item, player.timeControlStatus == .playing {
+                let seconds = item.currentTime().seconds
+                if seconds.isFinite, seconds != 0 { replayTimeOrigin = seconds }
             }
         }
     }
 
     /// Follows the episode's item (ready, failed, ended), the player's state, and the transfer, for this playback.
     private func watch(_ item: AVPlayerItem, channel: Channel, url: URL, generation activeGeneration: UUID) {
+        clearTimeline()
         self.item = item
-        audioChoices = []; audioChoice = nil; observedAudioTracks = []; ungroupedUnplayable = []; liveReadyAt = nil
+        audioChoices = []; audioChoice = nil; observedAudioTracks = []; ungroupedUnplayable = []; liveReadyAt = nil; stuckPlayback.reset()
         mediaTracks.follow(item)
-        hasTimeline = item.status == .readyToPlay && item.duration.isNumeric
+        let replay = channel.replay
+        replayCanReopen = ProgramCatchup.seek(channel, to: 0) != nil
+        updateTimeline(item, replay: replay)
+        timelineObservation = item.observe(\.duration, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == activeGeneration, self.item === item, self.timelineObservation != nil else { return }
+                self.updateTimeline(item, replay: replay)
+            }
+        }
         tracksObservation = item.observe(\.tracks, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.generation == activeGeneration, self.item === item else { return }
@@ -2312,14 +3162,17 @@ import IOKit.pwr_mgt
         }
         observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             let status = item.status
-            let timeline = status == .readyToPlay && item.duration.isNumeric
             let failure = item.error
             let refused = Self.refusedLink(failure, log: item.errorLog())
             let network = Self.networkFailure(failure)
             Task { @MainActor [weak self] in
-                guard let self, self.generation == activeGeneration else { return }
-                self.hasTimeline = timeline
+                guard let self, self.generation == activeGeneration, self.item === item else { return }
+                if self.timelineObservation != nil { self.updateTimeline(item, replay: replay) }
                 if status == .readyToPlay {
+                    if self.replayReopenPaused {
+                        self.replayReopenPaused = false
+                        _ = self.recoveryPause.consumeStayPaused()
+                    }
                     if self.isLive { self.liveReadyAt = .now }
                     self.lineReadyAt = .now; self.lineWatch?.cancel(); self.lineWatch = nil
                     self.noteRungRecovered(url)
@@ -2332,6 +3185,7 @@ import IOKit.pwr_mgt
                            self.restoreSubtitleChoice(item, tracks: self.mediaTracks.legible, scope: self.subtitleScope) {
                             self.externalSubtitles.nativeChosen()
                         }
+                        self.restoreSecondarySubtitleChoice(scope: self.subtitleScope)
                         if self.audioChoices.isEmpty, UngroupedAudio.trackIDs(item).count <= (self.mediaTracks.audio?.options.count ?? 0) {
                             _ = self.restoreAudioChoice(item, tracks: self.mediaTracks.audio, scope: self.subtitleScope)
                         }
@@ -2346,8 +3200,11 @@ import IOKit.pwr_mgt
                     }
                     self.rescueAttempt.ready = true
                     Task { [weak self] in
-                        let refused = await Self.recordVideoFormat(item)
-                        guard let self, self.generation == activeGeneration, self.item === item, self.checkingPicture else { return }
+                        let format = await Self.recordVideoFormat(item)
+                        guard let self, self.generation == activeGeneration, self.item === item else { return }
+                        self.trackPicture = format.shown.map { (ObjectIdentifier(item), $0) }
+                        guard self.checkingPicture else { return }
+                        let refused = format.refused
                         // While it is repackaged, `checkingPicture` stays on: the once-a-second resume would otherwise
                         // jump to the saved position and play this item's sound with no picture until then (#515).
                         if Remux.showsPicture(refused) { self.repackage(item, channel: channel, url: url, generation: activeGeneration); return }
@@ -2358,29 +3215,41 @@ import IOKit.pwr_mgt
                         await self.followSound(sound, item: item, channel: channel, url: url, generation: activeGeneration)
                     }
                     self.checkSegmentedPicture(item, channel: channel, url: url, generation: activeGeneration)
-                    if self.repackagedForPicture { self.watchRepackagedPicture(item, channel: channel, url: url, generation: activeGeneration) }
+                    self.checkHiddenVideo(item, channel: channel, url: url, generation: activeGeneration)
+                    if self.repackagedForPicture || (self.rescueAttempt.address == url && ["rescue-ts", "rescue-ts-implicit-hlg"].contains(self.rescueAttempt.rung ?? "")) {
+                        self.watchRepackagedPicture(item, channel: channel, url: url, generation: activeGeneration)
+                    }
                 }
                 if status == .failed {
-                    if self.rescueFailed(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
-                    if self.retryThroughProxy(after: failure, channel: channel, url: url, generation: activeGeneration, gatewayOnly: true, otherwise: { _ in }) { return }
-                    if self.retryRange(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
-                    if self.rescueLink(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
-                    if self.retryHDR(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
-                    if self.retryConvertingAudio(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
-                    let giveUp = { @MainActor [weak self] (reason: String?) -> Void in
-                        guard let self, self.generation == activeGeneration else { return }
-                        self.giveUp(failure, item: item, channel: channel, url: url, refused: refused, network: network, proxyReason: reason)
+                    // Everything below, after a stream of VP9 alone (`retryConvertingPicture`) is ruled out.
+                    let chain: @MainActor () -> Void = { [weak self] in
+                        guard let self, self.generation == activeGeneration, self.item === item else { return }
+                        if self.retryDirectHLS(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
+                        if self.rescueFailed(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
+                        if Self.refusedVariant(failure), self.retryRemuxHLG(item, channel: channel, url: url, generation: activeGeneration) { return }
+                        if self.retryThroughProxy(after: failure, channel: channel, url: url, generation: activeGeneration, gatewayOnly: true, otherwise: { _ in }) { return }
+                        if self.retryRange(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
+                        if self.rescueLink(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
+                        if self.retryHDR(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
+                        if self.retryConvertingAudio(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
+                        let giveUp = { @MainActor [weak self] (reason: String?) -> Void in
+                            guard let self, self.generation == activeGeneration else { return }
+                            if self.retryDirectHLS(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
+                            self.giveUp(failure, item: item, channel: channel, url: url, refused: refused, network: network, proxyReason: reason)
+                        }
+                        // The rest of the chain; a link the container rescue finds nothing for comes back here. One tail: `giveUp`.
+                        let rest: @MainActor () -> Void = { [weak self] in
+                            guard let self, self.generation == activeGeneration else { return }
+                            if self.recoverLoopback(Self.urlErrorCode(failure), channel: channel, url: url, generation: activeGeneration) { return }
+                            if self.reopenedAfterDrop, self.resumeAfterDrop(failure, channel: channel, url: url, generation: activeGeneration) { return }
+                            if self.retryThroughProxy(after: failure, channel: channel, url: url, generation: activeGeneration, otherwise: giveUp) { return }
+                            giveUp(nil)
+                        }
+                        if self.retryUnopened(after: failure, channel: channel, url: url, generation: activeGeneration, otherwise: rest) { return }
+                        rest()
                     }
-                    // The rest of the chain; a link the container rescue finds nothing for comes back here. One tail: `giveUp`.
-                    let rest: @MainActor () -> Void = { [weak self] in
-                        guard let self, self.generation == activeGeneration else { return }
-                        if self.recoverLoopback(Self.urlErrorCode(failure), channel: channel, url: url, generation: activeGeneration) { return }
-                        if self.reopenedAfterDrop, self.resumeAfterDrop(failure, channel: channel, url: url, generation: activeGeneration) { return }
-                        if self.retryThroughProxy(after: failure, channel: channel, url: url, generation: activeGeneration, otherwise: giveUp) { return }
-                        giveUp(nil)
-                    }
-                    if self.retryUnopened(after: failure, channel: channel, url: url, generation: activeGeneration, otherwise: rest) { return }
-                    rest()
+                    if self.retryConvertingPicture(after: failure, channel: channel, url: url, generation: activeGeneration, otherwise: chain) { return }
+                    chain()
                 }
             }
         }
@@ -2389,22 +3258,30 @@ import IOKit.pwr_mgt
             let refused = Self.refusedLink(failure, log: item?.errorLog())
             let logStatus = item?.errorLog()?.events.last?.errorStatusCode
             Task { @MainActor [weak self] in
-                guard let self, self.generation == activeGeneration else { return }
+                guard let self, let item, self.generation == activeGeneration, self.item === item else { return }
+                if self.retryDirectHLS(after: failure, channel: channel, url: url, generation: activeGeneration) { return }
                 if self.recoverLoopback(Self.urlErrorCode(failure), channel: channel, url: url, generation: activeGeneration) { return }
                 if self.resumeAfterDrop(failure, channel: channel, url: url, generation: activeGeneration) { return }
                 let host = self.transfer.host ?? channel.url.host()
-                Diagnostics.shared.record(.error, "player", "interrupted host=\(host ?? "-") at=\(Int(self.player.currentTime().seconds.isFinite ? self.player.currentTime().seconds : -1))s \(failure.map(Self.describe) ?? "-") \(self.failureContext(channel, url: url, item: item))")
-                if self.retryLive(after: failure) { return }
-                if self.tryNextLine(after: failure) { return }
-                let loopback = ["127.0.0.1", "localhost"].contains(url.host() ?? "")
-                let summary = PlaybackFailure.describe(failure, httpStatus: self.transfer.httpStatus ?? logStatus,
-                                                       host: host, upstream: self.transfer.failure,
-                                                       isLoopback: loopback, refused: refused)
-                if self.tryCatalogFallback(after: failure, channel: channel, details: summary.details) { return }
-                self.errorSymbol = summary.symbol
-                self.errorDetails = summary.details
-                self.error = failure == nil ? L10n.text("Playback was interrupted.") : summary.message
-                self.loading = false
+                let at = Int(self.player.currentTime().seconds.isFinite ? self.player.currentTime().seconds : -1)
+                let interrupted: @MainActor () -> Void = { [weak self] in
+                    guard let self, self.generation == activeGeneration else { return }
+                    Diagnostics.shared.record(.error, "player", "interrupted host=\(host ?? "-") at=\(at)s \(failure.map(Self.describe) ?? "-") \(self.failureContext(channel, url: url, item: item))")
+                    if self.retryLive(after: failure) { return }
+                    if self.tryNextLine(after: failure) { return }
+                    let loopback = ["127.0.0.1", "localhost"].contains(url.host() ?? "")
+                    let summary = PlaybackFailure.describe(failure, httpStatus: self.transfer.httpStatus ?? logStatus,
+                                                           host: host, upstream: self.transfer.failure,
+                                                           isLoopback: loopback, refused: refused)
+                    if self.tryCatalogFallback(after: failure, channel: channel, details: summary.details) { return }
+                    self.errorSymbol = summary.symbol
+                    self.errorDetails = summary.details
+                    self.error = failure == nil ? L10n.text("Playback was interrupted.") : summary.message
+                    self.loading = false
+                }
+                // A link that played and then was refused has usually expired: a fresh one plays on from here.
+                if self.renewRefusedLink(after: failure, refused: refused, channel: channel, generation: activeGeneration, otherwise: interrupted) { return }
+                interrupted()
             }
         }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
@@ -2412,14 +3289,14 @@ import IOKit.pwr_mgt
                 guard let self, self.generation == activeGeneration else { return }
                 // Sleep Timer, End of Episode: stop here; a queued next episode waits for Play.
                 if SleepTimer.shared.endsWithItem {
-                    self.saveHistory(completed: true)
+                    self.saveHistory(completed: true); self.scrobble(.ended)
                     _ = SleepTimer.shared.itemEnded()
                     return
                 }
-                if self.sleepFadeRevision != nil { self.saveHistory(completed: true); return }
+                if self.sleepFadeRevision != nil { self.saveHistory(completed: true); self.scrobble(.ended); return }
                 // The queue plays the next episode by itself; `queueMoved` takes over from here.
                 if self.upcoming != nil { return }
-                self.saveHistory(completed: true)
+                self.saveHistory(completed: true); self.scrobble(.ended)
                 if self.looping {
                     self.skipPass = EpisodeSkipPass()
                     self.player.seek(to: .zero); self.player.play()
@@ -2431,7 +3308,8 @@ import IOKit.pwr_mgt
             let paused = player.timeControlStatus == .paused
             let playing = player.timeControlStatus == .playing
             Task { @MainActor [weak self] in
-                guard let self, self.generation == activeGeneration else { return }
+                guard let self, self.generation == activeGeneration, self.item === item, self.player.currentItem === item else { return }
+                if playing || waiting { self.replayReopenPaused = false }
                 if playing, !self.sleepFade.isActive, self.sleepFadeRevision != nil { self.cancelSleepFade() }
                 self.buffering = waiting
                 self.paused = paused
@@ -2441,11 +3319,17 @@ import IOKit.pwr_mgt
                 #if os(macOS)
                 self.displayAwake.hold(!paused)
                 #endif
-                if paused { self.clearBoost(); self.saveHistory() }
+                if paused { self.clearBoost(); self.saveHistory(); self.scrobble(.paused) }
+                if playing { self.scrobble(.playing); self.endOpeningBuffer() }
                 // A queued episode the queue moved to plays under the picture already on screen.
                 if playing, self.showsPicture { self.countPlay(.started) }
                 if playing, !self.showsPicture {
                     self.revealPictureIfReady()
+                    // Only an item that lists a picture: a radio stream's sound is all there is (never held).
+                    // So is the repackaged item that follows, until its own picture shows.
+                    if !self.showsPicture, (self.checkingSegmentsActive && self.itemListsPicture) || self.repackagedForPicture {
+                        self.holdSound()
+                    }
                     if !self.showsPicture {
                         Task { @MainActor [weak self] in
                             try? await Task.sleep(for: .milliseconds(350))
@@ -2467,15 +3351,31 @@ import IOKit.pwr_mgt
         }
         muteObservation = player.observe(\.isMuted, options: [.initial, .new]) { [weak self] player, _ in
             let muted = player.isMuted
-            Task { @MainActor [weak self] in self?.muted = muted }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // The hold's own mute isn't the viewer's; an unmute meanwhile is, and ends the hold.
+                if self.soundHeld { if !muted { self.soundHeld = false } else { return } }
+                self.muted = muted
+            }
         }
         // Every way of changing the player's sound goes through this property: AVKit's own slider, the Mac wheel
         // and arrow keys, and the Sleep Timer's fade. Keep the last level for the next launch.
         volumeObservation = player.observe(\.volume, options: [.new]) { [weak self] _, change in
             guard let level = change.newValue else { return }
-            UserDefaults.standard.set(Double(level), forKey: "playerVolume")
-            Task { @MainActor [weak self] in self?.volume = level }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.volume = level
+                // Saved once the level settles: a slider drag or the Sleep Timer's fade changes it many times a
+                // second, and each write wakes every defaults observer in the app.
+                self.volumeSave?.cancel()
+                self.volumeSave = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(300))
+                    guard !Task.isCancelled else { return }
+                    UserDefaults.standard.set(Double(level), forKey: "playerVolume")
+                }
+            }
         }
+        openingStart = OpeningStart(); openingBuffer = false
         sampler = Task { [weak self] in
             var history: [(date: Date, bytes: Int64)] = []
             var tick = 0
@@ -2498,18 +3398,25 @@ import IOKit.pwr_mgt
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "qaRateLog") { logRate(item) }
         #endif
-        catchUpLive(item)
+        if let replay = channel.replay {
+            updateTimeline(item, replay: replay)
+        } else {
+            catchUpLive(item)
+        }
         queueUpcomingIfDue(item)
         if let url = playing?.url { CENCStreams.updatePosition(for: url, seconds: pendingResume ?? player.currentTime().seconds) }
         if tick % 5 == 0 { saveHistory() }
+        if player.timeControlStatus == .playing { reportToServer(.tick) }
         let events = item.accessLog()?.events ?? []
         let now = Date()
         var next = Transfer(received: events.reduce(Int64(0)) { $0 + max(0, $1.numberOfBytesTransferred) })
         // A resource-loader stream's bytes never reach the access log.
         let cloud = automatic.flatMap { CloudStreams.transfer(for: $0) ?? Remux.transfer(for: $0) }
-        if let cloud { next.received = max(next.received, cloud.received) }
+        let liveTransfer = Remux.liveTransfer(for: url)
+        if let liveTransfer { next.received = liveTransfer.received }
+        else if let cloud { next.received = max(next.received, cloud.received) }
         // HLS through the local proxy: it sees upstream bytes as they arrive.
-        let upstream = proxy?.stats.snapshot
+        let upstream = liveTransfer == nil ? proxy?.stats.snapshot : nil
         if let upstream { next.received = max(next.received, upstream.received) }
         history.append((now, next.received))
         history.removeAll { now.timeIntervalSince($0.date) > 5 }
@@ -2523,7 +3430,8 @@ import IOKit.pwr_mgt
             // The access log can report an infinite bitrate (crash d7b70a868820); skip it rather than show it.
             let media = max(0, last.averageVideoBitrate) + max(0, last.averageAudioBitrate)
             let indicated = last.indicatedBitrate
-            let current = media > 0 && media.isFinite ? media / 8 : (indicated > 0 && indicated.isFinite ? indicated / 8 : nil)
+            // A local live adapter advertises headroom for peaks, not the stream's actual network bitrate.
+            let current = media > 0 && media.isFinite ? media / 8 : (!Remux.isRemuxed(url) && indicated > 0 && indicated.isFinite ? indicated / 8 : nil)
             next.required = [current, transfer.required].compactMap { $0 }.min()
         }
         // The Mac plays HLS through a local proxy; name the real server instead.
@@ -2542,7 +3450,9 @@ import IOKit.pwr_mgt
             next.failure = error.errorComment ?? "\(error.errorDomain) \(error.errorStatusCode)"
         }
         if reopenIfSilent(item, received: next.received, channel: channel, url: url, generation: activeGeneration) { return false }
-        if transfer.received == 0, next.received > 0 { note(L10n.text("Receiving video from %@", Self.server(next.host))) }
+        if leaveIfStuck(item, received: next.received, required: next.required, channel: channel) { return false }
+        if !showsPicture || next.received == 0 { next.loaded = startEarlyIfKeepingUp(item, streamed: cloud != nil && liveTransfer == nil) }
+        if transfer.received == 0, transfer.loaded == 0, next.received > 0 || next.loaded > 0 { note(L10n.text("Receiving video from %@", Self.server(next.host))) }
         if let failure = next.failure, failure != transfer.failure { note(L10n.text("Trouble with %@ (%@), trying again", Self.server(next.host), failure)) }
         transfer = next
         #if DEBUG
@@ -2615,7 +3525,12 @@ import IOKit.pwr_mgt
         return text
     }
     func stop() {
+        stopMPV(); mpvFailed = false
+        replaySeek?.cancel(); replaySeek = nil
+        replaySeekTarget = nil; replaySeekID = nil
+        replayOffset = 0
         countPlay(.abandoned); attempt = nil
+        releaseSound()
         cancelSleepFade()
         #if os(macOS)
         displayAwake.hold(false)
@@ -2625,6 +3540,9 @@ import IOKit.pwr_mgt
             Task { await BilibiliHeartbeat.shared.report(part, seconds: seconds, final: true) }
         }
         saveHistory()
+        scrobble(.closed)
+        traktPlayback = nil; traktSession = TraktScrobbleSession(); audiencePlayback = nil
+        serverItem = nil; serverSession = MediaServerReportSession()
         discardUpcoming()
         upcomingAttempted = false; skipsToUpcoming = false; advanced = nil
         upcomingEpisode = nil; onAdvance = nil; playsOn = { false }; clearBoost()
@@ -2646,7 +3564,7 @@ import IOKit.pwr_mgt
         checkingSegmentsActive = false; repackagingSegments = false
         requestedResumePosition = nil; restoredPosition = nil
         skipScope = nil; skipSettings = EpisodeSkipSettings(); skipPass = EpisodeSkipPass()
-        skipNotice = nil; introNoticeUntil = nil
+        skipNotice = nil; introNoticeUntil = nil; introNoticeScope = nil
         position = 0; duration = 0; editingSkip = false; resumeAfterEditing = false; seekingSegment = false
         skipLookup?.cancel(); skipLookup = nil; skipLookupRevision = UUID()
         skipLookupStarted = false; skipChannel = nil; remoteSkips = []; skipLookupNotBefore = .distantPast; onlineSkipStatus = .off
@@ -2660,6 +3578,8 @@ import IOKit.pwr_mgt
         recoveryPause.clear()
         #if os(iOS)
         airPlayRelay?.cancel(); airPlayRelay = nil
+        airPlayRestore?.cancel(); airPlayRestore = nil; airPlayRestoreID = nil
+        wasOnAirPlay = false; restoreAfterAirPlay = false
         attached = nil; relayAddress = nil; relayedForAirPlay = nil
         #endif
         chat?.stop(); chat = nil
@@ -2669,8 +3589,10 @@ import IOKit.pwr_mgt
         sampler?.cancel(); sampler = nil
         transfer = Transfer(); steps = []
         error = nil; errorDetails = nil; errorSymbol = "play.slash.fill"; switchNotice = nil
-        if let proxy { Task { await proxy.stop() } }; proxy = nil
+        if let proxy { Task { await proxy.stop() } }
+        proxy = nil; proxyOrigin = nil; canRetryDirectHLS = false
         observation = nil
+        clearTimeline()
         tracksObservation = nil; observedAudioTracks = []
         timeObservation = nil
         muteObservation = nil
@@ -2684,10 +3606,17 @@ import IOKit.pwr_mgt
     }
     /// Records where the episode is; `item` is the episode's own, which the queue may already have moved past.
     func saveHistory(completed: Bool = false, item: AVPlayerItem? = nil) {
-        guard let item = item ?? self.item, item.status == .readyToPlay,
-              pendingResume == nil, !restoringPosition, !seekingSegment else { return }
-        let length = item.duration.seconds
-        let time = completed && length.isFinite ? length : item.currentTime().seconds
+        let length: Double, time: Double
+        if item == nil, let mpv {
+            guard mpv.started else { return }
+            length = mpv.duration > 0 ? mpv.duration : .nan
+            time = completed && length.isFinite ? length : mpv.position
+        } else {
+            guard let item = item ?? self.item, item.status == .readyToPlay,
+                  pendingResume == nil, !restoringPosition, !seekingSegment else { return }
+            length = item.duration.seconds
+            time = completed && length.isFinite ? length : item.currentTime().seconds
+        }
         guard time.isFinite, time >= 1 else { return }
         if let playing { recordCachedPlayback?(playing, time, length.isFinite ? length : 0) }
         guard let context = historyContext else { return }
@@ -2696,6 +3625,85 @@ import IOKit.pwr_mgt
             history.record(context, position: time, duration: length.isFinite ? length : 0)
         }
         if let part = bilibiliPart { Task { await BilibiliHeartbeat.shared.report(part, seconds: time, final: completed) } }
+    }
+
+    /// Tells Trakt the video started, paused or stopped: at these player events only, never on a timer (#2957). The
+    /// scrobbler sends it off the main thread and asks Incognito first. `item` is the episode's own, which the queue may
+    /// already have moved past.
+    private func scrobble(_ event: TraktScrobbleSession.Event, item: AVPlayerItem? = nil) {
+        // A media server hears the same events, and where playback is every few seconds between them (`sample`).
+        switch event {
+        case .playing: reportToServer(.playing, item: item)
+        case .paused: reportToServer(.paused, item: item)
+        case .ended: reportToServer(.ended, item: item)
+        case .closed: reportToServer(.closed, item: item)
+        }
+        reportToAudience(event, item: item)
+        guard scrobblesToTrakt, Trakt.isAvailable, let playback = traktPlayback,
+              let item = item ?? self.item, item.status == .readyToPlay else { return }
+        let length = item.duration.seconds
+        // Before the resume seek lands, where it is going is where the viewer is.
+        let time = event == .ended ? length : (pendingResume ?? item.currentTime().seconds)
+        guard let progress = TraktScrobble.progress(position: time, duration: length),
+              let action = traktSession.next(event, progress: progress) else { return }
+        TraktScrobbler.shared.report(action, playback, progress: progress)
+    }
+
+    /// Shares that the viewer watches this title, in its audience (App/WatchAudience.swift): at a pause, the end or
+    /// closing (at most every two minutes while it plays on), once a little of it was watched.
+    private func reportToAudience(_ event: TraktScrobbleSession.Event, item: AVPlayerItem? = nil) {
+        guard event != .playing, let playback = audiencePlayback, let item = item ?? self.item, item.status == .readyToPlay else { return }
+        let length = item.duration.seconds
+        let time = event == .ended ? length : (pendingResume ?? item.currentTime().seconds)
+        guard let progress = TraktScrobble.progress(position: time, duration: length) else { return }
+        WatchAudienceReporter.shared.report(playback, progress: progress, final: event != .paused)
+    }
+
+    /// The video's TMDB match key, as the online intro and outro lookup uses it. Debug builds: `-qaTraktItem movie:603`
+    /// (or `episode:<show>:<season>:<episode>`) stands in for a match, for QA against a local Trakt (`-qaTrakt`).
+    private static func traktPlayback(_ channel: Channel, key: String?) -> TraktPlayback? {
+        let episode = channel.historyContext?.episodeName ?? channel.name
+        #if DEBUG
+        if let spec = UserDefaults.standard.string(forKey: "qaTraktItem"), let item = TraktScrobble.Item(spec: spec) {
+            return TraktPlayback(matchKey: key ?? "qa", episodeName: episode, item: item)
+        }
+        #endif
+        guard let key else { return nil }
+        return TraktPlayback(matchKey: key, episodeName: episode)
+    }
+
+    /// Tells the Emby, Jellyfin or Plex server playing where playback is (#3658): on starting, pausing, playing again
+    /// and stopping, and every 10 seconds while it plays (`MediaServerReportSession`). Off the main thread, and not in
+    /// Incognito (`MediaServerReporter`).
+    private func reportToServer(_ event: MediaServerReportSession.Event, item: AVPlayerItem? = nil) {
+        guard let serverItem, let item = item ?? self.item, item.status == .readyToPlay else { return }
+        let length = item.duration.seconds
+        // Before the resume seek lands, where it is going is where the viewer is.
+        let time = event == .ended ? length : (pendingResume ?? item.currentTime().seconds)
+        guard let report = serverSession.next(event, position: time, duration: length, now: Date()) else { return }
+        MediaServerReporter.shared.report(report, for: serverItem)
+    }
+
+    /// Where the server playing says to start, asked while the file is being prepared.
+    private func serverPosition(_ channel: Channel) -> Task<MediaServerState?, Never>? {
+        guard let item = serverItem, channel.historyContext != nil else { return nil }
+        return Task { await MediaServerPlayback.state(item) }
+    }
+
+    /// Starts at the server's position instead of this device's when the server's is newer: the item was played on
+    /// another device since (`MediaServerResume`).
+    private func applyServerPosition(_ lookup: Task<MediaServerState?, Never>, channel: Channel) async {
+        let state = await lookup.value
+        guard let state, let context = channel.historyContext else { return }
+        let entry = history.entries.first {
+            $0.id == context.id && $0.context.episodeID == context.episodeID && $0.context.episodeFlag == context.episodeFlag
+        }
+        // What this device would do: the position it was asked to start at, else a start, when it played the item.
+        let local = channel.resumePosition ?? (entry == nil ? nil : 0)
+        let start = MediaServerResume.position(local: local, localDate: entry?.updatedAt, server: state)
+        Diagnostics.shared.record(.info, "player", "server position=\(Int(state.position))s watched=\(state.watched) local=\(local.map { "\(Int($0))s" } ?? "-") start=\(Int(start ?? 0))s")
+        guard start != pendingResume else { return }
+        pendingResume = start; requestedResumePosition = start
     }
 
     /// Per-episode state: where its history goes, where it resumes, the intro and outro to skip, its danmaku.
@@ -2709,13 +3717,20 @@ import IOKit.pwr_mgt
         subtitleScope = Self.subtitleScope(for: channel)
         skipScope = channel.skipScope
         skipSettings = skipScope.map { EpisodeSkipSettings.load(scope: $0, defaults: skipDefaults) } ?? EpisodeSkipSettings()
-        // A new title starts at the speed set in Settings › Playback, when one is set. Its next episodes and other
-        // lines keep the speed picked in the player (#1015, #1076). Channels without a title (live playlists, a
-        // pasted address) keep the speed as before; live rooms play at 1×.
+        #if DEBUG
+        // `-qaSkipTimes <intro end>,<outro length>`: skipping on with those times for this video, not saved (#4420).
+        if skipScope != nil, let times = UserDefaults.standard.string(forKey: "qaSkipTimes")?.split(separator: ",").compactMap({ Double($0) }),
+           times.count == 2 {
+            skipSettings = EpisodeSkipSettings(enabled: true, introEnd: times[0], outroLength: times[1])
+        }
+        #endif
+        // A new title starts at the speed last picked for it, else at the one set in Settings › Playback (#3813).
+        // Its next episodes and other lines keep the speed picked in the player (#1015, #1076). Channels without a
+        // title (live playlists, a pasted address) keep the speed as before; live rooms play at 1×.
         if live {
             setDefaultSpeed(1)
-        } else if let scope = channel.skipScope, scope != speedScope, let start = PlaybackSpeed.chosen() {
-            setDefaultSpeed(start)
+        } else if let scope = channel.skipScope, scope != speedScope {
+            setDefaultSpeed(TitleSpeed.start(for: scope, defaults: skipDefaults))
         }
         if channel.skipScope != nil { speedScope = channel.skipScope }
         if player.rate != 0, boost == nil, player.rate != player.defaultRate { player.rate = player.defaultRate }
@@ -2729,6 +3744,11 @@ import IOKit.pwr_mgt
         onlineSkipStatus = looksUpSkipsOnline && !live ? .waiting : .off
         sourceSkips = channel.skips; skipOffer = nil; skippedSource = []; chapters = []
         bilibiliPart = channel.bilibiliPart
+        traktSession = TraktScrobbleSession()
+        traktPlayback = live || !scrobblesToTrakt || !Trakt.isAvailable ? nil : Self.traktPlayback(channel, key: skipMatchKey?(channel))
+        audiencePlayback = live || !scrobblesToTrakt ? nil : Self.traktPlayback(channel, key: skipMatchKey?(channel))
+        serverSession = MediaServerReportSession()
+        serverItem = live ? nil : MediaServerPlayback.item(for: channel.url)
         position = 0; duration = 0
         upcomingAttempted = false
         // Keep the context even when native comments win, so an explicit service/platform chosen in Settings can
@@ -2824,22 +3844,30 @@ import IOKit.pwr_mgt
 }
 
 extension PlaybackSession {
-    /// A catalog stream made ready for AVPlayer: past the plugin's proxy, at a cloud drive's CDN or a
-    /// saved download, and on the Mac through the local HLS adapter, which stops with the episode.
+    /// A catalog stream made ready for AVPlayer. Its HLS adapter, if any, stops with the episode.
     fileprivate struct Prepared {
         var url: URL
         /// A cloud drive's original in a container AVPlayer can't open (MKV, AVI, ...) that couldn't be repackaged.
         var matroska = false
         /// Every byte passes through the plugin runtime.
         var pluginProxy = false
-        #if os(macOS)
         var adapter: HLSProxy?
         /// The address `adapter` fetches.
         var adapterOrigin: URL?
-        #endif
+        var canRetryDirectHLS = false
+        /// A replay endpoint named as HLS whose actual response is a continuous transport stream.
+        var replayTransportStream = false
     }
 
-    fileprivate func prepare(_ channel: Channel) async throws -> Prepared {
+    private func adoptHLSAdapter(_ prepared: Prepared, channel: Channel, generation active: UUID) {
+        if let proxy, proxy !== prepared.adapter { Task { await proxy.stop() } }
+        proxy = prepared.adapter; proxyOrigin = prepared.adapterOrigin
+        canRetryDirectHLS = prepared.canRetryDirectHLS
+        if prepared.replayTransportStream { repackagedForPicture = true }
+        if let proxy { renewLive(proxy, channel: channel, generation: active) }
+    }
+
+    fileprivate func prepare(_ channel: Channel, liveChannel: Bool = false) async throws -> Prepared {
         #if os(tvOS)
         // An HDR refusal while the TV stayed in SDR says nothing once Match Dynamic Range is switched (and back).
         if Remux.refusesHDR || Remux.refusesDolbyVision, Self.refusedMatching != HDRDisplay.matching {
@@ -2901,7 +3929,7 @@ extension PlaybackSession {
         // MKV, AVI, FLV, WMV and RMVB from a drive play repackaged as HLS; AVPlayer opens none of them.
         if address.scheme == CloudStreams.scheme, await CloudStreams.needsRemux(address) {
             try Task.checkCancellation()
-            note(L10n.text("Repackaging the video for this device"))
+            note(Self.openingNote)
             if let source = await CloudStreams.remuxSource(for: address), let url = try await Self.remux(source, channel: channel) {
                 prepared.url = url
                 return prepared
@@ -2931,7 +3959,7 @@ extension PlaybackSession {
         if !prepared.pluginProxy, channel.url.scheme == "http", Remux.hidesName(address),
            let source = await Remux.sniffedSource(address, headers: channel.headers, renewal: renewal(for: channel, length: nil, name: address.lastPathComponent)) {
             if Task.isCancelled { await source.close(); throw CancellationError() }
-            note(L10n.text("Repackaging the video for this device"))
+            note(Self.openingNote)
             Diagnostics.shared.record(.info, "player", "plugin server sends a file to repackage")
             if let url = try await Self.remux(source, channel: channel) {
                 prepared.url = url
@@ -2940,10 +3968,12 @@ extension PlaybackSession {
             try Task.checkCancellation()
         }
         // A link or saved file whose name says MKV, a disc image and the like is repackaged too; when that fails
-        // AVPlayer tries it as it is.
-        if Remux.handles(name: address.lastPathComponent) || DiscImage.handles(name: address.lastPathComponent),
+        // AVPlayer tries it as it is. So is an MPEG-TS file on this device (.ts, .m2ts from a camera, #3847): AVPlayer
+        // reads that container only inside HLS, and refused the file opened with the app.
+        let localStream = address.isFileURL && ["ts", "m2ts", "mts"].contains(address.pathExtension.lowercased())
+        if Remux.handles(name: address.lastPathComponent) || DiscImage.handles(name: address.lastPathComponent) || localStream,
            ["http", "https", "file"].contains(address.scheme) {
-            note(L10n.text("Repackaging the video for this device"))
+            note(Self.openingNote)
             let source: RemuxSource?
             if address.isFileURL { source = try? Remux.fileSource(address) }
             else {
@@ -2973,6 +4003,21 @@ extension PlaybackSession {
                 return prepared
             }
         }
+        #if os(tvOS)
+        // On tvOS 27 the sound going to a HomePod (AirPlay) stops partway into an MP4 that AVPlayer reads itself, while
+        // the player still plays (#2072, #1781); the same streams as local HLS keep it (Plozz #97). So on an AirPlay
+        // route an MP4 is repackaged too, its picture copied. Experimental: when that can't be, it plays as before.
+        if prepared.url == address, !prepared.pluginProxy, Self.airPlayRoute, let source = await airPlayMP4Source(address, channel: channel) {
+            if Task.isCancelled { await source.close(); throw CancellationError() }
+            note(L10n.text("Repackaging the video for this device"))
+            Diagnostics.shared.record(.info, "player", "airplay mp4 repackaged host=\(address.host() ?? "-")")
+            if let url = try await Self.remux(source, channel: channel, copyingPicture: true) {
+                prepared.url = url
+                return prepared
+            }
+            try Task.checkCancellation()
+        }
+        #endif
         if address.pathExtension.lowercased() == "mpd", ["http", "https"].contains(address.scheme),
            let master = await ContainerRescue.dashManifest(address, headers: channel.headers) {
             try Task.checkCancellation()
@@ -2980,26 +4025,55 @@ extension PlaybackSession {
             return prepared
         }
         #if os(macOS)
-        if address.pathExtension.lowercased() == "m3u8", ["http", "https"].contains(address.scheme), channel.url.scheme != DownloadLibrary.scheme {
+        let patience: HLSProxy.Patience? = .opening
+        #else
+        let patience: HLSProxy.Patience? = !liveChannel ? (AdSkip.enabled && !Self.airPlayRoute && CastRelay.airPlayReach(address) == .direct ? .adFiltering : channel.replay != nil ? .probe : nil) : nil
+        #endif
+        if let patience, prepared.url == address, address.pathExtension.lowercased() == "m3u8",
+           ["http", "https"].contains(address.scheme), channel.url.scheme != DownloadLibrary.scheme {
             let adapter = HLSProxy(headers: channel.headers.merging(CloudStreams.playlistHeaders(for: address) ?? [:]) { $1 })
-            do { prepared.url = try await adapter.start(url: address); prepared.adapter = adapter; prepared.adapterOrigin = address }
+            do {
+                let proxied = try await adapter.start(url: address, patience: patience)
+                #if !os(macOS)
+                if patience == .probe {
+                    // The probe was needed to identify continuous TS, but ad filtering is disabled.
+                    await adapter.stop()
+                } else {
+                    prepared.url = proxied; prepared.adapter = adapter; prepared.adapterOrigin = address
+                    prepared.canRetryDirectHLS = patience == .adFiltering
+                }
+                #else
+                prepared.url = proxied; prepared.adapter = adapter; prepared.adapterOrigin = address
+                prepared.canRetryDirectHLS = patience == .adFiltering
+                #endif
+            }
             catch let failure as HLSProxy.Failure {
-                // Not a playlist (an .m3u8 address that sends MPEG-TS, say): AVPlayer gets it as it is, as on iPhone.
-                Diagnostics.shared.record(.info, "player", "hls proxy skipped host=\(channel.url.host() ?? "-") \(failure.localizedDescription)")
+                if channel.replay != nil, failure == .notPlaylist("mpeg-ts") {
+                    // Some replay providers name a continuous transport stream .m3u8. AVPlayer may sit on its
+                    // sound for 30 seconds without reporting the range error, so adapt the detected bytes now.
+                    do {
+                        let stream = try await TSLive.open(address, headers: channel.headers)
+                        if Task.isCancelled { Remux.stop(stream); throw CancellationError() }
+                        // Some devices reject the explicit HLG variant before requesting any media. Replay
+                        // streams are opened afresh on every seek, so start with the compatible master while
+                        // retaining the original HEVC HDR metadata in the media itself.
+                        prepared.url = Remux.masterWithoutHLG(for: stream) ?? stream
+                        prepared.replayTransportStream = true
+                        Diagnostics.shared.record(.info, "player", "replay MPEG-TS adapted host=\(channel.url.host() ?? "-")")
+                    } catch {
+                        try Task.checkCancellation()
+                        Diagnostics.shared.failure("player", "replay MPEG-TS adaptation", error)
+                    }
+                } else {
+                    Diagnostics.shared.record(.info, "player", "hls proxy skipped host=\(channel.url.host() ?? "-") \(failure.localizedDescription)")
+                }
             }
             catch {
-                if !Task.isCancelled { Diagnostics.shared.record(.error, "player", "proxy failed host=\(channel.url.host() ?? "-") \(Self.describe(error))") }
-                throw error
+                try Task.checkCancellation()
+                guard patience == .adFiltering || patience == .probe else { throw error }
+                Diagnostics.shared.record(.info, "player", "hls proxy opening failed host=\(channel.url.host() ?? "-") \(Self.describe(error)); opening directly")
             }
         }
-        #else
-        // A video whose playlist carries spliced-in ads opens through the loader that cuts them (#567); any other plays as it is.
-        if prepared.url == address, address.pathExtension.lowercased() == "m3u8", ["http", "https"].contains(address.scheme),
-           channel.url.scheme != DownloadLibrary.scheme,
-           let routed = await AdSkip.route(address, headers: channel.headers.merging(CloudStreams.playlistHeaders(for: address) ?? [:]) { $1 }) {
-            prepared.url = routed
-        }
-        #endif
         return prepared
     }
 
@@ -3026,27 +4100,55 @@ extension PlaybackSession {
 
     /// The repackaged file's address, nil when FFmpeg can't read it. A disc image that can't play says why:
     /// AVPlayer can't open it either.
-    fileprivate static func remux(_ source: RemuxSource, channel: Channel) async throws -> URL? {
+    fileprivate static func remux(_ source: RemuxSource, channel: Channel, copyingPicture: Bool = false) async throws -> URL? {
         Remux.screenCaptured = screenCaptured
         // Only the files for this episode: a drive's folder holds every episode's.
         let video = SubtitleMatch.episode(channel.name) != nil ? channel.name : channel.url.lastPathComponent.removingPercentEncoding ?? channel.name
         let files = Array(SubtitleMatch.candidates(channel.subtitles, video: video).prefix(8))
-        do { return try await Remux.open(source, subtitles: files, headers: channel.headers) }
+        do { return try await Remux.open(source, subtitles: files, headers: channel.headers, copyingPicture: copyingPicture) }
         catch let error as DiscImage.Failure {
             Diagnostics.shared.record(.warning, "player", "disc image \(error)")
             throw error
         } catch {
+            // Repackaged by choice (AirPlay), not need: the file plays as it is, which is no failure to report.
+            if copyingPicture {
+                if !Task.isCancelled { Diagnostics.shared.record(.info, "player", "airplay mp4 plays as it is: \(describe(error))") }
+                return nil
+            }
             if !Task.isCancelled { Diagnostics.shared.failure("player", "remux source=\(channel.historyContext?.sourceKey ?? "-")", error) }
             return nil
         }
     }
 
+    #if os(tvOS)
+    /// The MP4 file behind `address` (by its first bytes) for the repackager on an AirPlay route, read apart from the
+    /// stream AVPlayer would open, so that the episode still plays as it is when repackaging declines it.
+    private func airPlayMP4Source(_ address: URL, channel: Channel) async -> RemuxSource? {
+        switch address.scheme ?? "" {
+        case "file":
+            return ["mp4", "m4v", "mov"].contains(address.pathExtension.lowercased()) ? try? Remux.fileSource(address) : nil
+        case CloudStreams.scheme:
+            // Not a drive that signs each request afresh: the repackager's own reads couldn't.
+            guard let file = await CloudStreams.source(for: address), file.freshHeaders == nil else { return nil }
+            return await Remux.sniffedSource(file.url, headers: file.headers, accepting: Remux.isMP4,
+                                             renewal: renewal(for: channel, length: file.length, name: file.name))
+        case "http", "https":
+            guard !Self.namesNoMP4.contains(address.pathExtension.lowercased()) else { return nil }
+            return await Remux.sniffedSource(address, headers: channel.headers, accepting: Remux.isMP4,
+                                             renewal: renewal(for: channel, length: nil, name: address.lastPathComponent))
+        default:
+            return nil
+        }
+    }
+
+    /// Extensions that name no MP4, whose first bytes aren't worth a request.
+    private static let namesNoMP4: Set<String> = ["m3u8", "m3u", "mpd", "ts", "m2ts", "mts", "flv", "mp3", "m4a", "aac", "flac", "wav"]
+    #endif
+
     /// The local HLS adapter, or repackager, of a stream that won't play after all.
     fileprivate static func stopAdapter(_ prepared: Prepared) {
         Remux.stop(prepared.url)
-        #if os(macOS)
         if let adapter = prepared.adapter { Task { await adapter.stop() } }
-        #endif
     }
 }
 
@@ -3178,6 +4280,7 @@ extension PlaybackSession {
     fileprivate func queueMoved() {
         guard let upcoming, player.currentItem === upcoming.item else { return }
         saveHistory(completed: !skipsToUpcoming, item: item)
+        scrobble(skipsToUpcoming ? .closed : .ended, item: item)
         skipsToUpcoming = false
         let channel = upcoming.channel
         Diagnostics.shared.record(.info, "player", "advance name=\(channel.name) ready=\(upcoming.item.status == .readyToPlay) route=\(Self.audioRoute())")
@@ -3186,18 +4289,14 @@ extension PlaybackSession {
         if let automatic { CloudStreams.stop(automatic); Remux.stop(automatic) }
         stopRescue(); rescueAttempt = PlaybackRescue.Attempt()
         rescueAttempt.ready = upcoming.item.status == .readyToPlay
-        if let proxy { Task { await proxy.stop() } }
-        #if os(macOS)
-        proxy = upcoming.prepared.adapter; proxyOrigin = upcoming.prepared.adapterOrigin
-        #else
-        proxy = nil
-        #endif
         detachItem(); observation = nil
         upcomingObservation = nil; upcomingTask = nil; self.upcoming = nil
         player.actionAtItemEnd = .pause
         generation = UUID()
         recoveryPause.clear()
         let activeGeneration = generation
+        lineReadyAt = nil; rung = nil; rungTried = false
+        adoptHLSAdapter(upcoming.prepared, channel: channel, generation: activeGeneration)
         transfer = Transfer(); steps = []
         catalogDanmaku.clear(); sourceDanmaku = []
         error = nil; errorDetails = nil; errorSymbol = "play.slash.fill"; switchNotice = nil; quality = nil
@@ -3211,9 +4310,12 @@ extension PlaybackSession {
         loadPartExtras(channel, generation: activeGeneration)
         player.allowsExternalPlayback = Self.allowsExternalPlayback(upcoming.prepared.url, relayed: false)
         qualities = DashStreams.qualities(for: upcoming.prepared.url)
+        applyRememberedQuality()
         watch(upcoming.item, channel: channel, url: upcoming.prepared.url, generation: activeGeneration)
         #if os(iOS)
         airPlayRelay?.cancel(); airPlayRelay = nil
+        airPlayRestore?.cancel(); airPlayRestore = nil; airPlayRestoreID = nil
+        wasOnAirPlay = Self.airPlayRoute; restoreAfterAirPlay = false
         attached = (channel, upcoming.prepared.url, activeGeneration); relayedForAirPlay = nil
         followAirPlay()
         #endif
@@ -3360,9 +4462,16 @@ extension PlaybackSession {
     }
 
     /// How the download goes: its speed (against what the video needs, once known) and how much has arrived;
-    /// before the first bytes, the server it waits on.
+    /// before the first bytes are counted, the seconds of video parsed so far, or else the server it waits on.
     private var downloadLine: String? {
-        guard transfer.received > 0 else { return transfer.host.map { L10n.text("Waiting for %@", Self.server($0)) } }
+        guard transfer.received > 0 else {
+            // The first segment still coming in: how much video it brought so far is all there is to tell.
+            if transfer.loaded >= 1 {
+                let seconds = Duration.seconds(Int(transfer.loaded)).formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated))
+                return L10n.text("%@ of video loaded", seconds)
+            }
+            return transfer.host.map { L10n.text("Waiting for %@", Self.server($0)) }
+        }
         let received = L10n.text("%@ received", ByteCountFormatter.string(fromByteCount: transfer.received, countStyle: .file))
         guard let bytes = transfer.bytesPerSecond else { return received }
         let speed = transfer.required.map { L10n.text("%@ · needs %@", Self.rate(bytes), Self.rate($0)) } ?? Self.rate(bytes)
@@ -3379,6 +4488,10 @@ extension PlaybackSession {
             return PlaybackWait(message: L10n.text("This line isn't answering right now."), suggestsLines: linesHint)
         }
         if elapsed >= LoadingCard.patience {
+            // No bytes counted yet, but video parsed from a first segment still arriving: the server answers, slowly.
+            if transfer.received == 0, transfer.loaded > 0 {
+                return PlaybackWait(message: L10n.text("The connection is a little slow. Still loading…"), suggestsLines: linesHint)
+            }
             if transfer.received == 0 {
                 return PlaybackWait(message: L10n.text("The server hasn't answered yet. Still trying…"), suggestsLines: linesHint)
             }
@@ -3417,6 +4530,133 @@ final class DisplayAwake {
     }
 
     deinit { if let assertion { IOPMAssertionRelease(assertion) } }
+}
+
+/// Pauses playback when the headphones come out, as iOS does on its own (#3053). macOS has no AVAudioSession, so this
+/// watches CoreAudio: wired headphones are a data source of the built-in output, not a device of their own, so a
+/// device change alone would miss them. It listens for the default output device changing and for that device's data
+/// source changing, and fires when the source leaves the headphones ('hdpn') for anything else. Bluetooth headphones
+/// are a device of their own (Bluetooth transport), so the default output moving from them to any other device counts
+/// too. 'hdpn' is the data source CoreAudio reports for headphones in the Mac's own jack.
+final class HeadphoneUnplugPause: @unchecked Sendable {
+    /// The built-in output's headphones data source ('hdpn').
+    private static let headphonesSource: UInt32 = 0x6864706e
+    private var listening = false
+    private var listenedDevice = AudioDeviceID(kAudioDeviceUnknown)
+    private var wasHeadphones = false
+    var onUnplug: (() -> Void)?
+
+    private var deviceAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+    private var sourceAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDataSource,
+        mScope: kAudioObjectPropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain)
+
+    init() {
+        wasHeadphones = isHeadphones()
+        start()
+    }
+
+    deinit {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        AudioObjectRemovePropertyListener(AudioObjectID(kAudioObjectSystemObject), &deviceAddress, Self.listener, context)
+        if listenedDevice != kAudioDeviceUnknown {
+            var address = sourceAddress
+            AudioObjectRemovePropertyListener(listenedDevice, &address, Self.listener, context)
+        }
+    }
+
+    private func defaultDevice() -> AudioDeviceID {
+        var device = AudioDeviceID(kAudioDeviceUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &deviceAddress, 0, nil, &size, &device) == noErr else {
+            return AudioDeviceID(kAudioDeviceUnknown)
+        }
+        return device
+    }
+
+    private func isHeadphones() -> Bool {
+        let device = defaultDevice()
+        guard device != kAudioDeviceUnknown else { return false }
+        var transport = UInt32(0)
+        var transportSize = UInt32(MemoryLayout<UInt32>.size)
+        var transportAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
+                                                          mScope: kAudioObjectPropertyScopeGlobal,
+                                                          mElement: kAudioObjectPropertyElementMain)
+        if AudioObjectGetPropertyData(device, &transportAddress, 0, nil, &transportSize, &transport) == noErr,
+           transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE {
+            return true
+        }
+        // USB EarPods report a headphone terminal on their output stream, not the built-in jack's data source.
+        if transport == kAudioDeviceTransportTypeUSB, hasHeadphoneOutput(device) { return true }
+        var source = UInt32(0)
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = sourceAddress
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &source) == noErr else { return false }
+        return source == Self.headphonesSource
+    }
+
+    private func hasHeadphoneOutput(_ device: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeOutput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr else { return false }
+        let stride = MemoryLayout<AudioStreamID>.stride
+        guard size > 0, Int(size).isMultiple(of: stride) else { return false }
+        var streams = [AudioStreamID](repeating: 0, count: Int(size) / stride)
+        let status = streams.withUnsafeMutableBytes { buffer in
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, buffer.baseAddress!)
+        }
+        guard status == noErr else { return false }
+        var terminal = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyTerminalType, mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+        return streams.prefix(Int(size) / stride).contains { stream in
+            var type: UInt32 = 0
+            var bytes = UInt32(MemoryLayout<UInt32>.size)
+            return AudioObjectGetPropertyData(stream, &terminal, 0, nil, &bytes, &type) == noErr && type == kAudioStreamTerminalTypeHeadphones
+        }
+    }
+
+    private func start() {
+        guard !listening else { return }
+        listening = true
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        AudioObjectAddPropertyListener(AudioObjectID(kAudioObjectSystemObject), &deviceAddress, Self.listener, context)
+        listenOnDefaultDevice()
+    }
+
+    private func listenOnDefaultDevice() {
+        let device = defaultDevice()
+        if device != listenedDevice {
+            if listenedDevice != kAudioDeviceUnknown {
+                var address = sourceAddress
+                AudioObjectRemovePropertyListener(listenedDevice, &address, Self.listener, Unmanaged.passUnretained(self).toOpaque())
+            }
+            listenedDevice = device
+            if device != kAudioDeviceUnknown {
+                var address = sourceAddress
+                AudioObjectAddPropertyListener(device, &address, Self.listener, Unmanaged.passUnretained(self).toOpaque())
+            }
+        }
+    }
+
+    private static let listener: AudioObjectPropertyListenerProc = { _, _, _, context in
+        guard let context else { return noErr }
+        Unmanaged<HeadphoneUnplugPause>.fromOpaque(context).takeUnretainedValue().deviceChanged()
+        return noErr
+    }
+
+    private func deviceChanged() {
+        // The default device may have changed: re-listen on the new device's data source.
+        listenOnDefaultDevice()
+        let headphones = isHeadphones()
+        defer { wasHeadphones = headphones }
+        guard wasHeadphones, !headphones else { return }
+        onUnplug?()
+    }
 }
 #endif
 
@@ -3463,6 +4703,17 @@ final class DisplayAwake {
     /// The player's page went away: every mode back now, unless another player view opened over it meanwhile.
     static func playerPageClosed() { if players <= 1 { release() } }
 
+    /// The Apple TV setting "Match Dynamic Range for HDR Only" (#3835), off unless chosen.
+    static var hdrOnly: Bool { UserDefaults.standard.bool(forKey: DisplayModeRule.hdrOnlyKey) }
+
+    /// Whether `asset` shows an HDR picture (`DisplayModeRule`): its tracks' tags, or for a stream, whose tracks only
+    /// load as it plays, the VIDEO-RANGE its variants list.
+    static func showsHDR(_ asset: AVAsset) async -> Bool {
+        if (try? await VideoEnhancer.containsHDRVideo(asset)) == true { return true }
+        guard let stream = asset as? AVURLAsset, let variants = try? await stream.load(.variants) else { return false }
+        return DisplayModeRule.isHDR(videoRanges: variants.compactMap { $0.videoAttributes?.videoRange.rawValue })
+    }
+
     /// Every manager a mode was asked on, and every window's, back to the mode chosen in Settings.
     private static func release() {
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).map(\.avDisplayManager)
@@ -3508,7 +4759,8 @@ final class DisplayAwake {
     static func switchTo(_ picture: Remux.HDRPicture) async {
         guard let manager, manager.isDisplayCriteriaMatchingEnabled, let format = format(picture) else { return }
         requested = picture; requestedOn = manager
-        DisplayCriteria.prefer(AVDisplayCriteria(refreshRate: Float(picture.frameRate), formatDescription: format), on: manager, by: owner)
+        let criteria = rangeCriteria(for: picture) ?? AVDisplayCriteria(refreshRate: Float(picture.frameRate), formatDescription: format)
+        DisplayCriteria.prefer(criteria, on: manager, by: owner)
         let start = Date()
         var began = false
         while Date().timeIntervalSince(start) < 10 {
@@ -3516,7 +4768,26 @@ final class DisplayAwake {
             else if began || Date().timeIntervalSince(start) > 1 { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        Diagnostics.shared.record(.info, "player", "display hdr matching=\(manager.isDisplayCriteriaMatchingEnabled) transfer=\(picture.transfer) dv=\(picture.dolbyVision) rate=\(picture.frameRate) switched=\(began) ms=\(Int(Date().timeIntervalSince(start) * 1000))")
+        Diagnostics.shared.record(.info, "player", "display hdr matching=\(manager.isDisplayCriteriaMatchingEnabled) transfer=\(picture.transfer) dv=\(picture.dolbyVision) rate=\(picture.frameRate) switched=\(began) \(state(manager)) ms=\(Int(Date().timeIntervalSince(start) * 1000))")
+    }
+
+    /// The request tvOS honours for Dolby Vision: refresh rate and a dynamic range number (0 SDR, 2 HDR10, 3 HLG,
+    /// 5 Dolby Vision), as KSPlayer asks. A format description built here has no Dolby Vision configuration record,
+    /// and the TV left its mode alone for it (log: switched=false, then AVPlayer refused the HDR stream). The
+    /// initializer isn't in the public header, so it is looked up at run time; nil where the system lacks it.
+    private static func rangeCriteria(for picture: Remux.HDRPicture) -> AVDisplayCriteria? {
+        let range: Int32 = picture.dolbyVision ? 5 : picture.transfer == 18 ? 3 : 2
+        let make = NSSelectorFromString("initWithRefreshRate:videoDynamicRange:")
+        guard AVDisplayCriteria.instancesRespond(to: make),
+              let fresh = (AVDisplayCriteria.self as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
+              let imp = fresh.method(for: make) else { return nil }
+        typealias Make = @convention(c) (AnyObject, Selector, Float, Int32) -> Unmanaged<AnyObject>?
+        let made = unsafeBitCast(imp, to: Make.self)(fresh, make, Float(picture.frameRate), range)
+        return made?.takeRetainedValue() as? AVDisplayCriteria
+    }
+
+    private static func state(_ m: AVDisplayManager) -> String {
+        "matching=\(m.isDisplayCriteriaMatchingEnabled) inProgress=\(m.isDisplayModeSwitchInProgress) asked=\(m.preferredDisplayCriteria != nil) eligible=\(AVPlayer.eligibleForHDRPlayback) hdrModes=\(AVPlayer.availableHDRModes.rawValue)"
     }
 
     /// Back to the mode chosen in Settings.
@@ -3543,3 +4814,296 @@ final class DisplayAwake {
     }
 }
 #endif
+
+
+
+extension PlaybackSession {
+    /// A file the repackager would convert from HDR to SDR (`Remux.convertsHDRPicture`) plays in mpv instead, at full
+    /// size with nothing encoded again (`MPVPlayback`, `Docs/mpv-player-plan.md`). The repackager hands over its
+    /// source, so drive links, headers and renewal stay as they were. False when the file stays with AVPlayer.
+    /// Plays the file's audio track `id` in mpv, remembered for the next episode as the AVPlayer menus remember it.
+    func chooseMPVAudio(_ id: Int) {
+        guard let mpv, let track = mpv.audioTracks.first(where: { $0.id == id }), mpv.selectedAudio != id else { return }
+        mpv.selectAudio(id)
+        AudioChoice.remember(track.label, for: subtitleScope)
+    }
+
+    /// Shows the file's subtitle track `id` in mpv (nil: Off), in place of any subtitle file, remembered.
+    func chooseMPVSubtitle(_ id: Int?) {
+        guard let mpv else { return }
+        let track = id.flatMap { id in mpv.subtitleTracks.first { $0.id == id } }
+        guard id == nil || track != nil else { return }
+        if mpv.selectedSubtitle != id { mpv.selectSubtitle(id) }
+        externalSubtitles.nativeChosen()
+        SubtitleChoice.remember(track?.label, for: subtitleScope)
+    }
+
+    /// The remembered audio and subtitle picks, put back once the file's tracks are known; mpv's own choice (the
+    /// file's default tracks) stays where nothing was remembered or nothing matches.
+    private func restoreMPVChoices(_ mpv: MPVPlayback) {
+        let scope = subtitleScope
+        let audio = mpv.audioTracks
+        var restored: [String] = []
+        if audio.count > 1, let choice = AudioChoice.preference(for: scope),
+           let index = choice.match(audio.map(\.label), in: scope) {
+            mpv.selectAudio(audio[index].id)
+            restored.append("audio=\(audio[index].id)")
+        }
+        let subtitles = mpv.subtitleTracks
+        if externalSubtitles.selected != nil {
+            mpv.selectSubtitle(nil)
+            restored.append("subtitle=file")
+        } else if let preference = SubtitleChoice.preference(for: scope) {
+            switch preference {
+            case .off:
+                mpv.selectSubtitle(nil)
+                restored.append("subtitle=off")
+            case .track(let choice):
+                if let index = choice.match(subtitles.map(\.label), in: scope) {
+                    mpv.selectSubtitle(subtitles[index].id)
+                    restored.append("subtitle=\(subtitles[index].id)")
+                }
+            }
+        }
+        if !restored.isEmpty { Diagnostics.shared.record(.info, "mpv", "tracks restored \(restored.joined(separator: " "))") }
+    }
+
+    fileprivate func startMPVIfConverting(_ channel: Channel, url: URL, generation active: UUID) -> Bool {
+        guard MPVPlayback.enabled, !mpvFailed, Remux.isRemuxed(url), !Remux.isSegmented(url) else { return false }
+        let converts = Remux.convertsHDRPicture(url)
+        guard MPVPlayback.forced || converts, let source = Remux.handOff(url) else { return false }
+        mpvByChoice = !converts
+        stopMPV()
+        let playback = MPVPlayback()
+        let start = pendingResume ?? requestedResumePosition
+        pendingResume = nil; restoringPosition = false; exactResume = false
+        player.replaceCurrentItem(with: nil); item = nil
+        Diagnostics.shared.record(.info, "player", "engine=mpv hdr-to-sdr resume=\(Int(start ?? 0))s")
+        do {
+            try playback.start(source, name: channel.url.lastPathComponent, start: start, speed: chosenSpeed,
+                               volume: player.volume, muted: player.isMuted)
+        } catch {
+            Diagnostics.shared.failure("mpv", "start", error)
+            fallBackFromMPV(channel, reason: "\(error)", generation: active)
+            return true
+        }
+        mpv = playback
+        paused = false; buffering = true
+        playback.onTracks = { [weak self, weak playback] in
+            guard let self, let playback, self.mpv === playback, self.generation == active else { return }
+            self.restoreMPVChoices(playback)
+            #if DEBUG
+            // `-qaMPVPick sub:1,audio:2` (sub:0 = Off): those picks a moment later, as from the menus.
+            let picks = (UserDefaults.standard.string(forKey: "qaMPVPick") ?? "").split(separator: ",").map { $0.split(separator: ":") }
+            if !picks.isEmpty {
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard let self, self.mpv === playback else { return }
+                    for pick in picks where pick.count == 2 {
+                        guard let id = Int(pick[1]) else { continue }
+                        Diagnostics.shared.record(.info, "mpv", "qa pick \(pick[0])=\(id)")
+                        if pick[0] == "sub" { self.chooseMPVSubtitle(id == 0 ? nil : id) } else { self.chooseMPVAudio(id) }
+                    }
+                }
+            }
+            #endif
+        }
+        followSubtitleDelay()
+        #if os(tvOS)
+        standInForMPV(playback, generation: active)
+        #endif
+        playback.onFirstFrame = { [weak self] in
+            guard let self, self.generation == active else { return }
+            self.loading = false; self.buffering = false
+            guard !self.showsPicture else { return }
+            self.showsPicture = true
+            self.releaseSound()
+            self.countPlay(.started)
+            let waited = Date().timeIntervalSince(self.openedAt)
+            Diagnostics.shared.record(.info, "player", "picture after=\(String(format: "%.2f", waited))s at=\(Int(playback.position))s frame=true engine=mpv")
+        }
+        #if DEBUG
+        // `-qaMPVSeeks 30,-20,40`: those skips, 8 seconds apart, through the same path as the remote's.
+        let seeks = (UserDefaults.standard.string(forKey: "qaMPVSeeks") ?? "").split(separator: ",").compactMap { Double($0) }
+        if !seeks.isEmpty {
+            Task { [weak self] in
+                for seconds in seeks {
+                    try? await Task.sleep(for: .seconds(8))
+                    guard let self, self.generation == active, self.mpv === playback else { return }
+                    Diagnostics.shared.record(.info, "mpv", "qa skip by=\(Int(seconds)) from=\(Int(playback.position))")
+                    self.skip(seconds)
+                }
+            }
+        }
+        #endif
+        playback.onEnd = { [weak self] in
+            guard let self, self.generation == active else { return }
+            self.saveHistory(completed: true)
+            if SleepTimer.shared.endsWithItem { _ = SleepTimer.shared.itemEnded(); return }
+            if self.sleepFadeRevision != nil { return }
+            if self.looping { playback.seek(to: 0); playback.play() } else { self.onPlaybackEnded?() }
+        }
+        playback.onFailure = { [weak self] message in
+            guard let self, self.generation == active else { return }
+            // Before the first frame it plays converted instead; after it, the stream itself broke.
+            if playback.started { self.error = message; self.loading = false }
+            else { self.fallBackFromMPV(channel, reason: message, generation: active) }
+        }
+        // The views change the sound on `player` (sliders, the Mac wheel, the Sleep Timer's fade): mpv follows it.
+        mpvSoundObservations = [
+            player.observe(\.volume, options: [.new]) { [weak self] player, _ in
+                let level = player.volume
+                Task { @MainActor [weak self] in self?.volume = level; self?.mpv?.setVolume(level) }
+            },
+            player.observe(\.isMuted, options: [.new]) { [weak self] player, _ in
+                let muted = player.isMuted
+                Task { @MainActor [weak self] in self?.muted = muted; self?.mpv?.setMuted(muted) }
+            },
+        ]
+        sampler = Task { [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                guard let self, self.generation == active, let mpv = self.mpv else { return }
+                self.position = mpv.position; self.duration = mpv.duration
+                // A file: the seek bar shows once its length is known.
+                if mpv.duration > 0, !self.hasTimeline { self.hasTimeline = true }
+                self.paused = mpv.paused
+                self.buffering = mpv.started && mpv.buffering
+                if tick % 5 == 0 { self.saveHistory() }
+                tick += 1
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        return true
+    }
+
+    /// Where playback is now, in whichever engine plays.
+    var currentSeconds: Double { mpv?.position ?? player.currentTime().seconds }
+
+    func pausePlayback() {
+        if let mpv { mpv.pause(); paused = true } else { player.pause() }
+    }
+
+    /// A seek in whichever engine plays, landing up to `tolerance` seconds either side (exact at 0).
+    func seekPlayback(to seconds: Double, tolerance: Double = 0) {
+        if let mpv { return mpv.seek(to: seconds) }
+        let window = CMTime(seconds: max(0, tolerance), preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: window, toleranceAfter: window)
+    }
+
+    /// `seekPlayback`, returning once AVPlayer's seek lands (mpv's is asked for at once).
+    func seekPlaybackAndWait(to seconds: Double) async {
+        if let mpv { return mpv.seek(to: seconds) }
+        await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600))
+    }
+
+    fileprivate func stopMPV() {
+        mpvSoundObservations = []
+        #if os(tvOS)
+        if let standIn = mpvStandIn {
+            standIn.stop()
+            if player.currentItem === standIn.item { player.replaceCurrentItem(with: nil) }
+            mpvStandIn = nil
+        }
+        #endif
+        guard let mpv else { return }
+        mpv.stop()
+        self.mpv = nil
+    }
+
+    #if os(tvOS)
+    /// AVKit's player, with all its controls, over mpv: once mpv knows the file's length, a stand-in of that length
+    /// becomes the AVPlayer's item and `MPVStandInSync` ties the two together.
+    private func standInForMPV(_ playback: MPVPlayback, generation active: UUID) {
+        Task { [weak self] in
+            var waited = 0
+            while playback.duration <= 0, waited < 600 {
+                try? await Task.sleep(for: .milliseconds(100))
+                waited += 1
+                guard let self, self.mpv === playback, self.generation == active else { return }
+            }
+            guard playback.duration > 0 else { return }
+            do {
+                // A second longer than the file: mpv's own end (`onEnd`) ends the episode, never the stand-in's.
+                let item = try await MPVStandInItem.make(duration: playback.duration + 1)
+                guard let self, self.mpv === playback, self.generation == active else { return }
+                self.player.actionAtItemEnd = .pause
+                self.player.replaceCurrentItem(with: item)
+                self.mpvStandIn = MPVStandInSync(item: item, player: self.player, playback: playback)
+                Diagnostics.shared.record(.info, "mpv", "stand-in length=\(Int(playback.duration))s")
+            } catch {
+                Diagnostics.shared.failure("mpv", "stand-in", error)
+            }
+        }
+    }
+    #endif
+
+    /// The engine picked in the player's menu (`PlayerEngine`), kept for the next video; the episode playing opens
+    /// again in it from where it is.
+    func switchEngine(to engine: PlayerEngine) {
+        guard engine != PlayerEngine.current else { return }
+        PlayerEngine.current = engine
+        guard let channel = playing, !isLive, changesEngine(to: engine) else { return }
+        let resume = currentSeconds
+        let active = generation
+        Diagnostics.shared.record(.info, "player", "engine switched to=\(engine.rawValue) at=\(Int(resume))s")
+        stopMPV()
+        mpvFailed = false
+        detachItem()
+        if let automatic { CloudStreams.stop(automatic); Remux.stop(automatic) }
+        if resume.isFinite, resume > 1 { pendingResume = resume }
+        showsPicture = false; loading = true
+        sampler?.cancel(); sampler = nil
+        preparation = Task { [weak self] in
+            guard let self else { return }
+            let prepared: Prepared
+            do { prepared = try await self.prepare(channel, liveChannel: false) }
+            catch {
+                guard self.generation == active, !Task.isCancelled else { return }
+                self.error = error.localizedDescription; self.loading = false; return
+            }
+            guard self.generation == active, !Task.isCancelled else { return Self.stopAdapter(prepared) }
+            self.adoptHLSAdapter(prepared, channel: channel, generation: active)
+            self.configure(channel, url: prepared.url, generation: active)
+            self.automatic = prepared.url
+        }
+    }
+
+    /// Whether `engine` would play the episode in the other engine: a file mpv can't take (HLS, MP4 AVPlayer opens
+    /// itself) stays with AVPlayer, and Automatic keeps whichever already plays it for its own reason.
+    private func changesEngine(to engine: PlayerEngine) -> Bool {
+        if mpv != nil {
+            return engine == .avPlayer || (engine == .automatic && mpvByChoice)
+        }
+        guard let url = automatic, Remux.isRemuxed(url), !Remux.isSegmented(url) else { return false }
+        switch engine {
+        case .avPlayer: return false
+        case .mpv: return true
+        case .automatic: return !mpvFailed && Remux.convertsHDRPicture(url)
+        }
+    }
+
+    /// mpv couldn't open the file: it plays converted through AVPlayer, as it did before the engine existed.
+    fileprivate func fallBackFromMPV(_ channel: Channel, reason: String, generation active: UUID) {
+        let resume = mpv.map(\.position).flatMap { $0 > 1 ? $0 : nil }
+        stopMPV()
+        mpvFailed = true
+        retrying(via: "mpv-av")
+        Diagnostics.shared.record(.warning, "player", "mpv failed, converting with avplayer: \(reason)")
+        if let resume { pendingResume = resume }
+        sampler?.cancel(); sampler = nil
+        preparation = Task { [weak self] in
+            guard let self else { return }
+            let prepared: Prepared
+            do { prepared = try await self.prepare(channel, liveChannel: self.isLive || self.startsFromLivePlaylist) }
+            catch {
+                guard self.generation == active, !Task.isCancelled else { return }
+                self.error = error.localizedDescription; self.loading = false; return
+            }
+            guard self.generation == active, !Task.isCancelled, !prepared.matroska else { return Self.stopAdapter(prepared) }
+            self.adoptHLSAdapter(prepared, channel: channel, generation: active)
+            self.configure(channel, url: prepared.url, generation: active)
+            self.automatic = prepared.url
+        }
+    }
+}

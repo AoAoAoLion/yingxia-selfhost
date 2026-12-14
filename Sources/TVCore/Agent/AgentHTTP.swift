@@ -78,7 +78,8 @@ enum AgentHTTP {
         request.timeoutInterval = 120
         if let body {
             let encoder = JSONEncoder()
-            encoder.outputFormatting = [.withoutEscapingSlashes]
+            // Sorted: the same request is the same bytes each time, for providers that cache by them.
+            encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
             request.httpBody = try encoder.encode(body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
@@ -203,12 +204,32 @@ enum AgentHTTP {
     }
 
     static func elapsed(_ started: Date) -> String { String(format: "%.2fs", Date().timeIntervalSince(started)) }
+
+    /// Whether `base` is OpenAI's own API, which takes `prompt_cache_key`.
+    static func isOpenAI(_ base: URL) -> Bool { base.host()?.lowercased() == APIKeyConnection.openAI.baseURL.host() }
+
+    /// Logs how much of a request's input the provider's prompt cache served, when it says.
+    static func recordCached(_ cached: Int?, of input: Int?) {
+        guard let cached else { return }
+        Diagnostics.shared.record(.info, "assistant", "prompt cache hit=\(cached) of=\(input.map(String.init) ?? "-")")
+    }
 }
 
 extension AgentFailure {
     /// A page that helps with this failure: the ChatGPT plan's usage page for its usage limit.
     public var helpURL: URL? {
         code == "subscription_sharing_usage_limit_exceeded" ? URL(string: "https://chatgpt.com/settings/usage") : nil
+    }
+
+    /// A refusal naming both reasoning and tools: newer OpenAI models reject function tools on Chat Completions
+    /// unless `reasoning_effort` is `none`. Only a bad-request refusal (or an SSE error without a status) can be
+    /// this case, and the server's own wording is checked so a localized message can't hide it.
+    var needsReasoningEffortNone: Bool {
+        if let status, status != 400, status != 422 { return false }
+        guard let text = serverMessage?.lowercased() else { return false }
+        let namesEffort = text.contains("reasoning_effort") || text.contains("reasoning effort")
+        let namesTools = text.contains("tool") || text.contains("function")
+        return namesEffort && namesTools
     }
 }
 
@@ -241,7 +262,9 @@ public enum AgentFailures {
     /// A failure the server named by `code` (the `error.code` of a body or of a `response.failed` event).
     public static func failure(code: String?, message: String?, status: Int?) -> AgentFailure {
         let detail = message.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
-        func make(_ kind: AgentFailure.Kind, _ text: String) -> AgentFailure { AgentFailure(kind, text, code: code, status: status) }
+        func make(_ kind: AgentFailure.Kind, _ text: String) -> AgentFailure {
+            AgentFailure(kind, text, code: code, status: status, serverMessage: message)
+        }
         switch code {
         case "subscription_sharing_usage_limit_exceeded":
             return make(.usageLimit, L10n.text("You've reached your ChatGPT plan's usage limit. See chatgpt.com/settings/usage, or use an API key meanwhile."))

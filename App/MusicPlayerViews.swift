@@ -76,8 +76,13 @@ struct MusicNowPlaying: View {
     @State private var scrubOrigin: (position: Double, x: CGFloat)?
     #if os(tvOS)
     private let art: CGFloat = 96
+    /// The line being sung at .subheadline's size, and the next line's.
+    private static let lineSize: CGFloat = 29
+    private static let nextLineSize: CGFloat = 25
     #else
     private let art: CGFloat = 52
+    private static let lineSize: CGFloat = 15
+    private static let nextLineSize: CGFloat = 13
     #endif
 
     var body: some View {
@@ -123,6 +128,12 @@ struct MusicNowPlaying: View {
         }
         .padding(14)
         .contentPanel(cornerRadius: 20)
+        // On iPad this panel floats over the music list. Without a gesture of its own, a tap in the
+        // blank space between the cover and the controls fell through to the song row underneath and
+        // played it instead of opening Now Playing (#6396). Claim the panel itself, as the phone's
+        // MusicMiniPlayer does; the margins beside a panel capped at maxWidth still reach the list.
+        .contentShape(.rect(cornerRadius: 20))
+        .onTapGesture { music.presentsPlayer = true }
         .frame(maxWidth: Layout.maxWidth)
         .frame(maxWidth: .infinity)
         .tvFocusSection()
@@ -143,18 +154,38 @@ struct MusicNowPlaying: View {
         queue.tracks.count > 1 ? "\(queue.index + 1)/\(queue.tracks.count)" : nil
     }
 
-    /// The line being sung, shown as it changes.
+    /// The line being sung, shown as it changes; with Show Next Line on (#4848), the line coming under it.
     @ViewBuilder private func lyricLine(_ music: MusicPlaybackSession) -> some View {
-        if let lyrics = music.lyrics, lyrics.synced, let index = music.currentLyric, !lyrics.lines[index].text.isEmpty {
-            Button { showsLyrics = true } label: {
-                Text(lyrics.lines[index].text)
-                    .font(.subheadline.weight(.medium)).lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .id(index)
-                    .transition(.opacity)
+        let look = MusicLyricsLook.shared
+        if let lyrics = music.lyrics, lyrics.synced {
+            let shown = lyrics.preview(current: music.currentLyric, showsNext: look.showsNextLine)
+            if shown.current != nil || shown.next != nil {
+                Button { showsLyrics = true } label: {
+                    VStack(alignment: .leading, spacing: 2 * look.lineSpacing) {
+                        if let index = shown.current {
+                            Text(lyrics.lines[index].text)
+                                .font(look.face == .standard && look.scale == 1 ? .subheadline.weight(.medium)
+                                      : look.font(size: Self.lineSize * look.scale, weight: .medium))
+                                .foregroundStyle(look.appearance.sungColor.map { AnyShapeStyle(Color($0)) } ?? AnyShapeStyle(.primary))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(index)
+                                .transition(.opacity)
+                        }
+                        if let next = shown.next {
+                            Text(lyrics.lines[next].text)
+                                .font(look.font(size: Self.nextLineSize * look.scale, weight: .regular))
+                                .foregroundStyle(look.upcomingOverride.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id("next-\(next)")
+                                .transition(.opacity)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .animation(.easeInOut(duration: 0.25), value: shown.current)
             }
-            .buttonStyle(.plain)
-            .animation(.easeInOut(duration: 0.25), value: index)
         }
     }
 
@@ -250,6 +281,14 @@ struct MusicNowPlaying: View {
     private func extras(_ music: MusicPlaybackSession) -> some View {
         Menu {
             Button { showsLyrics = true } label: { Label(L10n.text("Lyrics"), systemImage: "quote.bubble") }
+            // Lyrics text size (#2888): the same scale both lyrics renderers read.
+            Picker(L10n.text("Lyrics Text Size"), selection: Binding(get: { MusicLyricsLook.shared.appearance.scale },
+                                                                     set: { MusicLyricsLook.shared.appearance.scale = $0 })) {
+                ForEach(MusicLyricsStyle.scales, id: \.self) { scale in
+                    Text(MusicLyricsStyle.title(scale)).tag(scale)
+                }
+            }
+            if music.lyricsHaveChinese { MusicLyricsScriptPicker() }
             if music.sourceStream != nil {
                 Button { music.openInVideoPlayer() } label: { Label(L10n.text("Open in Video Player"), systemImage: "play.rectangle") }
             } else {
@@ -259,7 +298,10 @@ struct MusicNowPlaying: View {
             // A book's intro and outro, for all its chapters (#1486); never a song's.
             if music.canSkip { SkipTimesMenuButton(session: music) { showsSkip = true } }
             #endif
-            if let track = music.track { MusicDownloadMenuItems(tracks: [track]) }
+            if let track = music.track {
+                MusicVideoMenuItem(track: track)
+                MusicDownloadMenuItems(tracks: [track])
+            }
             Button(role: .destructive) { music.stop() } label: { Label(L10n.text("Stop"), systemImage: "xmark") }
         } label: { Image(systemName: "ellipsis") }
             .controlButton().accessibilityLabel(L10n.text("More"))
@@ -320,10 +362,14 @@ struct MusicNowPlaying: View {
 /// with its translation under it. Tapping a line plays from there.
 struct MusicLyricsView: View {
     @Environment(Store.self) private var store
+    @State private var showsPicker = false
+    private var fontScale: CGFloat { MusicLyricsLook.shared.scale }
     #if os(tvOS)
-    private let size: CGFloat = 38, translationSize: CGFloat = 26
+    private var size: CGFloat { CGFloat(38 * fontScale) }
+    private var translationSize: CGFloat { CGFloat(26 * fontScale) }
     #else
-    private let size: CGFloat = 22, translationSize: CGFloat = 15
+    private var size: CGFloat { CGFloat(22 * fontScale) }
+    private var translationSize: CGFloat { CGFloat(15 * fontScale) }
     #endif
 
     var body: some View {
@@ -344,7 +390,17 @@ struct MusicLyricsView: View {
                     Divider()
                     MusicLyricsTiming().padding(.vertical, 10)
                 }
+                #if !os(tvOS)
+                // Other lyrics, when these are wrong or out of time (#3995).
+                Button { showsPicker = true } label: { Label(L10n.text("Choose Lyrics…"), systemImage: "text.magnifyingglass") }
+                    .controlButton()
+                    .padding(.bottom, 10)
+                    .accessibilityIdentifier("music.lyrics.choose")
+                #endif
             }
+            #if !os(tvOS)
+            .sheet(isPresented: $showsPicker) { MusicLyricsPicker().environment(store) }
+            #endif
         }
     }
 
@@ -353,10 +409,43 @@ struct MusicLyricsView: View {
     }
 }
 
+/// Lyrics text size, as a scale of the standard sizes (#2888), following the danmaku font-size
+/// setting's pattern (DanmakuStyle.fontSizeKey). Whether jo32 wants another setting is his call.
+enum MusicLyricsStyle {
+    static let fontSizeKey = MusicLyricsAppearance.scaleKey
+    static let standardScale = MusicLyricsAppearance.standardScale
+    /// Wider since the lyrics options (#4604): 70% to 200%.
+    static let scales = MusicLyricsAppearance.scales
+    static func title(_ scale: Double) -> String { "\(Int((scale * 100).rounded()))%" }
+}
+
+/// The script Chinese lyrics show in (#3987). Automatic follows the app's language (#3838); Traditional and Simplified
+/// hold whatever the app is read in. Japanese lyrics keep their kanji either way (`MusicLyrics.written(in:)`).
+struct MusicLyricsScriptPicker: View {
+    @Environment(Store.self) private var store
+
+    var body: some View {
+        Picker(L10n.text("Chinese Script"), selection: Binding(get: { store.music.lyricsScript }, set: { store.music.lyricsScript = $0 })) {
+            ForEach(NovelScript.allCases, id: \.self) { script in
+                Text(Self.title(script)).tag(script)
+            }
+        }
+    }
+
+    static func title(_ script: NovelScript) -> String {
+        switch script {
+        case .original: L10n.text("Automatic")
+        case .traditional: L10n.text("Traditional")
+        case .simplified: L10n.text("Simplified")
+        }
+    }
+}
+
 /// The lines themselves. The line being sung is kept in the middle through the scroll view's
 /// own position binding; scrolling by hand works, and the next line brings the view back.
 struct MusicLyricLines: View {
     @Environment(Store.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let lyrics: MusicLyrics
     let current: Int?
     let size: CGFloat
@@ -364,38 +453,33 @@ struct MusicLyricLines: View {
     @State private var scrolled: Int?
 
     var body: some View {
+        let activeIndices = store.music.currentLyricIndices
+        let primaryAgent = MusicLyricAlignment.primaryAgent(in: lyrics)
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: size * 0.8) {
+            LazyVStack(alignment: .leading, spacing: size * 0.8 * MusicLyricsLook.shared.lineSpacing) {
                 ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { index, line in
-                    let active = lyrics.synced && index == current
-                    VStack(alignment: .leading, spacing: 4) {
+                    let active = activeIndices.contains(index)
+                    let wordTimed = lyrics.synced && line.words?.isEmpty == false
+                    let alignment = MusicLyricAlignment.shown(for: line, primaryAgent: primaryAgent)
+                    Group {
                         #if os(tvOS)
                         // As Music on Apple TV: every line bold and white, the others faded.
-                        Text(line.text.isEmpty ? "♪" : line.text)
-                            .font(.system(size: size, weight: .bold))
-                            .foregroundStyle(.white.opacity(active || !lyrics.synced ? 1 : 0.32))
-                        if let translation = line.translation {
-                            Text(translation).font(.system(size: translationSize, weight: .semibold)).foregroundStyle(.white.opacity(active ? 0.7 : 0.25))
-                        }
+                        MusicLyricRow(line: line, fontSize: size, auxiliarySize: translationSize, active: active,
+                                      synced: lyrics.synced, color: .white, music: store.music, alignment: alignment)
                         #else
-                        Text(line.text.isEmpty ? "♪" : line.text)
-                            .font(.system(size: size, weight: active ? .bold : .semibold))
-                            .foregroundStyle(active ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary.opacity(lyrics.synced ? 0.6 : 1)))
-                        if let translation = line.translation {
-                            Text(translation).font(.system(size: translationSize)).foregroundStyle(active ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
-                        }
+                        MusicLyricSheetRow(line: line, fontSize: size, auxiliarySize: translationSize, active: active,
+                                           synced: lyrics.synced, music: store.music, alignment: alignment)
                         #endif
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .scaleEffect(active ? 1.03 : 1, anchor: .leading)
-                    .animation(.easeOut(duration: 0.25), value: active)
+                    .scaleEffect(reduceMotion ? 1 : (wordTimed ? (active ? 1 : 0.97) : (active ? 1.03 : 1)), anchor: alignment.anchor)
+                    .animation(reduceMotion ? nil : (wordTimed ? .spring(response: 0.55, dampingFraction: 0.86) : .easeOut(duration: 0.25)), value: active)
                     .contentShape(Rectangle())
                     #if !os(tvOS)
                     .onTapGesture { if lyrics.synced { store.music.seek(toLyric: line) } }
                     #endif
                     .id(index)
                 }
-                Text(L10n.text("Lyrics from %@", lyrics.platform.name)).font(.caption).foregroundStyle(.tertiary).padding(.top, 12)
+                Text(L10n.text("Lyrics from %@", lyrics.sourceName ?? lyrics.platform.name)).font(.caption).foregroundStyle(.tertiary).padding(.top, 12)
             }
             .scrollTargetLayout()
             .padding(.horizontal, Layout.gutter * 1.5).padding(.vertical, 40)
@@ -406,7 +490,8 @@ struct MusicLyricLines: View {
         .task { try? await Task.sleep(for: .milliseconds(60)); scrolled = current }
         .onChange(of: current) { _, index in
             guard let index else { return }
-            withAnimation(.smooth(duration: 0.45)) { scrolled = index }
+            let wordTimed = lyrics.lines.indices.contains(index) && lyrics.lines[index].words?.isEmpty == false
+            withAnimation(reduceMotion ? nil : (wordTimed ? .spring(response: 0.65, dampingFraction: 0.9) : .smooth(duration: 0.45))) { scrolled = index }
         }
     }
 }
@@ -481,6 +566,18 @@ struct MusicChannelsView: View {
 /// Quality preference and the channels to use.
 struct MusicSettingsView: View {
     @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    // Present from the page root: Form sections are flattened into multiple rows.
+    @State private var editingLyricsMirror = false
+    @State private var editingLyricsLook = false
+    @State private var editingLyricsServer = false
+    @State private var showsSound = false
+    #if os(tvOS)
+    @StoredSetting(MusicPlayerSkin.key) private var skin = MusicPlayerSkin.standard
+    #elseif os(iOS)
+    @StoredSetting(MusicRemoteControl.lyricLineKey) private var lyricsInNowPlaying = false
+    @StoredSetting(MusicRemoteControl.lyricModeKey) private var lyricMode = "full"
+    #endif
 
     /// The channels the recommended sources list, each with the services it plays from; none are part of the app.
     private static var channels: [CloudMusic.Channel] { CloudMusic.current?.channels ?? [] }
@@ -496,11 +593,27 @@ struct MusicSettingsView: View {
         #if os(tvOS)
         // A page like Settings' own, over the whole screen: a tvOS sheet is a small card that cut the
         // channels off. Quality steps through its choices; Menu closes the page.
+        ScrollViewReader { proxy in
         TVSettingsSubpage(symbol: "slider.horizontal.3", title: L10n.text("Music Settings")) {
             TVSettingsSection(footer: Self.qualityNote) {
                 TVSettingsAction(title: L10n.text("Audio Quality"), value: music.preferences.quality.name) {
                     let choices = MusicQualityPreference.allCases
                     music.preferences.quality = choices[((choices.firstIndex(of: music.preferences.quality) ?? 0) + 1) % choices.count]
+                }
+            }
+            // Equalizer, effects, volume levelling and crossfade (#1861, #4396, #4407, #4480); all off until turned on.
+            // Over the page, as Lyrics Mirror's editor is: this page is itself presented, with no stack to push on.
+            TVSettingsSection {
+                Button { showsSound = true } label: {
+                    TVSettingsRowLabel(title: L10n.text("Sound"), value: MusicSoundController.shared.summary, chevron: true)
+                }
+                .glassRow()
+            }
+            // How Now Playing looks; also in the player's transport bar.
+            TVSettingsSection(footer: AccountStore.shared.isPro ? nil : MusicSkinAccess.shared.note) {
+                TVSettingsAction(title: L10n.text("Player Style"), value: MusicPlayerSkin.shown(skin).name) {
+                    let choices = MusicPlayerSkin.offered
+                    skin = choices[((choices.firstIndex(of: MusicPlayerSkin.shown(skin)) ?? 0) + 1) % choices.count]
                 }
             }
             if !Self.channels.isEmpty {
@@ -513,11 +626,51 @@ struct MusicSettingsView: View {
                     }
                 }
             }
-            MusicLXSourcesSection()
-            MusicExtensionsSection()
+            // The lyrics' face, size, colours and next line (#4604, #4848), with a preview.
+            TVSettingsSection(title: L10n.text("Lyrics")) {
+                TVSettingsAction(title: L10n.text("Lyrics Appearance"), value: Self.lookValue) { editingLyricsLook = true }
+                    .accessibilityIdentifier("music.lyricsLook.open")
+            }
+            MusicOnlineLyricsSection { editingLyricsMirror = true }
+            MusicLyricsServerSection { editingLyricsServer = true }
+            // Where songs come from is on the Sources page, with the app's other sources: this row goes there.
+            TVSettingsSection(footer: Self.sourcesNote) {
+                Button(action: openSources) {
+                    TVSettingsRowLabel(title: L10n.text("Music Sources"), value: L10n.text("Sources"), chevron: true)
+                }
+                .glassRow()
+                .accessibilityIdentifier("music.settings.sources")
+                .id("music.settings.sources")
+            }
+        }
+        .fullScreenCover(isPresented: $editingLyricsMirror) { MusicLyricsMirrorEditor() }
+        .fullScreenCover(isPresented: $editingLyricsLook) { MusicLyricsSettingsView() }
+        .fullScreenCover(isPresented: $editingLyricsServer) { MusicLyricsServerEditor() }
+        .fullScreenCover(isPresented: $showsSound) { MusicSoundView() }
+        #if DEBUG
+        // `-qaLyricsLook 1` opens Lyrics Appearance, `-qaLyricsServer 1` My Lyrics Server, for screenshots.
+        .task {
+            if UserDefaults.standard.bool(forKey: "qaLyricsLook") { editingLyricsLook = true }
+            if UserDefaults.standard.bool(forKey: "qaLyricsServer") { editingLyricsServer = true }
+            // `-qaOpenMusicSources 1` presses Music Sources, which closes this page and opens Sources › Music.
+            if UserDefaults.standard.bool(forKey: "qaOpenMusicSources") {
+                try? await Task.sleep(for: .seconds(2))
+                openSources()
+            }
+        }
+        #endif
+        #if DEBUG
+        // `-qaMusicSettingsScroll 1` scrolls down to Music Sources for screenshots.
+        .task {
+            guard UserDefaults.standard.string(forKey: "qaMusicSettingsScroll") != nil else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            proxy.scrollTo("music.settings.sources", anchor: .center)
+        }
+        #endif
         }
         #else
         MusicSheet(title: L10n.text("Music Settings"), symbol: "slider.horizontal.3") {
+            ScrollViewReader { proxy in
             Form {
                 Section {
                     Picker(L10n.text("Audio Quality"), selection: $music.preferences.quality) {
@@ -526,6 +679,15 @@ struct MusicSettingsView: View {
                 } footer: {
                     Text(Self.qualityNote)
                 }
+                // Equalizer, effects, volume levelling and crossfade (#1861, #4396, #4407, #4480); all off until turned on.
+                Section {
+                    #if os(iOS)
+                    NavigationLink { MusicSoundForm().navigationTitle(L10n.text("Sound")).navigationBarTitleDisplayMode(.inline) } label: { soundRow }
+                    #else
+                    Button { showsSound = true } label: { soundRow.contentShape(Rectangle()) }.buttonStyle(.plain)
+                    #endif
+                }
+                MusicPlayerStyleSection()
                 if !Self.channels.isEmpty {
                     Section {
                         ForEach(Self.channels) { channel in
@@ -552,15 +714,129 @@ struct MusicSettingsView: View {
                         }
                     }
                 }
-                MusicLXSourcesSection()
-                MusicExtensionsSection()
+                // The lyrics' face, size, colours, next line and floating lyrics (#4604, #4848, #5169), with a preview.
+                Section {
+                    Button { editingLyricsLook = true } label: {
+                        HStack {
+                            Text(L10n.text("Lyrics Appearance"))
+                            Spacer()
+                            Text(Self.lookValue).foregroundStyle(.secondary)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("music.lyricsLook.open")
+                } header: {
+                    Text(L10n.text("Lyrics"))
+                } footer: {
+                    Text(L10n.text("Font, size, colors, line spacing, the next line and floating lyrics."))
+                }
+                #if os(iOS)
+                // #5249: the car's Now Playing screen has no lyrics of its own. Off unless switched on.
+                Section {
+                    Toggle(L10n.text("Lyrics in Now Playing"), isOn: $lyricsInNowPlaying).settingsSwitch()
+                        .accessibilityIdentifier("music.lyricsInNowPlaying")
+                    if lyricsInNowPlaying {
+                        Picker(L10n.text("CarPlay Long Lines"), selection: $lyricMode) {
+                            Text(L10n.text("Scrolling")).tag("scrolling")
+                            Text(L10n.text("Full Line")).tag("full")
+                        }.accessibilityIdentifier("music.lyricsInNowPlayingMode")
+                    }
+                } footer: {
+                    Text(L10n.text("Shows the line being sung as the title in CarPlay and on the Lock Screen, with the song and artist under it."))
+                }
+                #endif
+                MusicOnlineLyricsSection { editingLyricsMirror = true }
+                MusicLyricsServerSection { editingLyricsServer = true }
+                // Where songs come from is on the Sources page, with the app's other sources: this row goes there.
+                Section {
+                    Button(action: openSources) {
+                        HStack {
+                            Text(L10n.text("Music Sources"))
+                            Spacer()
+                            Text(L10n.text("Sources")).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("music.settings.sources")
+                    .id("music.settings.sources")
+                } footer: {
+                    Text(Self.sourcesNote)
+                }
             }
             #if os(macOS)
             .formStyle(.grouped)
             #endif
+            #if DEBUG
+            // `-qaMusicSettingsScroll <id>` scrolls to a row for screenshots, such as `music.settings.addFolder`.
+            .task {
+                guard let id = UserDefaults.standard.string(forKey: "qaMusicSettingsScroll") else { return }
+                try? await Task.sleep(for: .seconds(1))
+                proxy.scrollTo(id, anchor: .bottom)
+            }
+            #endif
+            }
+        }
+        .sheet(isPresented: $editingLyricsMirror) { MusicLyricsMirrorEditor() }
+        .sheet(isPresented: $editingLyricsLook) { MusicLyricsSettingsView() }
+        .sheet(isPresented: $editingLyricsServer) { MusicLyricsServerEditor() }
+        #if os(macOS)
+        .sheet(isPresented: $showsSound) { MusicSoundView() }
+        #endif
+        #if DEBUG
+        // `-qaLyricsLook 1` opens Lyrics Appearance, `-qaLyricsServer 1` My Lyrics Server, for screenshots.
+        .task {
+            if UserDefaults.standard.bool(forKey: "qaLyricsLook") { editingLyricsLook = true }
+            if UserDefaults.standard.bool(forKey: "qaLyricsServer") { editingLyricsServer = true }
+            // `-qaOpenMusicSources 1` presses Music Sources, which closes this page and opens Sources › Music.
+            if UserDefaults.standard.bool(forKey: "qaOpenMusicSources") {
+                try? await Task.sleep(for: .seconds(2))
+                openSources()
+            }
         }
         #endif
+        #endif
     }
+
+    private static var sourcesNote: String {
+        #if os(tvOS)
+        L10n.text("LX Music sources, music extensions and music servers are on the Sources page, with your other sources.")
+        #else
+        L10n.text("LX Music sources, music extensions, music servers and local music are on the Sources page, with your other sources.")
+        #endif
+    }
+
+    /// Closes Music Settings and opens Sources at its Music section, where LX Music sources, extensions and servers are
+    /// added and managed. The tab changes once the sheet has started closing, and Sources scrolls once it shows.
+    private func openSources() {
+        dismiss()
+        Task { @MainActor [store] in
+            try? await Task.sleep(for: .milliseconds(300))
+            store.section = .sites
+            store.sourcesAnchor = "music"
+        }
+    }
+
+    /// Default while every lyrics option is the style's own, Custom otherwise.
+    private static var lookValue: String {
+        MusicLyricsLook.shared.appearance.isStandard ? L10n.text("Default") : L10n.text("Custom")
+    }
+
+    #if !os(tvOS)
+    private var soundRow: some View {
+        HStack {
+            Label(L10n.text("Sound"), systemImage: "slider.vertical.3")
+            Spacer()
+            Text(MusicSoundController.shared.summary).foregroundStyle(.secondary).lineLimit(1)
+            #if os(macOS)
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            #endif
+        }
+        .accessibilityIdentifier("music.settings.sound")
+    }
+    #endif
 
     private func key(_ provider: MusicProviderID, music: MusicPlaybackSession) -> Binding<String> {
         Binding(get: { music.preferences.keys[provider.rawValue] ?? "" }, set: { music.preferences.keys[provider.rawValue] = $0 })
@@ -575,7 +851,7 @@ struct MusicSettingsView: View {
 
 /// A sheet's frame: on the Mac a header with the sheet's symbol, title and Done, since a navigation
 /// bar in a Mac sheet is an empty strip; elsewhere a titled navigation stack.
-private struct MusicSheet<Content: View>: View {
+struct MusicSheet<Content: View>: View {
     let title: String
     let symbol: String
     @ViewBuilder var content: Content
@@ -588,7 +864,9 @@ private struct MusicSheet<Content: View>: View {
                 IconTile(symbol: symbol, tint: Brand.accent, size: 32)
                 Text(title).font(.title3.weight(.semibold)).lineLimit(1)
                 Spacer()
-                Button(L10n.text("Done")) { dismiss() }.keyboardShortcut(.defaultAction)
+                Button(L10n.text("Done")) { dismiss() }
+                    .accessibilityIdentifier("music.sheet.done.\(symbol)")
+                    .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 20).padding(.vertical, 14)
             Divider()
@@ -601,7 +879,12 @@ private struct MusicSheet<Content: View>: View {
                 .navigationTitle(title)
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L10n.text("Done")) { dismiss() } } }
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L10n.text("Done")) { dismiss() }
+                            .accessibilityIdentifier("music.sheet.done.\(symbol)")
+                    }
+                }
                 #endif
         }
         #endif
@@ -697,16 +980,19 @@ struct MusicScrubber: View {
 }
 #endif
 
-/// The LX Music custom sources in Music Settings: add one by address (or from a file on iPhone, iPad and
-/// Mac), turn each on or off, remove it. Adding runs the script once to read which catalogs it covers.
+/// The LX Music custom sources, on their page off Sources › Music (`MusicSourcesPage`): add one by address (or from
+/// a file on iPhone, iPad and Mac), turn each on or off, remove it. Adding runs the script once to read which catalogs
+/// it covers.
 @MainActor @Observable final class MusicLXSourcesModel {
     private(set) var sources: [LXSource] = LXSourceLibrary.shared.sources
     private(set) var busy = false
     var message: String?
     var failed = false
+    /// Bumps when a new source is added, for the Add sheet to close.
+    private(set) var addedCount = 0
 
     static var note: String {
-        L10n.text("Scripts made for LX Music's custom sources. They are asked for a song's audio after the channels above, for QQ Music, NetEase Cloud Music, Kuwo and Migu songs. Yingxia includes none: add only sources you trust.")
+        L10n.text("Scripts made for LX Music's custom sources. They are asked for a song's audio after the channels in Music Settings, for QQ Music, NetEase Cloud Music, Kuwo and Migu songs. Yingxia includes none: add only sources you trust.")
     }
 
     func add(address text: String) {
@@ -783,6 +1069,7 @@ struct MusicScrubber: View {
                 let source = try await work()
                 sources = LXSourceLibrary.shared.sources
                 message = added.contains(source.id) ? L10n.text("“%@” is already added.", source.info.name) : L10n.text("Added “%@”.", source.info.name)
+                if !added.contains(source.id) { addedCount += 1 }
             } catch { report(error) }
             busy = false
         }
@@ -799,7 +1086,7 @@ struct MusicLXSourcesSection: View {
     @State private var model = MusicLXSourcesModel()
     @State private var address = ""
     var body: some View {
-        TVSettingsSection(title: L10n.text("LX Music Sources"), footer: [model.message, MusicLXSourcesModel.note].compactMap { $0 }.joined(separator: "\n\n")) {
+        TVSettingsSection(footer: [model.message, MusicLXSourcesModel.note].compactMap { $0 }.joined(separator: "\n\n")) {
             ForEach(model.sources) { source in
                 TVSettingsToggle(title: source.info.name, detail: MusicLXSourcesModel.detail(source), isOn: model.enabled(source))
                 if !model.isFirst(source) {
@@ -869,8 +1156,6 @@ struct MusicLXSourcesSection: View {
             if let message = model.message {
                 Text(message).font(.caption).foregroundStyle(model.failed ? Brand.amber : Color.secondary)
             }
-        } header: {
-            Text(L10n.text("LX Music Sources"))
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text(MusicLXSourcesModel.note)
@@ -895,19 +1180,21 @@ struct MusicLXSourcesSection: View {
 }
 #endif
 
-/// The music extensions in Music Settings (Listenify-format scripts such as allfm.js): add one by address (or
-/// from a file on iPhone, iPad and Mac), turn each on or off, remove it. Their lists show on the Music page,
-/// which reloads their shelves after a change; their songs show in Music search.
+/// The music extensions, on their page off Sources › Music: Listenify-format scripts (such as allfm.js) and individual
+/// musicdl Python sources. Add one by address (or from a file on iPhone, iPad and Mac), turn each on or off, remove
+/// it. Their lists show on the Music page, which reloads their shelves after a change; their songs show in Music search.
 @MainActor @Observable final class MusicExtensionsModel {
     private(set) var items: [MusicExtension] = MusicExtensionLibrary.shared.extensions
     private(set) var busy = false
     var message: String?
     var failed = false
+    /// Bumps when a new extension is added, for the Add sheet to close.
+    private(set) var addedCount = 0
     /// Called after a change, to refresh the Music page's shelves.
     var changed: () -> Void = {}
 
     static var note: String {
-        L10n.text("Scripts in the Listenify music extension format. Their charts and playlists show on the Music page and their songs in Music search; songs play from what the extension gives, or through your LX Music sources when it asks for one. Yingxia includes none: add only extensions you trust.")
+        L10n.text("Add a Listenify extension (.js) or a single musicdl Python source file (.py). Folders aren't supported. You can paste a direct link or a GitHub file link. Extensions can add charts, playlists and search results. Some use your LX Music sources for playback. Yingxia includes no extensions. Only add scripts you trust.")
     }
 
     func add(address text: String) {
@@ -957,6 +1244,7 @@ struct MusicLXSourcesSection: View {
                 let item = try await work()
                 items = MusicExtensionLibrary.shared.extensions
                 message = added.contains(item.id) ? L10n.text("“%@” is already added.", item.name) : L10n.text("Added “%@”.", item.name)
+                if !added.contains(item.id) { addedCount += 1 }
                 changed()
             } catch { report(error) }
             busy = false
@@ -975,7 +1263,7 @@ struct MusicExtensionsSection: View {
     @State private var model = MusicExtensionsModel()
     @State private var address = ""
     var body: some View {
-        TVSettingsSection(title: L10n.text("Music Extensions"), footer: [model.message, MusicExtensionsModel.note].compactMap { $0 }.joined(separator: "\n\n")) {
+        TVSettingsSection(footer: [model.message, MusicExtensionsModel.note].compactMap { $0 }.joined(separator: "\n\n")) {
             ForEach(model.items) { item in
                 TVSettingsToggle(title: item.name, detail: MusicExtensionsModel.detail(item), isOn: model.enabled(item))
                 TVSettingsAction(title: L10n.text("Remove “%@”", item.name), destructive: true) { model.remove(item) }
@@ -1032,12 +1320,10 @@ struct MusicExtensionsSection: View {
             if let message = model.message {
                 Text(message).font(.caption).foregroundStyle(model.failed ? Brand.amber : Color.secondary)
             }
-        } header: {
-            Text(L10n.text("Music Extensions"))
         } footer: {
             Text(MusicExtensionsModel.note)
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.javaScript, .plainText, .data]) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.javaScript, .pythonScript, .plainText, .data]) { result in
             if case .success(let file) = result { model.add(file: file) }
         }
         .onAppear { model.changed = { [store] in Task { await store.musicBrowse.reload(.ext) } } }

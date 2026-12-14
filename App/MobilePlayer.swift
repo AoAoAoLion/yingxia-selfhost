@@ -1,6 +1,9 @@
 import SwiftUI
 import AVKit
 import TVCore
+#if os(macOS)
+import IOKit.ps
+#endif
 #if os(iOS)
 import MediaPlayer
 
@@ -17,6 +20,7 @@ struct MobilePlayerView: View {
     @Binding var showsDanmaku: Bool
     @Binding var upscalesVideo: Bool
     @Binding var smoothsVideo: Bool
+    @AppStorage(VideoEnhancement.hdrKey) private var convertsToHDR = false
     var waiting: PlaybackWaitContent?
     /// Whether the controls show. The player screen runs the timer that hides them.
     let chromeVisible: Bool
@@ -42,22 +46,50 @@ struct MobilePlayerView: View {
     @State private var importsSubtitleFile = false
     @State private var asksSubtitleAddress = false
     @State private var searchesSubtitles = false
+    @State private var subtitleSlot = ExternalSubtitles.Slot.primary
     @State private var nowPlaying = VideoNowPlaying()
     /// Save Frame in the options (#1342).
     @State private var frames = FrameSaver()
     /// Fit, Fill or Stretch; kept for the next video, as other players do.
-    @AppStorage(VideoFill.key) private var videoFill = VideoFill.fit
+    @StoredSetting(VideoFill.key) private var videoFill = VideoFill.fit
+    @StoredSetting(PictureAspect.key) private var pictureAspect = PictureAspect.original
+    /// The picture pinched past Fill and moved (#4378), over Fit's gravity; nil shows it at the Picture Size. This
+    /// video's alone, at this player size: never kept.
+    @State private var zoom: PictureZoom?
+    /// The pinch under way: the zoom it began at and where the fingers were.
+    @State private var pinchStart: (zoom: PictureZoom, at: CGPoint)?
+    /// One finger moving the zoomed picture: where it was.
+    @State private var moveStart: CGSize?
+    /// When the first tap of a possible double tap landed on the zoomed picture.
+    @State private var zoomTapAt: Double?
+    /// The picture's area, as the gestures see it: what the zoom scales and moves within.
+    @State private var pictureArea: CGSize = .zero
     /// The time and battery in the full-screen controls (#996).
-    @AppStorage(PlayerStatusBadge.key) private var showsStatus = true
-    @AppStorage(BatteryPercentage.key) private var batteryPercentage = false
-    @AppStorage(SkipInterval.key) private var skipInterval = SkipInterval.standard
-    @State private var speed: Float = 1
+    @StoredSetting(PlayerStatusBadge.key) private var showsStatus = true
+    @StoredSetting(BatteryPercentage.key) private var batteryPercentage = false
+    /// The time and battery kept on the picture while the controls are hidden (#3061, #2089).
+    @StoredSetting(PlayerStatusBadge.alwaysKey) private var alwaysShowsStatus = false
+    @StoredSetting(PlayerStatusBadge.transparentKey) private var transparentStatus = false
+    @StoredSetting(SkipInterval.key) private var skipInterval = SkipInterval.standard
+    /// The speed picked for this title (#3813), which the session can change as an episode begins.
+    private var speed: Float { session.chosenSpeed }
     @AppStorage(DanmakuArea.key) private var danmakuArea = DanmakuArea.standard
     @State private var showsDanmakuList = false
     @State private var showsDanmakuSettings = false
+    @State private var showsSubtitleSettings = false
     @State private var showsSkip = false
     @State private var showsEpisodes = false
+    /// Change Source's list of the other sources (#3981).
+    @State private var showsSources = false
     @State private var showsChannels = false
+    /// The live channel's program guide (#4170).
+    @State private var showsGuide = false
+    private var waitingWithLines: PlaybackWaitContent? {
+        guard var content = waiting else { return nil }
+        let episodes = $showsEpisodes, channels = $showsChannels, inChannelList = content.linesInChannelList
+        content.openLines = { if inChannelList { channels.wrappedValue = true } else { episodes.wrappedValue = true } }
+        return content
+    }
     /// The player menus' structure, frozen when a menu opens: a track, quality or comment arriving while the
     /// menu is open rebuilds its list and throws the scroll back to the top (#2567, #2571). Cleared when the
     /// menu closes, so the next open reads the live values again.
@@ -78,10 +110,10 @@ struct MobilePlayerView: View {
     private func freezeMenus() {
         menuFreeze = PlayerMenuFreeze(
             danmakuEmpty: session.danmaku.isEmpty,
-            qualities: session.qualities.count > 1,
+            qualities: PlayerQualityItems.offered(channel, session),
             audioChoices: session.audioChoices.count > 1,
-            trackAudio: (tracks.audio?.options.count ?? 0) > 1,
-            subtitleDelay: session.externalSubtitles.selected == nil && !(tracks.legible?.options.isEmpty ?? true),
+            trackAudio: hasTrackAudio,
+            subtitleDelay: session.externalSubtitles.selected == nil && hasOwnSubtitles,
             speed: !session.isLive && !session.hasTimeline,
             skips: session.canSkip && !session.isLive)
         frozenFontSize = session.catalogDanmaku.fontSize
@@ -105,18 +137,21 @@ struct MobilePlayerView: View {
         Task {
             let reached = await CastController.shared.stop()
             playingOn = nil
-            if let reached, reached > 0, !session.isLive { await session.player.seek(to: CMTime(seconds: reached, preferredTimescale: 600)) }
+            if let reached, reached > 0, !session.isLive { await session.seekPlaybackAndWait(to: reached) }
             if session.paused { session.togglePlayback() }
         }
     }
     /// Touching and holding the picture plays faster while the finger is down, or after sliding down kept it.
     @State private var boost: SpeedBoost?
+    /// A kept speed's label fades a few seconds after it shows (#4328); see `revealBoostLabel`.
+    @State private var boostLabelFaded = false
+    @State private var boostFadeTask: Task<Void, Never>?
     @State private var keyboardBoost = false
     @State private var holding = false
     /// The seek bar's handle is held: the row above it, the middle buttons and the lock make way for the frame from
     /// that point (#1600), which reaches them on an iPhone held sideways.
     @State private var scrubbingBar = false
-    @AppStorage(SpeedBoost.key) private var holdSpeed = SpeedBoost.standard
+    @StoredSetting(SpeedBoost.key) private var holdSpeed = SpeedBoost.standard
     @AppStorage(PlaybackInfo.key) private var showsPlaybackInfo = false
     /// The full-screen top row's height, which the info panel keeps clear of while the controls show.
     @State private var topRowHeight: CGFloat = 44
@@ -130,18 +165,39 @@ struct MobilePlayerView: View {
     @State private var swipeStart: Double?
     /// How far the seek swipe had moved at its last step: each step adds its own distance at the speed it moved (#2580).
     @State private var swipeMoved: CGFloat = 0
+    /// The slide began with the controls up: their own seek bar follows it, held up as a drag on it holds it (#4272).
+    @State private var swipeOnBar = false
+    /// The frame above the handle while sliding or dragging (#4280); off, only the bar and the time show.
+    @StoredSetting(ScrubPreview.thumbnailsKey) private var scrubThumbnails = true
     /// Sliding up or down: the brightness on the left, the volume on the right, from where the slide began.
-    @AppStorage(PictureLevel.key) private var slidesLevels = true
-    /// Off, as it starts (#1745): two taps anywhere play or pause, and the sides don't skip.
-    @AppStorage(PictureDoubleTap.key) private var doubleTapSkips = PictureDoubleTap.standard
+    @StoredSetting(PictureLevel.key) private var slidesLevels = true
+    /// What two taps do (#3360): play or pause as it starts (#1745), so the sides don't skip.
+    @StoredSetting(PictureDoubleTap.key) private var doubleTapChoice = PictureDoubleTap.standard()
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    /// Two taps on a side skip right now: the setting is on, and the picture takes taps (not cast, not floating,
+    /// The double tap's action here: Full Screen only where there is a page to go back to, Seek only with a timeline
+    /// (not live TV); otherwise none, so a double tap never pauses unless Play/Pause is chosen (#3880).
+    private var doubleTap: PictureDoubleTap {
+        doubleTapChoice.effective(canToggleFullScreen: toggleFullScreen != nil, canSeek: seekable || !showsTransport)
+    }
+    /// Two taps on a side skip right now: Seek is chosen, and the picture takes taps (not cast, not floating,
     /// and not under VoiceOver, which can't reach the tap zones).
-    private var tapsSkip: Bool { doubleTapSkips && playingOn == nil && !pip.active && !voiceOver }
+    private var tapsSkip: Bool { doubleTap == .seek && playingOn == nil && !pip.active && !voiceOver }
+    /// Which buttons the controls show (#3358), and the Save Frame button across from the lock (#2182).
+    @StoredSetting(PlayerButtons.airPlayKey) private var showsAirPlayButton = true
+    @StoredSetting(PlayerButtons.pictureSizeKey) private var showsPictureSizeButton = true
+    @StoredSetting(PlayerButtons.danmakuKey) private var showsDanmakuButton = true
+    @StoredSetting(PlayerButtons.subtitlesKey) private var showsSubtitlesButton = true
+    @StoredSetting(PlayerButtons.rotateKey) private var showsRotateButton = true
+    @StoredSetting(PlayerButtons.saveFrameKey) private var showsSaveFrameButton = false
+    /// Leaving the app keeps the sound playing instead of floating the picture (#2968).
+    @StoredSetting(BackgroundSound.key) private var playsSoundInBackground = false
     /// The lock button's edge (#1922), the tags over the seek bar (#1534) and Picture in Picture (#1731), from Settings.
-    @AppStorage(LockButtonSide.key) private var lockSide = LockButtonSide.left.rawValue
-    @AppStorage(PlaybackTags.key) private var showsTags = true
-    @AppStorage(PictureInPicturePreference.key) private var allowsPictureInPicture = true
+    @StoredSetting(LockButtonSide.key) private var lockSide = LockButtonSide.left.rawValue
+    @StoredSetting(PlaybackTags.key) private var showsTags = true
+    @StoredSetting(PictureInPicturePreference.key) private var allowsPictureInPicture = true
+    /// Paused by leaving the app with Picture in Picture and Play Sound in Background both off (#6454): coming
+    /// back plays on, as the viewer left it.
+    @State private var pausedWhenLeft = false
     @State private var level: (volume: Bool, start: Double, value: Double)?
     @State private var leveling = false
     @State private var levelTask: Task<Void, Never>?
@@ -162,63 +218,108 @@ struct MobilePlayerView: View {
     @State private var episodeFailureTask: Task<Void, Never>?
     @State private var askedEpisode = ""
 
+    private var presentation: PicturePresentation { PicturePresentation(fill: videoFill, aspect: pictureAspect) }
+
     var body: some View {
-        ZStack {
-            PlayerLayerView(player: session.player, gravity: videoFill.gravity, pip: pip) { session.setDisplayReady($0) }.playerBleed(!inline)
+        let picture = zoom == nil ? presentation : PicturePresentation(fill: .fit, aspect: pictureAspect)
+        // Boxed: unoptimized, each modifier below kept its own copy of the whole ZStack on the stack (512 KB), and with
+        // the controls under it a Debug build ran past the iPhone main thread's 1 MB as playback started (12-02).
+        return AnyView(ZStack {
+            PlayerLayerView(player: session.player, gravity: picture.gravity, pip: pip) { session.setDisplayReady($0) }
+                .pictureFrame(picture)
+                .pictureZoom(zoom).playerBleed(!inline)
                 // Picture in Picture shows only the player's layer, so AVPlayer draws the subtitles there and the
                 // ML enhancer steps aside while PiP runs.
-                .onChange(of: pip.active) { _, active in
-                    session.subtitles.native = active
-                    session.enhancer.suspended = active
-                }
+                .onChange(of: pip.active) { _, active in session.subtitles.native = active }
+                // Nor while only the sound plays in the background (#2968): there is no screen to draw on.
+                .onChange(of: pip.active || scenePhase == .background) { _, away in session.enhancer.suspended = away }
                 // Playing in its window or on another device: the seek bar's preview opens no second reader (#1600).
                 .onChange(of: pip.active || playingOn != nil, initial: true) { _, away in clock.streamPreviews = !away }
-                .onChange(of: allowsPictureInPicture, initial: true) { _, allowed in pip.startsWhenLeaving = allowed }
-                // A connected display (USB-C, HDMI) takes the same Picture Size: Fill covers a monitor of another
-                // shape, as asked in #1151.
-                .onChange(of: videoFill, initial: true) { _, fill in ExternalDisplay.shared.gravity = fill.gravity }
+                .onChange(of: scrubThumbnails, initial: true) { _, on in clock.makesPreviews = on }
+                .onChange(of: allowsPictureInPicture && !playsSoundInBackground, initial: true) { _, starts in pip.startsWhenLeaving = starts }
+                // A video player's sound stops with the app unless asked to go on; the picture's layer stays, so it
+                // is there again on return.
+                .onChange(of: playsSoundInBackground, initial: true) { _, on in
+                    session.player.audiovisualBackgroundPlaybackPolicy = on ? .continuesIfPossible : .automatic
+                }
+                // With both off, leaving the app or locking the phone pauses the video (#6454): `.automatic` alone
+                // let it play on as background sound, Dynamic Island and all. A floating window, a cast or AirPlay
+                // carries on, and a video the viewer had already paused stays paused on return.
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .background {
+                        guard !allowsPictureInPicture, !playsSoundInBackground, !pip.active, playingOn == nil,
+                              !session.player.isExternalPlaybackActive, !session.paused else { return }
+                        pausedWhenLeft = true
+                        session.player.pause()
+                    } else if phase == .active, pausedWhenLeft {
+                        pausedWhenLeft = false
+                        if session.paused { session.togglePlayback() }
+                    }
+                }
+                .onChange(of: presentation, initial: true) { _, picture in ExternalDisplay.shared.presentation = picture }
+            // The mpv engine's picture, when it plays the file instead of AVPlayer (`MPVPlayback`).
+            if let mpv = session.mpv {
+                MPVSurface(playback: mpv)
+                    .pictureFrame(picture)
+                    .pictureZoom(zoom).playerBleed(!inline)
+                    .allowsHitTesting(false)
+            }
             // The enhanced picture covers the layer's own, under everything else.
-            EnhancedVideoSurface(enhancer: session.enhancer, fills: videoFill == .fill, stretches: videoFill == .stretch, bleeds: !inline)
-            if showsDanmaku && !session.danmaku.isEmpty {
-                DanmakuOverlay(player: session.player, comments: session.danmaku, opacity: session.danmakuOpacity, revision: session.danmakuRevision)
+            // Bled outside the zoom's clip, as the layer is, so the clip is the whole screen's and not the safe area's.
+            EnhancedVideoSurface(enhancer: session.enhancer, fills: picture.gravity == .resizeAspectFill,
+                                 stretches: picture.gravity == .resize, bleeds: false)
+                .pictureFrame(picture)
+                .pictureZoom(zoom).playerBleed(!inline)
+            if showsDanmaku {
+                // In a view of its own, the only one that reads the comments: a live room's chat adds some every moment,
+                // and read here they ran this whole body again each time, which rebuilt an open options menu — it jumped
+                // back to its top and flickered while it was scrolled (#4501, #5041, #5010).
+                PlayerDanmakuLayer(session: session)
                     // Across the whole width, but below the Dynamic Island and above the home indicator when upright.
                     .playerBleed(!inline, edges: .horizontal)
             }
-            SubtitleOverlay(cues: session.subtitles, fills: videoFill == .fill, stretches: videoFill == .stretch).playerBleed(!inline)
-            // The artwork dissolves into the first frame.
-            if let waiting {
-                if inline {
-                    // On a watch page: the cover across the player, blurred, as before it started; the full-screen
-                    // player keeps its own wait.
-                    Group {
-                        if waiting.starting { WatchCoverBackdrop(poster: waiting.artwork.poster, headers: waiting.artwork.headers, loading: session.error == nil) }
-                        else { WaitSpinner(status: waiting.state) }
-                    }
-                    .transition(PlaybackWaitContent.transition)
-                } else {
-                    waiting.view.playerBleed(true).transition(PlaybackWaitContent.transition)
+            // Fill and zoom keep Fit's text size and use the visible part of the picture for placement (#4187).
+            SubtitleOverlay(cues: session.subtitles, fills: videoFill == .fill, stretches: presentation.stretchesToScreen,
+                            keepsFitSize: true, zoom: zoom, aspectRatio: pictureAspect.ratio)
+                .playerBleed(!inline)
+            // The artwork, and the video coming in through its dots (PlaybackWaitLayer).
+            if inline {
+                // On a watch page: the cover across the player, blurred, as before it started; the full-screen
+                // player keeps its own wait.
+                PlaybackWaitLayer(waiting: waiting) { waiting in
+                    WatchCoverBackdrop(poster: waiting.artwork.poster, headers: waiting.artwork.headers, loading: session.error == nil)
+                } stall: { waiting in
+                    WaitSpinner(status: waiting.state)
                 }
             }
             if pip.active { pipPlaceholder }
             if playingOn != nil { Color.black.playerBleed(!inline) }
             // A tap on the picture shows or hides the controls; a tap on a control keeps them up (see `rows`).
             // Two taps on a side skip, touching and holding plays faster, and sliding sideways seeks.
-            PictureGestures(tap: tapped, hold: held, swipe: swiped, levels: slidesLevels) { wider in
-                guard !locked else { return }
-                cancelPendingTap()
-                withAnimation(.easeInOut(duration: 0.25)) { videoFill = wider ? .fill : .fit }
-            }
+            PictureGestures(tap: tapped, hold: held, swipe: swiped, levels: slidesLevels, moves: zoom != nil, pinch: pinched)
             .playerBleed(!inline)
+            // A zoom is for one shape of the player: turned, or resized in Split View, it goes back to the Picture Size.
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                if abs(size.width - pictureArea.width) > 1 || abs(size.height - pictureArea.height) > 1 { zoom = nil; pinchStart = nil; moveStart = nil }
+                pictureArea = size
+                applyQAZoom()
+            }
             // Moved to its new frame at once, not animated with a watch page going full screen: on iOS 26 the animated
             // move left the UIKit view's host with a shifted bounds origin, and no tap reached the recognizers after
             // it, so the controls never came back and there was no way out but leaving the app (#729, #766, #767).
             .transaction { $0.animation = nil }
             .accessibilityHidden(true)
+            // The full-screen wait over the gestures: everything but the line hint lets touches through (#5117).
+            // Not over the PiP or Play On placeholders, which covered it when it sat under them.
+            if !inline && !pip.active && playingOn == nil {
+                PlaybackWaitLayer(waiting: waitingWithLines) { $0.view } stall: { $0.view }.playerBleed(true)
+            }
             if mountsVolume {
                 MusicVolumeSlider.HiddenVolumeView(system: systemVolume).frame(width: 1, height: 1).opacity(0.01).allowsHitTesting(false)
                     .onAppear { if let keyboardVolume { systemVolume.set(keyboardVolume) } }
             }
             boostLabel
+            statusCorner
             skippedLabel
             swipeLabel
             levelLabel
@@ -227,7 +328,10 @@ struct MobilePlayerView: View {
                 .animation(.easeOut(duration: 0.2), value: chromeVisible)
             if let playingOn {
                 if CastController.shared.device?.name == playingOn {
-                    CastPanel { playHereFromTV() }
+                    // Never taller than the player itself: a taller panel stretches the stack and lifts the
+                    // controls' top row into the status bar on a watch page (#5770).
+                    CastPanel(compact: inline) { playHereFromTV() }
+                        .frame(maxHeight: inline ? max(pictureArea.height, 1) : .infinity)
                 } else {
                     PlayOnPlaceholder(receiver: playingOn) {
                         self.playingOn = nil
@@ -239,7 +343,10 @@ struct MobilePlayerView: View {
             // again a few seconds after a tap. On a watch page, too small for both, the controls take its corner and
             // it comes back with the bare picture.
             if showsPlaybackInfo && session.error == nil && session.showsPicture && !pip.active && playingOn == nil
-                && (inline ? !chromeVisible : chromeVisible && !locked) {
+                // On the inline/small player the panel shows whenever the controls are hidden — including
+                // during a seek, when the swipe label (or the tap-skip overlay, or the scrubber) is already
+                // over the small picture (#3397). Hide it while any seek is in progress there.
+                && (inline ? !chromeVisible && swipeStart == nil && skipped == nil && !scrubbingBar : chromeVisible && !locked) {
                 PlaybackInfoPanel(session: session)
                     .padding(inline ? 8 : 16)
                     .padding(.top, inline ? 0 : topRowHeight + 12)
@@ -248,22 +355,32 @@ struct MobilePlayerView: View {
             }
             // Faded out, the controls take no touches (a view at opacity 0 isn't hit). Hit testing isn't turned off as they
             // fade: on iOS 17 that closes a menu opened from them, so the Subtitles menu shut 3 s after the last tap (#1449).
-            controls.opacity(chromeVisible && !locked ? 1 : 0).allowsHitTesting(!locked)
+            // The wait's fades below are the wait layer's: in them the controls' rows crossfaded from the seek bar's form to the
+            // loading form, so Next Episode showed the step buttons twice, and the old play button over the dots (#5119).
+            controls.animation(nil, value: waiting == nil).animation(nil, value: waiting?.starting)
+                .opacity(chromeVisible && !locked ? 1 : 0).allowsHitTesting(!locked)
             if !inline { lockButton }
+            if !inline && showsSaveFrameButton { saveFrameButton }
         }
+        // Liquid Glass or Classic (`PlayerControlsStyle`), for every button and label in the player.
+        .playerControlsStyle())
         // In with a fade; out at once, so the first frame replaces the wait with no pause or crossfade.
         .animation(waiting == nil ? nil : .easeInOut(duration: 0.7), value: waiting == nil)
         .animation(waiting?.starting == true ? .easeInOut(duration: 0.4) : nil, value: waiting?.starting)
         .onChange(of: session.showsPicture ? session.subtitles.pictureSize : .zero, initial: true) { _, size in
             guard !decidedCacheOrientation, layout == .screen, channel.url.scheme == DownloadLibrary.scheme,
+                  !DownloadPortraitPlayback.startsPortrait(for: channel.url),
                   PlayerOrientation.available, horizontalSizeClass == .compact || verticalSizeClass == .compact,
                   size.width > 0, size.height > 0 else { return }
             decidedCacheOrientation = true
             if size.width != size.height { PlayerOrientation.set(landscape: size.width > size.height) }
         }
+        // The seek bar follows whichever engine plays (`MPVPlayback`).
+        .onChange(of: session.mpv.map(ObjectIdentifier.init)) { _, _ in
+            if let mpv = session.mpv { clock.attach(mpv) } else { clock.attach(session.player) }
+        }
         .onAppear {
             clock.attach(session.player)
-            speed = session.chosenSpeed
             nowPlaying.start(session)
             nowPlaying.update(title: channel.name, session: session)
             tvBrowser.start()
@@ -271,6 +388,9 @@ struct MobilePlayerView: View {
             if let chosen = PlayerBrightness.chosen, let screen, brightnessBefore == nil {
                 brightnessBefore = screen.brightness; screen.brightness = chosen
             }
+            #if DEBUG
+            qaSlide()
+            #endif
         }
         .onDisappear {
             cancelPendingTap()
@@ -280,6 +400,7 @@ struct MobilePlayerView: View {
         // Played here again (the Lock Screen, say): the other device no longer has it to itself.
         .onChange(of: session.paused) { _, paused in
             guard !paused else { return }
+            if let boost, boost.locked { session.setBoost(Float(boost.rate)) }
             playingOn = nil
             // Played here again (the Lock Screen, say): the TV stops, as Play Here would.
             if CastController.shared.device != nil { Task { await CastController.shared.stop() } }
@@ -287,8 +408,12 @@ struct MobilePlayerView: View {
         .onChange(of: nowPlayingState, initial: true) { nowPlaying.update(title: channel.name, session: session) }
         .onChange(of: nowPlayingArtwork, initial: true) { _, artwork in nowPlaying.show(artwork, session: session) }
         // Pausing ends the faster speed in the session; another episode or quality plays at the chosen one.
-        .onChange(of: session.boost == nil) { _, ended in if ended { boost = nil; keyboardBoost = false } }
-        .onChange(of: clock.item) { endBoost() }
+        .onChange(of: session.boost == nil) { _, ended in if ended, boost?.locked != true { boost = nil; keyboardBoost = false } }
+        // A kept speed carries into the next episode (#4626); one that wasn't kept ends here.
+        .onChange(of: clock.item) {
+            if let boost, boost.locked { session.setBoost(Float(boost.rate)) } else { endBoost() }
+        }
+        .onChange(of: zoomOwner) { old, new in zoomOwnerChanged(from: old, to: new) }
         .onChange(of: store.resolvingEpisode?.name) { _, name in
             if let name { askedEpisode = name; showEpisodeFailure(nil) }
         }
@@ -298,6 +423,22 @@ struct MobilePlayerView: View {
             guard let old else { return .impact(weight: .light) }
             return new.locked != old.locked ? .impact(weight: .medium) : new.rate != old.rate ? .selection : nil
         }
+        #if DEBUG
+        // `-qaLockedBoost <rate>`: four seconds in, plays at that speed kept, as sliding down during a hold does (#4328).
+        .task {
+            // `-qaPlayerLandscape 1`: turned to landscape, as the rotate button does, for screenshots.
+            if UserDefaults.standard.bool(forKey: "qaPlayerLandscape"), PlayerOrientation.available { PlayerOrientation.set(landscape: true) }
+            let rate = UserDefaults.standard.double(forKey: "qaLockedBoost")
+            guard rate > 0 else { return }
+            try? await Task.sleep(for: .seconds(4))
+            for _ in 0..<40 where !boosts { try? await Task.sleep(for: .milliseconds(500)) }
+            guard boosts else { return }
+            var kept = SpeedBoost(rate: rate)
+            kept.moved(x: 0, y: SpeedBoost.lockDistance)
+            boost = kept
+            session.setBoost(Float(kept.rate))
+        }
+        #endif
         .sensoryFeedback(.impact(weight: .medium), trigger: locked)
         // Full screen, the status bar stays hidden, controls or not: with it came the Dynamic Island's Now Playing
         // activity over the picture each time the controls showed (#1149). The controls have the time and battery of
@@ -309,9 +450,27 @@ struct MobilePlayerView: View {
         .modifier(MobilePlayerKeyboard(enabled: keyboardEnabled, canPlay: showsTransport,
                                        canSeek: seekable, canBoost: boosts && !holding, item: clock.item.map(ObjectIdentifier.init),
                                        action: keyboardAction))
-        .subtitleImport(files: $importsSubtitleFile, address: $asksSubtitleAddress, search: $searchesSubtitles, subtitles: session.externalSubtitles)
+        .subtitleImport(files: $importsSubtitleFile, address: $asksSubtitleAddress, search: $searchesSubtitles, subtitles: session.externalSubtitles, slot: subtitleSlot)
         .playerEpisodesSheet(isPresented: $showsEpisodes, channel: channel)
+        .playerSourcesSheet(isPresented: $showsSources, channel: channel)
         .playerChannelsSheet(isPresented: $showsChannels, channel: channel, session: session)
+        .playerGuideSheet(isPresented: $showsGuide, channel: channel, session: session)
+        #if DEBUG
+        // `-qaPlayerGuide <seconds>` opens the program guide that long after each channel starts, for screenshots (#4170).
+        .task(id: channel.id) {
+            let delay = UserDefaults.standard.double(forKey: "qaPlayerGuide")
+            guard delay > 0 else { return }
+            try? await Task.sleep(for: .seconds(delay))
+            if !Task.isCancelled { showsGuide = true }
+        }
+        // `-qaPlayerSkip <seconds>` opens the intro and outro sheet that long after the player opens, for screenshots.
+        .task {
+            let delay = UserDefaults.standard.double(forKey: "qaPlayerSkip")
+            guard delay > 0 else { return }
+            try? await Task.sleep(for: .seconds(delay))
+            if !Task.isCancelled { showsSkip = true }
+        }
+        #endif
         .sheet(isPresented: $showsDanmakuList) {
             DanmakuListView(player: session.player, comments: session.danmaku) { showsDanmakuList = false }
                 .danmakuListPresentation().environment(store)
@@ -320,6 +479,7 @@ struct MobilePlayerView: View {
             CatalogDanmakuSettingsView(model: session.catalogDanmaku, channelName: channel.name).playerSheet().environment(store)
         }
         .sheet(isPresented: $showsSkip) { EpisodeSkipSettingsView(session: session).playerSheet().environment(store) }
+        .sheet(isPresented: $showsSubtitleSettings) { SubtitleSettingsSheet() }
         // A sheet or prompt over the player holds the controls, as the seek bar does while held (#2341).
         .onChange(of: presentationOpen) { _, open in hold(open) }
     }
@@ -328,8 +488,8 @@ struct MobilePlayerView: View {
 
     private var keyboardEnabled: Bool {
         UIDevice.current.userInterfaceIdiom == .pad && scenePhase == .active && !locked && !pip.active && playingOn == nil
-            && !importsSubtitleFile && !asksSubtitleAddress && !searchesSubtitles && !showsEpisodes && !showsChannels
-            && !showsDanmakuList && !showsDanmakuSettings && !showsSkip
+            && !importsSubtitleFile && !asksSubtitleAddress && !searchesSubtitles && !showsEpisodes && !showsChannels && !showsGuide
+            && !showsDanmakuList && !showsDanmakuSettings && !showsSubtitleSettings && !showsSkip
     }
 
     /// A sheet or prompt opened from the controls: the controls stay until it closes, then count down again (#2341).
@@ -337,7 +497,7 @@ struct MobilePlayerView: View {
     /// under it, so the viewer came back to a bare picture. The same set the hardware keyboard treats as "something
     /// is presented" (`keyboardEnabled`).
     private var presentationOpen: Bool {
-        showsDanmakuList || showsDanmakuSettings || showsSkip || showsEpisodes || showsChannels
+        showsDanmakuList || showsDanmakuSettings || showsSubtitleSettings || showsSkip || showsEpisodes || showsChannels || showsGuide
             || importsSubtitleFile || asksSubtitleAddress || searchesSubtitles
     }
 
@@ -408,7 +568,37 @@ struct MobilePlayerView: View {
             return
         }
         tapTask?.cancel(); tapTask = nil
-        let zone = PictureTaps.zone(x: x, width: width, seekable: doubleTapSkips && seekable && showsTransport && playingOn == nil && !pip.active)
+        // Zoomed (#4378), two taps anywhere put the picture back, whatever two taps do otherwise; one waits for a
+        // second before showing or hiding the controls.
+        if zoom != nil {
+            taps.cancel()
+            let now = ProcessInfo.processInfo.systemUptime
+            if let zoomTapAt, now - zoomTapAt <= PictureTaps.interval {
+                self.zoomTapAt = nil
+                unzoom()
+                return
+            }
+            zoomTapAt = now
+            tapTask = Task {
+                try? await Task.sleep(for: .seconds(PictureTaps.interval))
+                guard !Task.isCancelled else { return }
+                tapTask = nil; zoomTapAt = nil
+                let showing = !chromeVisible
+                toggleChrome()
+                if showing { clearLabels() }
+            }
+            return
+        }
+        zoomTapAt = nil
+        // No double tap to wait for: the controls come and go on the first tap.
+        if doubleTap == .off {
+            taps.cancel()
+            let showing = !chromeVisible
+            toggleChrome()
+            if showing { clearLabels() }
+            return
+        }
+        let zone = PictureTaps.zone(x: x, width: width, seekable: doubleTap == .seek && seekable && showsTransport && playingOn == nil && !pip.active)
         switch taps.tap(at: ProcessInfo.processInfo.systemUptime, in: zone, step: SkipInterval.seconds(skipInterval)) {
         case .wait:
             tapTask = Task {
@@ -420,7 +610,7 @@ struct MobilePlayerView: View {
                 if showing { clearLabels() }
             }
         case .togglePlayback:
-            session.togglePlayback()
+            if doubleTap == .fullScreen, let toggleFullScreen { toggleFullScreen() } else { session.togglePlayback() }
         case .skip(let seconds, let total, _):
             // Hidden whether the controls were up or not.
             hideChrome()
@@ -435,8 +625,105 @@ struct MobilePlayerView: View {
         }
     }
 
+    // MARK: Zoom (#4378)
+
+    private var zoomPictureSize: CGSize {
+        let source = session.subtitles.pictureSize
+        guard source.width > 0, source.height > 0, let ratio = pictureAspect.ratio else { return source }
+        return CGSize(width: ratio, height: 1)
+    }
+
+    /// Fill's scale over Fit for this picture in this player.
+    private var fillScale: CGFloat { PictureZoom.fillScale(picture: zoomPictureSize, in: pictureArea) }
+
+    /// A pinch zooms the picture as the fingers move, about the point between them, and comes to rest on Fit or Fill
+    /// unless it ends well past Fill (`PictureZoom.rest`), so the quick pinch to Fill and back still works.
+    private func pinched(_ phase: PictureGestures.Pinch) {
+        guard !locked else { return }
+        switch phase {
+        case .began(let at, let area):
+            cancelPendingTap()
+            moveStart = nil
+            if area.width > 0, area.height > 0 { pictureArea = area }
+            let picture = zoomPictureSize
+            // Stretched, before the picture's size is known, floating or on another device, a pinch only switches
+            // between Fit and Fill, as before.
+            guard !presentation.stretchesToScreen, picture.width > 0, picture.height > 0, !pip.active, playingOn == nil else { pinchStart = nil; return }
+            // From Fill, the same picture over Fit's gravity, so the pinch can take it either way.
+            let start = zoom ?? PictureZoom(scale: videoFill == .fill ? fillScale : 1)
+            zoom = start
+            pinchStart = (start, at)
+        case .changed(let scale, let at):
+            guard let pinchStart else { return }
+            zoom = pinchStart.zoom.pinched(by: scale, from: pinchStart.at, to: at, picture: zoomPictureSize, in: pictureArea)
+        case .ended(let scale):
+            guard let start = pinchStart?.zoom, let zoom else {
+                guard abs(scale - 1) > 0.1 else { return }
+                withAnimation(.easeInOut(duration: 0.25)) { videoFill = scale > 1 ? .fill : .fit }
+                return
+            }
+            pinchStart = nil
+            switch zoom.rest(after: start, fill: fillScale) {
+            case .zoomed: break
+            // Back to where it began: Fill's scale, or Fit's at the Picture Size it has.
+            case .unchanged: unzoom(to: start.scale > 1.001 ? .fill : nil)
+            case .fit: unzoom(to: .fit)
+            case .fill: unzoom(to: .fill)
+            }
+        }
+    }
+
+    /// Eases the zoomed picture to `fill`'s (the Picture Size's when nil), then hands it back to the layer's gravity.
+    private func unzoom(to fill: VideoFill? = nil) {
+        let target = fill ?? videoFill
+        let end = PictureZoom(scale: target == .fill ? fillScale : 1)
+        withAnimation(.snappy(duration: 0.25)) { zoom = end } completion: {
+            // Unless another pinch took it meanwhile.
+            guard zoom == end, pinchStart == nil else { return }
+            zoom = nil
+            if let fill { videoFill = fill }
+        }
+    }
+
+    /// What a zoomed picture belongs to: another video, another Picture Size or Picture in Picture puts it back.
+    private struct ZoomOwner: Equatable {
+        var item: ObjectIdentifier?
+        var presentation: PicturePresentation
+        var floating: Bool
+        var picture: CGSize
+    }
+
+    private var zoomOwner: ZoomOwner {
+        ZoomOwner(item: clock.item.map(ObjectIdentifier.init), presentation: presentation, floating: pip.active, picture: session.subtitles.pictureSize)
+    }
+
+    private func zoomOwnerChanged(from old: ZoomOwner, to new: ZoomOwner) {
+        if old.item != new.item || old.presentation != new.presentation || new.floating && !old.floating {
+            zoom = nil
+            pinchStart = nil
+            moveStart = nil
+        }
+        applyQAZoom()
+    }
+
+    /// `-qaPictureZoom <scale>,<x>,<y>` (DEBUG) zooms the picture `scale` times Fill once its size is known, moved
+    /// `x` and `y` of the way (-1...1) to its edges: the state a pinch and a slide reach, for screenshots.
+    private func applyQAZoom() {
+        #if DEBUG
+        guard zoom == nil, let value = UserDefaults.standard.string(forKey: "qaPictureZoom"), QAZoomApplied.area != pictureArea else { return }
+        let picture = zoomPictureSize
+        let parts = value.split(separator: ",").compactMap { Double($0) }
+        guard picture.width > 0, pictureArea.width > 0, let scale = parts.first else { return }
+        QAZoomApplied.area = pictureArea
+        let fit = PictureZoom.fitted(picture, in: pictureArea), zoomed = fillScale * scale
+        let spare = CGSize(width: max(0, fit.width * zoomed - pictureArea.width) / 2, height: max(0, fit.height * zoomed - pictureArea.height) / 2)
+        let x = parts.count > 1 ? parts[1] : 0, y = parts.count > 2 ? parts[2] : 0
+        zoom = PictureZoom(scale: zoomed, offset: CGSize(width: spare.width * x, height: spare.height * y)).clamped(picture: picture, in: pictureArea)
+        #endif
+    }
+
     private func cancelPendingTap() {
-        tapTask?.cancel(); tapTask = nil
+        tapTask?.cancel(); tapTask = nil; zoomTapAt = nil
         taps.cancel()
     }
 
@@ -462,6 +749,15 @@ struct MobilePlayerView: View {
     private func swiped(_ phase: PictureGestures.Swipe) {
         if locked, case .began = phase { return }
         switch phase {
+        case .began(.move):
+            cancelPendingTap()
+            moveStart = zoom?.offset
+        case .moved(let moved, _, _) where moveStart != nil:
+            guard let moveStart, var zoom else { return }
+            zoom.offset = CGSize(width: moveStart.width + moved.width, height: moveStart.height + moved.height)
+            self.zoom = zoom.clamped(picture: zoomPictureSize, in: pictureArea)
+        case .ended where moveStart != nil:
+            moveStart = nil
         case .began(.seek):
             cancelPendingTap()
             guard showsTransport, seekable, clock.duration > 0, playingOn == nil, !pip.active else { return }
@@ -469,7 +765,13 @@ struct MobilePlayerView: View {
             swipeStart = start
             swipeMoved = 0
             clock.scrub(to: start)
-            hideChrome()
+            // The position on a progress bar, not only as numbers (#4272): the controls' own seek bar when they are up
+            // (the buttons around it make way, as for a drag on it), otherwise a slim one at the bottom (`swipeLabel`).
+            if chromeVisible {
+                swipeOnBar = true
+                scrubbingBar = true
+                hold(true)
+            }
         case .began(let slide):
             cancelPendingTap()
             let volume = slide == .volume
@@ -500,6 +802,11 @@ struct MobilePlayerView: View {
                 swipeStart = nil
                 clock.endScrub()
                 nowPlaying.update(title: channel.name, session: session)
+                if swipeOnBar {
+                    swipeOnBar = false
+                    scrubbingBar = false
+                    hold(false)
+                }
             }
             if leveling {
                 leveling = false
@@ -512,26 +819,31 @@ struct MobilePlayerView: View {
         }
     }
 
-    /// The brightness or the volume a slide up or down sets, in the middle.
+    /// The brightness or the volume a slide up or down sets: an upright bar at the edge of the side being slid, the
+    /// brightness on the left and the volume on the right. Across the middle of the picture it covered what was being
+    /// watched, and lingered there after the slide (#3046, #2843).
     @ViewBuilder private var levelLabel: some View {
         if let level {
-            HStack(spacing: 12) {
+            let length: CGFloat = inline ? 64 : 120
+            VStack(spacing: inline ? 8 : 12) {
+                Capsule().fill(.white.opacity(0.3)).frame(width: 6, height: length)
+                    .overlay(alignment: .bottom) { Capsule().fill(.white).frame(width: 6, height: length * level.value) }
                 Image(systemName: level.volume ? (level.value <= 0 ? "speaker.slash.fill" : "speaker.wave.2.fill") : "sun.max.fill")
-                    .frame(width: 26)
-                Capsule().fill(.white.opacity(0.3)).frame(width: 150, height: 6)
-                    .overlay(alignment: .leading) { Capsule().fill(.white).frame(width: 150 * level.value, height: 6) }
+                    .frame(width: 26, height: 22)
             }
-            .font(.headline)
+            .font(inline ? .subheadline.weight(.semibold) : .headline)
             .foregroundStyle(.white)
-            .padding(.horizontal, 18).padding(.vertical, 14)
-            .glassSurface(.regular, in: Capsule())
+            .padding(.horizontal, 8).padding(.top, inline ? 12 : 16).padding(.bottom, inline ? 8 : 12)
+            .playerSurface(.regular, in: Capsule(), backed: true)
             .environment(\.colorScheme, .dark)
-            .allowsHitTesting(false)
-            .transition(.opacity)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(L10n.text(level.volume ? "Volume" : "Brightness"))
             .accessibilityValue(Text(level.value, format: .percent.precision(.fractionLength(0))))
             .accessibilityIdentifier("player.level")
+            .padding(level.volume ? .trailing : .leading, inline ? 12 : 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: level.volume ? .trailing : .leading)
+            .allowsHitTesting(false)
+            .transition(.opacity)
         }
     }
 
@@ -565,7 +877,7 @@ struct MobilePlayerView: View {
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 16).padding(.vertical, 10)
-            .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .playerSurface(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous), backed: true)
             .environment(\.colorScheme, .dark)
             .padding(.horizontal, 24)
             .padding(.top, inline ? (chromeVisible ? 58 : 10) : chromeVisible ? 112 : 24)
@@ -589,7 +901,7 @@ struct MobilePlayerView: View {
                 .symbolEffect(.bounce, value: skipped.total)
                 .foregroundStyle(.white)
                 .frame(width: 44, height: 44)
-                .glassSurface(.regular, in: Circle())
+                .playerSurface(.regular, in: Circle(), backed: true)
             .environment(\.colorScheme, .dark)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: skipped.forward ? .trailing : .leading)
             .padding(.horizontal, 48)
@@ -601,32 +913,41 @@ struct MobilePlayerView: View {
         }
     }
 
-    /// Where a slide across the picture will seek to: the frame there, the time and how far it moves.
+    /// Where a slide across the picture will seek to, with the controls hidden: a slim bar at the bottom and, above its
+    /// handle, the frame there and the time (#4272, #4269, #4280), as in Bilibili. A big panel in the middle of the
+    /// picture covered what was being watched.
     @ViewBuilder private var swipeLabel: some View {
-        if let swipeStart {
-            let target = clock.scrubbing ?? swipeStart
-            let moved = target - swipeStart
-            VStack(spacing: 10) {
-                if let preview = clock.preview {
-                    Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                        .frame(width: 200)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-                Text(SeekBar<EmptyView>.format(target) + " / " + SeekBar<EmptyView>.format(clock.duration))
-                    .font(.title3.weight(.semibold).monospacedDigit())
-                Text((moved < 0 ? "\u{2212}" : "+") + SeekBar<EmptyView>.format(abs(moved)))
-                    .font(.subheadline.monospacedDigit()).foregroundStyle(.white.opacity(0.75))
-            }
-            .foregroundStyle(.white)
-            .padding(16)
-            .glassSurface(.regular, in: RoundedRectangle(cornerRadius: 20))
-            .environment(\.colorScheme, .dark)
-            .allowsHitTesting(false)
-            .accessibilityElement(children: .ignore)
-            .accessibilityIdentifier("player.swipeSeek")
-            .accessibilityValue("\(Int(target))")
+        if let swipeStart, !swipeOnBar {
+            SlideScrubBar(clock: clock, start: swipeStart, marks: skipMarks, compact: inline)
+                .padding(inline ? 8 : 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+                .accessibilityElement(children: .ignore)
+                .accessibilityIdentifier("player.swipeSeek")
+                .accessibilityValue("\(Int(clock.scrubbing ?? swipeStart))")
         }
     }
+
+    /// Where the intro ends and the outro starts while skipping is on for this video (#4420), marked on the bar.
+    private var skipMarks: [Double] {
+        session.canSkip ? session.skipSettings.barMarks(duration: clock.duration) : []
+    }
+
+    #if DEBUG
+    /// `-qaSlideTo <seconds>`: a slide across the picture held at that place, `-qaSlideDelay` seconds (8 by default)
+    /// after the player appears, as a finger would hold it (#4272). A simulator has no way to drive the pan.
+    private func qaSlide() {
+        let target = UserDefaults.standard.double(forKey: "qaSlideTo")
+        guard target > 0 else { return }
+        let delay = UserDefaults.standard.object(forKey: "qaSlideDelay") == nil ? 8 : UserDefaults.standard.double(forKey: "qaSlideDelay")
+        Task {
+            try? await Task.sleep(for: .seconds(delay))
+            swiped(.began(.seek))
+            if swipeStart != nil { clock.scrub(to: min(target, clock.duration)) }
+        }
+    }
+    #endif
 
     // MARK: Lock
 
@@ -651,6 +972,31 @@ struct MobilePlayerView: View {
         .environment(\.colorScheme, .dark)
         .accessibilityLabel(L10n.text(locked ? "Unlock Controls" : "Lock Controls"))
         .accessibilityIdentifier("player.lock")
+        .padding(right ? .trailing : .leading, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: right ? .trailing : .leading)
+        .opacity(visible ? 1 : 0)
+        .allowsHitTesting(visible)
+        .animation(.easeOut(duration: 0.2), value: visible)
+    }
+
+    /// Save Frame on the edge across from the lock, as in Bilibili (#2182), when turned on in Settings: the options
+    /// menu's Save Frame is three taps away and hides the picture while open. With the controls only, never while
+    /// locked.
+    @ViewBuilder private var saveFrameButton: some View {
+        let visible = !locked && chromeVisible && showsTransport && !scrubbingBar
+        let right = LockButtonSide.side(lockSide) == .left
+        Button {
+            frames.save(session.player, title: channel.name)
+            keepChrome()
+        } label: {
+            Image(systemName: "camera").font(.playerGlyph).frame(width: 24, height: 24)
+        }
+        .chromeButton()
+        .disabled(!session.showsPicture || frames.busy || playingOn != nil)
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .accessibilityLabel(L10n.text("Save Frame"))
+        .accessibilityIdentifier("player.saveFrameButton")
         .padding(right ? .trailing : .leading, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: right ? .trailing : .leading)
         .opacity(visible ? 1 : 0)
@@ -758,11 +1104,44 @@ struct MobilePlayerView: View {
             }
             .foregroundStyle(.white)
             .environment(\.colorScheme, .dark)
+            // A kept speed fades about three seconds after it shows, so it doesn't sit over the picture (#4328). The
+            // controls bring it back while they show (a tap on it still goes back to normal speed), and so does a new
+            // speed or keeping it. While held it stays: the finger is still choosing.
+            .opacity(boost.locked && !holding && boostLabelFaded && !(chromeVisible && !locked) ? 0 : 1)
+            .animation(.easeOut(duration: 0.4), value: boostLabelFaded)
+            .onChange(of: boost.locked, initial: true) { revealBoostLabel() }
+            .onChange(of: holding) { revealBoostLabel() }
+            .onChange(of: rate) { revealBoostLabel() }
+            .onChange(of: session.boostWanted) { revealBoostLabel() }
             // Below the top row when the controls show.
             .padding(.top, inline ? (chromeVisible ? 58 : 10) : chromeVisible ? 112 : 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .animation(.easeOut(duration: 0.2), value: chromeVisible)
             .transition(.opacity)
+        }
+    }
+
+    /// Shows a kept speed's label again, and fades it three seconds later (#4328).
+    private func revealBoostLabel() {
+        boostFadeTask?.cancel()
+        boostLabelFaded = false
+        guard boost?.locked == true, !holding else { return }
+        boostFadeTask = Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            boostLabelFaded = true
+        }
+    }
+
+    /// With Always Show on, the time and battery stay in the top corner while the controls are hidden (#3061, #2089).
+    /// While the controls show, their own readout has it, so there are never two.
+    @ViewBuilder private var statusCorner: some View {
+        if showsStatus && alwaysShowsStatus && !inline && !pip.active && playingOn == nil && (!chromeVisible || locked) {
+            PlayerStatusCorner()
+                .padding(.horizontal, 16).padding(.top, 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .allowsHitTesting(false)
+                .transition(.opacity)
         }
     }
 
@@ -814,7 +1193,7 @@ struct MobilePlayerView: View {
                     .accessibilityLabel(L10n.text("Back"))
                     .accessibilityIdentifier("player.close")
                 Spacer(minLength: 0)
-                HStack(spacing: 0) { toolbar; optionsMenu }.chromeGroup()
+                HStack(spacing: 0) { toolbar(); optionsMenu }.chromeGroup()
             }
             .simultaneousGesture(TapGesture().onEnded { keepChrome() })
         } else {
@@ -837,14 +1216,43 @@ struct MobilePlayerView: View {
                 if titleStatus { Spacer(minLength: 0); PlayerStatusBadge(grouped: false) }
             }
             .shadow(color: .black.opacity(0.6), radius: 4)
-            HStack(spacing: 0) {
-                if statusBadge { PlayerStatusBadge() }
-                toolbar; optionsMenu
-            }
-            .chromeGroup()
+            // Upright, the Picture Size and Picture Aspect Ratio shortcuts (#5305) show while the buttons still fit beside
+            // Back: computed from the known 44pt button width rather than `ViewThatFits`, which evaluated three copies
+            // of `toolbar` (including `AVRoutePickerView`, `Menu`, and glass effects) inside a custom `Layout` and
+            // froze the main thread when entering full screen on iOS 27 (#5636, #5787, #5857).
+            screenButtons(upright ? uprightShortcuts : .both)
         }
         .simultaneousGesture(TapGesture().onEnded { keepChrome() })
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { topRowHeight = $0 }
+    }
+
+    /// Which picture shortcuts fit beside Back in upright full screen without overflowing the top row.
+    private var uprightShortcuts: PictureShortcuts {
+        let rowWidth = pictureArea.width > 0 ? pictureArea.width - 32 : 358
+        // Back button (44pt) + bar spacing (12pt) + capsule padding (~8pt).
+        let maxButtons = max(1, Int((rowWidth - 64) / 44))
+        var base = 1 // optionsMenu
+        if showsAirPlayButton || !tvBrowser.receivers.isEmpty || !CastController.shared.devices.isEmpty { base += 1 }
+        if session.isLive { base += 1 }
+        if pip.supported && allowsPictureInPicture { base += 1 }
+        if showsDanmakuButton { base += 1 }
+        if showsSubtitlesButton { base += 1 }
+        if !inline && showsRotateButton && PlayerOrientation.available
+            && (horizontalSizeClass == .compact || verticalSizeClass == .compact) { base += 1 }
+        if session.isLive && (menuFreeze?.qualities ?? (session.qualities.count > 1)) { base += 1 }
+        let sizeExtra = showsPictureSizeButton ? 1 : 0
+        if base + sizeExtra + 1 <= maxButtons { return .both }
+        if base + sizeExtra <= maxButtons { return .size }
+        return .none
+    }
+
+    /// The full-screen buttons in their capsule, with these picture shortcuts among them.
+    private func screenButtons(_ shortcuts: PictureShortcuts) -> some View {
+        HStack(spacing: 0) {
+            if statusBadge { PlayerStatusBadge() }
+            toolbar(shortcuts); optionsMenu
+        }
+        .chromeGroup()
     }
 
     /// The time and battery at the start of the full-screen buttons (#996): on iPad, and on an iPhone held sideways.
@@ -868,19 +1276,42 @@ struct MobilePlayerView: View {
         .padding(.bottom, 2)
     }
 
+    /// The one-tap Picture Size button and the Picture Aspect Ratio menu among the full-screen buttons.
+    private enum PictureShortcuts { case none, size, both }
+
     /// The buttons share one glass capsule with the options menu (`chromeGroup`), so none has glass of its own.
-    private var toolbar: some View {
-        HStack(spacing: 0) {
-            // With Yingxia found on an Apple TV or Mac, one menu holds those and AirPlay.
+    ///
+    /// Boxed, with its larger groups boxed inside: as one type, the row's buttons made a generic type deep enough that a
+    /// Debug build on an iPhone ran out of its 1 MB main-thread stack building it, and playing anything crashed.
+    private func toolbar(_ shortcuts: PictureShortcuts = .both) -> AnyView {
+        AnyView(HStack(spacing: 0) {
+            // With Yingxia found on an Apple TV or Mac, one menu holds those and AirPlay. Hiding the AirPlay button
+            // (#3358) leaves that menu: it is how a video reaches those devices.
             if tvBrowser.receivers.isEmpty && CastController.shared.devices.isEmpty {
-                AirPlayButton()
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
+                if showsAirPlayButton {
+                    AirPlayButton()
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
             } else {
                 PlayOnButton(channel: channel, session: session, browser: tvBrowser) { receiver in
-                    session.player.pause()
+                    session.pausePlayback()
                     playingOn = receiver
                 }
+            }
+            // A live room the stream dropped out of keeps playing silence or a frozen frame until a failure is
+            // reported; one button asks its platform for a fresh address right now, the way the automatic retry
+            // does (`refreshLive`). Only a live room: a video's refresh is its timeline's scrub or Retry.
+            if session.isLive {
+                Button {
+                    session.refreshLive()
+                } label: {
+                    Image(systemName: "arrow.clockwise").font(.playerGlyph).frame(width: 24, height: 24)
+                }
+                .chromeButton()
+                .disabled(session.loading)
+                .accessibilityLabel(L10n.text("Refresh"))
+                .accessibilityIdentifier("player.liveRefresh")
             }
             if pip.supported && allowsPictureInPicture {
                 Button { pip.toggle() } label: {
@@ -891,44 +1322,61 @@ struct MobilePlayerView: View {
                 .accessibilityLabel(L10n.text("Picture in Picture"))
                 .accessibilityIdentifier("player.pip")
             }
-            // Fit, Fill or Stretch on one tap, instead of digging through the options menu (#2660). Full screen and
-            // wide only: an iPhone held upright, or a watch page, already has its title squeezed by the buttons
-            // beside it, and there the picture is a band whose shape the options menu still changes.
-            if !inline && !upright {
-                Button { videoFill = videoFill.next } label: {
-                    Image(systemName: videoFill.symbol).font(.playerGlyph).frame(width: 24, height: 24)
+            // Keep the shortcuts on full-screen players, upright included: a portrait short left in Fill is
+            // cropped, and the one-tap switch back to Fit was only reachable after turning the phone sideways.
+            // Both menus stay available in Options too. Upright they give way when the row is full (`screenTopRow`).
+            if !inline, shortcuts != .none { AnyView(Group {
+                if showsPictureSizeButton {
+                    Button { videoFill = videoFill.nextSize } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right").font(.playerGlyph).frame(width: 24, height: 24)
+                    }
+                    .chromeButton()
+                    .accessibilityLabel(L10n.text("Picture Size"))
+                    .accessibilityValue(videoFill.title)
+                    .accessibilityIdentifier("player.videoFillButton")
+                }
+                if shortcuts == .both {
+                    Menu {
+                        pictureAspectPicker
+                    } label: {
+                        Image(systemName: "aspectratio").font(.playerGlyph).frame(width: 24, height: 24)
+                    }
+                    .menuOrder(.fixed)
+                    .chromeButton()
+                    .accessibilityLabel(L10n.text("Picture Aspect Ratio"))
+                    .accessibilityValue(pictureAspect.title)
+                    .accessibilityIdentifier("player.pictureAspectButton")
+                }
+            }) }
+            if showsDanmakuButton { AnyView(Group {
+                Menu {
+                    Group {
+                        Toggle(isOn: $showsDanmaku) { Label(L10n.text("Show Danmaku"), systemImage: "text.bubble") }
+                        Button { showsDanmakuSettings = true } label: { Label(L10n.text("Danmaku Settings…"), systemImage: "slider.horizontal.3") }
+                        Picker(selection: $danmakuArea) {
+                            ForEach(DanmakuArea.allCases, id: \.self) { Text($0.title).tag($0) }
+                        } label: { Label(L10n.text("Danmaku Area"), systemImage: "rectangle.tophalf.inset.filled") }
+                        .pickerStyle(.menu)
+                        DanmakuStyleSnapshotPickers(fontSize: frozenStyleFontSize, opacity: frozenStyleOpacity)
+                        PlayerDanmakuListButton(session: session, frozenEmpty: menuFreeze?.danmakuEmpty) { showsDanmakuList = true }
+                    }
+                    .onAppear { freezeMenus() }
+                    .onDisappear { menuFreeze = nil }
+                } label: {
+                    // A wide, tall mark: a size down it sits level with AirPlay and the options beside it.
+                    // Scrolling text, not a speech bubble: beside Subtitles' captions bubble the two read as one button
+                    // twice (#5984), which is why the desktop menus and the iPad player's chrome already draw it so.
+                    Image(systemName: DanmakuPreference.symbol).font(.playerGlyph).frame(width: 24, height: 24)
                 }
                 .chromeButton()
-                .accessibilityLabel(L10n.text("Picture Size"))
-                .accessibilityValue(videoFill.title)
-                .accessibilityIdentifier("player.videoFillButton")
-            }
-            Menu {
-                Group {
-                    Toggle(isOn: $showsDanmaku) { Label(L10n.text("Show Danmaku"), systemImage: "text.bubble") }
-                    Button { showsDanmakuSettings = true } label: { Label(L10n.text("Danmaku Settings…"), systemImage: "slider.horizontal.3") }
-                    Picker(selection: $danmakuArea) {
-                        ForEach(DanmakuArea.allCases, id: \.self) { Text($0.title).tag($0) }
-                    } label: { Label(L10n.text("Danmaku Area"), systemImage: "rectangle.tophalf.inset.filled") }
-                    .pickerStyle(.menu)
-                    DanmakuStyleSnapshotPickers(fontSize: frozenStyleFontSize, opacity: frozenStyleOpacity)
-                    Button { showsDanmakuList = true } label: { Label(L10n.text("Danmaku List"), systemImage: "list.bullet.rectangle") }
-                        .disabled(menuFreeze?.danmakuEmpty ?? session.danmaku.isEmpty)
-                }
-                .onAppear { freezeMenus() }
-                .onDisappear { menuFreeze = nil }
-            } label: {
-                // A wide, tall mark: a size down it sits level with AirPlay and the options beside it.
-                // A text bubble, filled while comments show: the state at a glance. Here no subtitles bubble sits beside it.
-                Image(systemName: showsDanmaku ? "text.bubble.fill" : "text.bubble").font(.playerGlyph).frame(width: 24, height: 24)
-            }
-            .chromeButton()
-            .accessibilityLabel(L10n.text("Danmaku"))
-            .accessibilityIdentifier("player.danmakuMenu")
-            .simultaneousGesture(TapGesture().onEnded { freezeMenus() })
+                .accessibilityLabel(L10n.text("Danmaku"))
+                .accessibilityIdentifier("player.danmakuMenu")
+                .simultaneousGesture(TapGesture().onEnded { freezeMenus() })
+            }) }
+            if showsSubtitlesButton { subtitlesButton }
             // Turns the picture even with Portrait Orientation Lock on, the way the system's own rotation can't.
             // Only on a phone-sized screen: iPhone Duo's inner display (regular both ways) ignores orientations.
-            if !inline, PlayerOrientation.available, horizontalSizeClass == .compact || verticalSizeClass == .compact {
+            if !inline, showsRotateButton, PlayerOrientation.available, horizontalSizeClass == .compact || verticalSizeClass == .compact { AnyView(Group {
                 let landscape = verticalSizeClass == .compact
                 Button {
                     decidedCacheOrientation = true
@@ -939,99 +1387,42 @@ struct MobilePlayerView: View {
                 .chromeButton()
                 .accessibilityLabel(L10n.text(landscape ? "Rotate to Portrait" : "Rotate to Landscape"))
                 .accessibilityIdentifier("player.rotate")
-            }
-        }
+            }) }
+            // A live room's qualities are stream addresses fetched on the spot (#679), and a stalled one asks for
+            // them often — a menu dug out of the options each time wears thin (#3269). One button beside the rest,
+            // the way a TV player already has one (`PlayerView`). A video's qualities stay in the options menu,
+            // where they change once and stay.
+            if session.isLive, menuFreeze?.qualities ?? (session.qualities.count > 1) { AnyView(Group {
+                Menu {
+                    QualityPicker(session: session)
+                } label: {
+                    Image(systemName: "sparkles.tv").font(.playerGlyph).frame(width: 24, height: 24)
+                }
+                .chromeButton()
+                .accessibilityLabel(L10n.text("Quality"))
+                .accessibilityIdentifier("player.qualityMenu")
+                .simultaneousGesture(TapGesture().onEnded { freezeMenus() })
+            }) }
+        })
     }
 
-    /// Whether the options have the smoothing and upscaling switches (iPhone and iPad on OS 26).
-    private var pictureSwitches: Bool { VideoEnhancement.canUpscale || VideoEnhancement.canSmooth }
+    /// Whether the options have the smoothing, upscaling or SDR to HDR switches (iPhone and iPad on OS 26).
+    private var pictureSwitches: Bool { VideoEnhancement.offered }
 
     /// The picture, sound and subtitle settings in one menu: what AVKit's ⋯ menu held, and the stream's quality.
+    /// Its switches leave the menu open, so several can be changed in one go (#2913); a tap outside closes it.
     private var optionsMenu: some View {
         Menu {
             Group {
-            // What the catalog's own ⋯ menu held, one button fewer (on a watch page the page has them).
-            if !inline { Section { CatalogPlaybackItems(channel: channel, session: session) } }
-            if menuFreeze?.qualities ?? (session.qualities.count > 1) { Menu(L10n.text("Quality")) { QualityPicker(session: session) } }
-            if pictureSwitches {
-                Section(L10n.text("Picture")) {
-                    if VideoEnhancement.canSmooth { Toggle(L10n.text("Smooth Motion (60 fps)"), isOn: $smoothsVideo) }
-                    if VideoEnhancement.canUpscale { Toggle(L10n.text("Sharper Picture"), isOn: $upscalesVideo) }
-                }
-            }
-            // A file whose sound tracks AVFoundation offers no complete choice between (#428, #1694), else the
-            // item's audible media selection group.
-            if menuFreeze?.audioChoices ?? (session.audioChoices.count > 1) {
-                Menu(L10n.text("Audio")) {
-                    Picker(L10n.text("Audio"), selection: Binding(get: { session.audioChoice }, set: { if let id = $0 { session.chooseAudio(id) } })) {
-                        ForEach(session.audioChoices) { Text($0.name).tag(Optional($0.id)) }
-                    }
-                    .pickerStyle(.inline)
-                }
-            } else if menuFreeze?.trackAudio ?? ((tracks.audio?.options.count ?? 0) > 1), let audio = tracks.audio {
-                Menu(L10n.text("Audio")) {
-                    Picker(L10n.text("Audio"), selection: Binding(get: { tracks.selected(in: audio) }, set: { if let option = $0 { session.chooseAudioTrack(option, in: audio.group) } })) {
-                        ForEach(audio.options, id: \.self) { Text(audio.name($0)).tag(Optional($0)) }
-                    }
-                    .pickerStyle(.inline)
-                }
-            }
-            // The item's own subtitles, then subtitle files beside the video or added now (#576). A drive's transcoded
-            // copy has none of the file's: the menu says why (#1343).
-            Menu(L10n.text("Subtitles")) {
-                EmbeddedSubtitlePicker(session: session)
-                ExternalSubtitleMenu(subtitles: session.externalSubtitles, addFile: { importsSubtitleFile = true }, addAddress: { asksSubtitleAddress = true },
-                                     searchOnline: { searchesSubtitles = true })
-                if session.playsDriveCopy { Text(L10n.text(ExternalSubtitles.driveCopyNote)) }
-            }
-            if menuFreeze?.subtitleDelay ?? (session.externalSubtitles.selected == nil && !(tracks.legible?.options.isEmpty ?? true)) {
-                // A subtitle file that runs ahead of its picture (#599): each step holds it back half a second.
-                Menu(L10n.text("Subtitle Delay")) {
-                    Text(SubtitleDelay.title(session.subtitles.delay))
-                    Button(String(format: "%+.1f s", -SubtitleDelay.step)) {
-                        SubtitleDelay.save(session.subtitles.delay - SubtitleDelay.step)
-                    }
-                    .disabled(session.subtitles.delay <= SubtitleDelay.range.lowerBound)
-                    Button(String(format: "%+.1f s", SubtitleDelay.step)) {
-                        SubtitleDelay.save(session.subtitles.delay + SubtitleDelay.step)
-                    }
-                    .disabled(session.subtitles.delay >= SubtitleDelay.range.upperBound)
-                    if session.subtitles.delay != 0 {
-                        Button(L10n.text("Reset")) { SubtitleDelay.save(0) }
-                    }
-                }
-            }
-            // With a seek bar the speed has its own button beside it (`speedButton`).
-            if menuFreeze?.speed ?? (!session.isLive && !session.hasTimeline) {
-                Menu(L10n.text("Playback Speed")) { speedPicker }
-            }
-            // A series' intro and outro (#1488), here with the player's other settings, on the video page too.
-            if menuFreeze?.skips ?? (session.canSkip && !session.isLive) {
-                SkipTimesMenuButton(session: session) { showsSkip = true }
-                Toggle(L10n.text("Look Up Intro and Outro Times Online"), isOn: Binding(get: { session.looksUpSkipsOnline }, set: { session.looksUpSkipsOnline = $0 }))
-            }
-            SleepTimerMenu(item: .episode, offersEnd: !session.isLive)
-            Picker(selection: $videoFill) {
-                ForEach(VideoFill.allCases, id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
-            } label: { Label(L10n.text("Picture Size"), systemImage: "aspectratio") }
-            .pickerStyle(.menu)
-            .accessibilityIdentifier("player.videoFill")
-            // The frame on screen, to Photos at the video's own size (#1342, #1332).
-            Button { frames.save(session.player, title: channel.name) } label: { Label(L10n.text("Save Frame"), systemImage: "camera") }
-                .disabled(!session.showsPicture || frames.busy || playingOn != nil)
-                .accessibilityIdentifier("player.saveFrame")
-            Toggle(L10n.text("Show Video Info"), isOn: $showsPlaybackInfo)
-            if !inline {
-                Toggle(L10n.text("Show Video Tags"), isOn: $showsTags)
-                Toggle(L10n.text("Show Time and Battery"), isOn: $showsStatus)
-                if showsStatus { Toggle(L10n.text("Battery Percentage"), isOn: $batteryPercentage) }
-            }
+                menuPartA
+                menuPartB
+                menuPartC
             }
             .onAppear { freezeMenus() }
             .onDisappear { menuFreeze = nil }
         } label: {
             Image(systemName: "gearshape").font(.playerGlyph).frame(width: 24, height: 24)
-                .symbolVariant(pictureSwitches && (upscalesVideo || smoothsVideo) ? .fill : .none)
+                .symbolVariant(pictureSwitches && (upscalesVideo || smoothsVideo || convertsToHDR) ? .fill : .none)
         }
         .chromeButton()
         .accessibilityLabel(L10n.text("Settings"))
@@ -1039,14 +1430,178 @@ struct MobilePlayerView: View {
         .simultaneousGesture(TapGesture().onEnded { freezeMenus() })
     }
 
-    private static let speeds: [Float] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4]
+    // The options menu is built in three boxed parts: one body held every row's temporaries at once, and in a Debug
+    // build that frame alone overflowed the phone's 1 MB main-thread stack when Live TV's player opened.
+    private var menuPartA: AnyView {
+        AnyView(Group {
+            // What the catalog's own ⋯ menu held, one button fewer (on a watch page the page has them).
+            // Change Source on a watch page too (#3981): it plays the other source in this player, which the page's own
+            // Change Source (Search's results) did not.
+            if !inline { Section { CatalogPlaybackItems(channel: channel, session: session); PlayerChangeSourceButton(channel: channel) { showsSources = true } } }
+            else { Section { PlayerChangeSourceButton(channel: channel) { showsSources = true } } }
+            // The source's qualities too (原画, 代理…, #2371): the one playing under the title, so it is seen at a glance.
+            if menuFreeze?.qualities ?? PlayerQualityItems.offered(channel, session) {
+                Menu {
+                    PlayerQualityItems(channel: channel, session: session)
+                } label: {
+                    Label {
+                        Text(L10n.text("Quality"))
+                        if let quality = channel.quality { Text(quality) }
+                    } icon: { Image(systemName: "sparkles.tv") }
+                }
+                .accessibilityIdentifier("player.qualityOptions")
+            }
+            if pictureSwitches {
+                Section(L10n.text("Picture")) {
+                    if VideoEnhancement.canSmooth { Toggle(isOn: $smoothsVideo) { Label(L10n.text("Smooth Motion (60 fps)"), systemImage: "film.stack") } }
+                    if VideoEnhancement.canUpscale { PlayerUpscalerMenu() }
+                    if VideoEnhancement.canConvertHDR { PlayerHDRMenu() }
+                }
+                .menuActionDismissBehavior(.disabled)
+            }
+        })
+    }
+
+    private var menuPartB: AnyView {
+        AnyView(Group {
+            // A file whose sound tracks AVFoundation offers no complete choice between (#428, #1694), else the
+            // item's audible media selection group.
+            if let mpv = session.mpv, menuFreeze?.trackAudio ?? hasTrackAudio {
+                Menu { MPVAudioPicker(session: session, playback: mpv) } label: { Label(L10n.text("Audio"), systemImage: "speaker.wave.2") }
+            } else if menuFreeze?.audioChoices ?? (session.audioChoices.count > 1) {
+                Menu {
+                    Picker(L10n.text("Audio"), selection: Binding(get: { session.audioChoice }, set: { if let id = $0 { session.chooseAudio(id) } })) {
+                        ForEach(session.audioChoices) { Text($0.label).tag(Optional($0.id)) }
+                    }
+                    .pickerStyle(.inline)
+                } label: { Label(L10n.text("Audio"), systemImage: "speaker.wave.2") }
+            } else if menuFreeze?.trackAudio ?? ((tracks.audio?.options.count ?? 0) > 1), let audio = tracks.audio {
+                Menu {
+                    Picker(L10n.text("Audio"), selection: Binding(get: { tracks.selected(in: audio) }, set: { if let option = $0 { session.chooseAudioTrack(option, in: audio.group) } })) {
+                        ForEach(audio.options, id: \.self) { Text(audio.name($0)).tag(Optional($0)) }
+                    }
+                    .pickerStyle(.inline)
+                } label: { Label(L10n.text("Audio"), systemImage: "speaker.wave.2") }
+            }
+            // While their own button is off (#3650), the subtitles are here as before.
+            if !showsSubtitlesButton {
+                Menu { subtitleItems } label: { Label(L10n.text("Subtitles"), systemImage: "captions.bubble") }
+                if subtitleDelayOffered { PlayerSubtitleDelayMenu(session: session) }
+            }
+            // With a seek bar the speed has its own button beside it (`speedButton`).
+            if !session.isLive { PlayerEngineMenu(session: session) }
+            if menuFreeze?.speed ?? (!session.isLive && !session.hasTimeline) {
+                Menu { speedPicker } label: { Label(L10n.text("Playback Speed"), systemImage: "speedometer") }
+            }
+            // A series' intro and outro (#1488), here with the player's other settings, on the video page too.
+            if menuFreeze?.skips ?? (session.canSkip && !session.isLive) {
+                SkipTimesMenuButton(session: session) { showsSkip = true }
+                Toggle(isOn: Binding(get: { session.looksUpSkipsOnline }, set: { session.looksUpSkipsOnline = $0 })) {
+                    Label(L10n.text("Look Up Intro and Outro Times Online"), systemImage: "globe")
+                }
+                    .menuActionDismissBehavior(.disabled)
+            }
+        })
+    }
+
+    private var menuPartC: AnyView {
+        AnyView(Group {
+            SleepTimerMenu(item: .episode, offersEnd: !session.isLive)
+            Menu {
+                ForEach(VideoFill.allCases, id: \.self) { size in
+                    Button { videoFill = size } label: {
+                        Label(size.title, systemImage: videoFill == size ? "checkmark" : size.symbol)
+                    }
+                }
+            } label: { Label(L10n.text("Picture Size"), systemImage: "arrow.up.left.and.arrow.down.right") }
+            .accessibilityIdentifier("player.videoFill")
+            Menu {
+                pictureAspectPicker
+            } label: { Label(L10n.text("Picture Aspect Ratio"), systemImage: "aspectratio") }
+            .accessibilityIdentifier("player.pictureAspect")
+            // The frame on screen, to Photos at the video's own size (#1342, #1332).
+            Button { frames.save(session.player, title: channel.name) } label: { Label(L10n.text("Save Frame"), systemImage: "camera") }
+                .disabled(!session.showsPicture || frames.busy || playingOn != nil)
+                .accessibilityIdentifier("player.saveFrame")
+            Group {
+                Toggle(isOn: $showsPlaybackInfo) { Label(L10n.text("Show Video Info"), systemImage: "info.circle") }
+                if !inline {
+                    Toggle(isOn: $showsTags) { Label(L10n.text("Show Video Tags"), systemImage: "tag") }
+                    Toggle(isOn: $showsStatus) { Label(L10n.text("Show Time and Battery"), systemImage: "battery.75percent") }
+                    if showsStatus { Toggle(isOn: $batteryPercentage) { Label(L10n.text("Battery Percentage"), systemImage: "percent") } }
+                    if showsStatus { Toggle(isOn: $alwaysShowsStatus) { Label(L10n.text("Always Show"), systemImage: "pin") } }
+                    if showsStatus && alwaysShowsStatus { Toggle(isOn: $transparentStatus) { Label(L10n.text("Transparent Background"), systemImage: "circle.dashed") } }
+                }
+            }
+            .menuActionDismissBehavior(.disabled)
+        })
+    }
+
+    private var pictureAspectPicker: some View {
+        Picker(L10n.text("Picture Aspect Ratio"), selection: $pictureAspect) {
+            ForEach(PictureAspect.allCases, id: \.self) { aspect in
+                Text(aspect.title).tag(aspect)
+            }
+        }
+        .pickerStyle(.inline)
+    }
+
+    /// The item's own subtitles, then subtitle files beside the video or added now (#576), a second line, and the
+    /// subtitle settings: in their own menu beside Danmaku (#3650), else in the options.
+    private var subtitleItems: some View {
+        PlayerSubtitleItems(session: session, slot: $subtitleSlot, importsFile: $importsSubtitleFile,
+                            asksAddress: $asksSubtitleAddress, searches: $searchesSubtitles, showsSettings: $showsSubtitleSettings)
+    }
+
+    /// The delay applies to the item's own subtitles; a file's has its own (#599).
+    private var subtitleDelayOffered: Bool {
+        menuFreeze?.subtitleDelay ?? (session.externalSubtitles.selected == nil && hasOwnSubtitles)
+    }
+
+    /// The file has subtitles of its own: AVPlayer's legible options, or mpv's tracks.
+    private var hasOwnSubtitles: Bool {
+        if let mpv = session.mpv { return !mpv.subtitleTracks.isEmpty }
+        return !(tracks.legible?.options.isEmpty ?? true)
+    }
+
+    /// More than one audio track to choose between: AVPlayer's audible options, or mpv's tracks.
+    private var hasTrackAudio: Bool {
+        if let mpv = session.mpv { return mpv.audioTracks.count > 1 }
+        return (tracks.audio?.options.count ?? 0) > 1
+    }
+
+    /// Subtitles at the same level as Danmaku (#3650): one tap from the controls instead of two through the options.
+    /// Filled while subtitles show, as the danmaku bubble is while comments do.
+    private var subtitlesButton: some View {
+        let showing = session.externalSubtitles.selected != nil || session.mpv.map { $0.selectedSubtitle != nil }
+            ?? (tracks.legible.flatMap { tracks.selected(in: $0) } != nil)
+        return Menu {
+            Group {
+                subtitleItems
+                if subtitleDelayOffered { PlayerSubtitleDelayMenu(session: session) }
+            }
+            .onAppear { freezeMenus() }
+            .onDisappear { menuFreeze = nil }
+        } label: {
+            Image(systemName: showing ? "captions.bubble.fill" : "captions.bubble").font(.playerGlyph).frame(width: 24, height: 24)
+        }
+        .chromeButton()
+        .accessibilityLabel(L10n.text("Subtitles"))
+        .accessibilityIdentifier("player.subtitlesMenu")
+        .simultaneousGesture(TapGesture().onEnded { freezeMenus() })
+    }
+
     private static func speedLabel(_ speed: Float) -> String {
         Double(speed).formatted(.number.precision(.fractionLength(0...2))) + "×"
     }
     /// The speeds, under a line saying so when the video can't play as fast as some of them (`PlaybackSession.speedLimit`).
     @ViewBuilder private var speedPicker: some View {
-        let picker = Picker(L10n.text("Playback Speed"), selection: Binding(get: { speed }, set: { speed = $0; session.setSpeed($0) })) {
-            ForEach(Self.speeds, id: \.self) { Text(Self.speedLabel($0)).tag($0) }
+        // The speed playing first, then the rest in order: a menu opens at its top, and with fine control on the
+        // speed in use sat a dozen rows down, where it took a swipe to find (#5174).
+        let speeds = PlaybackSpeed.menuSpeeds()
+        let offered = speeds.contains(speed) ? [speed] + speeds.filter { $0 != speed } : speeds
+        let picker = Picker(L10n.text("Playback Speed"), selection: Binding(get: { speed }, set: { session.setSpeed($0) })) {
+            ForEach(offered, id: \.self) { Text(Self.speedLabel($0)).tag($0) }
         }
         .pickerStyle(.inline)
         // A line of its own: iOS leaves out the titles of a menu's sections.
@@ -1057,13 +1612,14 @@ struct MobilePlayerView: View {
     // MARK: Middle and bottom
 
     /// The middle row: play/pause, with skip buttons beside it — unless two taps on a side already skip (#2061),
-    /// in which case the buttons would only duplicate the gesture.
+    /// in which case the buttons would only duplicate the gesture. Inline, at the top of a watch page, the skip
+    /// buttons were left out entirely (#3207): smaller ones, as the play button already shrinks there.
     private var centerRow: some View {
         HStack(spacing: 20) {
-            if seekable && !inline && !tapsSkip {
+            if seekable && !tapsSkip {
                 let step = SkipInterval.seconds(skipInterval)
                 Button { session.skip(-step); sought() } label: { Image(systemName: SkipInterval.symbol(forward: false, seconds: step)) }
-                    .buttonStyle(PlayerCircleStyle(size: 52))
+                    .buttonStyle(PlayerCircleStyle(size: inline ? 40 : 52))
                     .accessibilityLabel(L10n.text("Back %@ seconds", String(Int(step))))
             }
             Button { session.togglePlayback() } label: {
@@ -1073,10 +1629,10 @@ struct MobilePlayerView: View {
                 .buttonStyle(PlayerCircleStyle(size: inline ? 50 : 68))
                 .accessibilityLabel(L10n.text(session.paused ? "Play" : "Pause"))
                 .accessibilityIdentifier("player.playPause")
-            if seekable && !inline && !tapsSkip {
+            if seekable && !tapsSkip {
                 let step = SkipInterval.seconds(skipInterval)
                 Button { session.skip(step); sought() } label: { Image(systemName: SkipInterval.symbol(forward: true, seconds: step)) }
-                    .buttonStyle(PlayerCircleStyle(size: 52))
+                    .buttonStyle(PlayerCircleStyle(size: inline ? 40 : 52))
                     .accessibilityLabel(L10n.text("Forward %@ seconds", String(Int(step))))
             }
         }
@@ -1095,13 +1651,22 @@ struct MobilePlayerView: View {
         // On a watch page the episodes are on the page itself.
         let episodes = !inline && PlayerEpisodesSheet.offered(for: channel, in: store)
         let channels = !inline && PlayerChannelsSheet.offered(for: channel, session: session, in: store)
-        let speeds = session.hasTimeline && !session.isLive
-        let grouped = speeds || previous != nil || next != nil || episodes || channels
+        let guide = !inline && PlayerGuideSheet.offered(for: channel, in: store)
+        let backToLive = !inline && PlayerBackToLiveButton<EmptyView>.offered(for: channel, in: store)
+        // The speed keeps its place while the next episode loads, too: without it the capsule shrank for
+        // the load and grew back when the timeline arrived (#5364). A replay never offers it.
+        let speeds = !session.isLive && (session.hasTimeline || (session.loading && session.replayProgressDuration == nil))
+        let grouped = speeds || previous != nil || next != nil || episodes || channels || guide || backToLive
+        // A replay upright has the time, Speed and Back to Live in the row as well: the list buttons keep only their
+        // symbols there, or the group ran over the time (#4170). Not waiting for the timeline: the row drawn before it
+        // arrived faded out with its labels over the seek bar.
+        let tight = upright && backToLive
         if grouped || toggleFullScreen != nil {
             HStack(spacing: 12) {
                 if grouped {
                     // One glass capsule, as the top row's buttons (`chromeGroup`).
                     HStack(spacing: 0) {
+                        // No play/pause here: the centre row has it, and a second one read as a duplicate.
                         if let previous {
                             Button { previous.go() } label: { Image(systemName: "backward.end.fill") }
                                 .buttonStyle(PlayerCircleStyle(size: 36))
@@ -1125,7 +1690,31 @@ struct MobilePlayerView: View {
                             PlayerChannelsButton(channel: channel, session: session, isPresented: $showsChannels) {
                                 HStack(spacing: 6) {
                                     Image(systemName: PlayerChannelsSheet.symbol)
-                                    Text(L10n.text("Channel List"))
+                                    if !tight { Text(L10n.text("Channel List")) }
+                                }
+                                .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                                .padding(.horizontal, 12).frame(height: 36)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if guide {
+                            PlayerGuideButton(channel: channel, isPresented: $showsGuide) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: PlayerGuideSheet.symbol)
+                                    if !tight { Text(L10n.text("Program Guide")) }
+                                }
+                                .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                                .padding(.horizontal, 12).frame(height: 36)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if backToLive {
+                            PlayerBackToLiveButton(channel: channel) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "dot.radiowaves.left.and.right")
+                                    Text(L10n.text("Back to Live"))
                                 }
                                 .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                                 .padding(.horizontal, 12).frame(height: 36)
@@ -1158,14 +1747,16 @@ struct MobilePlayerView: View {
         }
     }
 
-    /// The speed, by the seek bar: a tap lists them all, from a quarter to four times.
+    /// The speed, by the seek bar: a tap lists them all, from a quarter to four times. At normal speed it says "Speed"
+    /// (倍速), as video apps label it: a bare "1×" didn't read as a button, so 1.25× seemed missing (#3939).
     private var speedButton: some View {
-        let playing = PlaybackSpeed.playable(speed, limit: session.speedLimit)
+        // A kept boost is the speed playing, so the button says that (#4622).
+        let playing = session.boost ?? PlaybackSpeed.playable(speed, limit: session.speedLimit)
         return Menu { speedPicker } label: {
             HStack(spacing: 4) {
-                Text(Self.speedLabel(playing))
+                Text(playing == 1 && speed == 1 ? L10n.text("Speed") : Self.speedLabel(playing))
                 // Slower than chosen: the video can't play that fast (`PlaybackSession.speedLimit`).
-                if playing < speed { Text(Self.speedLabel(speed)).strikethrough().opacity(0.55) }
+                if session.boost == nil, playing < speed { Text(Self.speedLabel(speed)).strikethrough().opacity(0.55) }
             }
             .font(.system(size: 14, weight: .semibold)).monospacedDigit().foregroundStyle(.white)
             .lineLimit(1).fixedSize()
@@ -1190,14 +1781,24 @@ struct MobilePlayerView: View {
         } else if session.hasTimeline {
             // Dragging holds the controls up itself (`hold`); a tap gesture here would compete with the scrubber's drag.
             SeekBar(clock: clock, moving: chromeVisible && !session.paused, hold: { if $0 { cancelPendingTap() }; scrubbingBar = $0; hold($0) }, sought: sought,
-                    marks: session.chapters.map(\.start)) { stepButtons }
+                    marks: session.chapters.map(\.start), skipMarks: skipMarks, sliding: swipeOnBar,
+                    slideStart: swipeOnBar ? swipeStart : nil,
+                    previewLength: inline ? SlideScrubBar.compactPreview : 160) { stepButtons }
                 // Gone mid-drag (the next episode began): what made way for the frame comes back.
                 .onDisappear { scrubbingBar = false }
+        } else if let duration = session.replayProgressDuration {
+            HStack(alignment: .bottom) {
+                ReplayProgressBar(session: session, duration: duration, hold: hold)
+                stepButtons
+            }
         } else {
-            HStack {
+            // Loading with no timeline yet (#2678): the buttons sit where the seek bar's time row will put
+            // them, at its height, so they neither drop nor jump when the bar arrives (#5364).
+            HStack(alignment: .top) {
                 Spacer(minLength: 0)
                 stepButtons
             }
+            .frame(height: SeekBar<EmptyView>.height, alignment: .top)
         }
     }
 
@@ -1216,6 +1817,87 @@ struct MobilePlayerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
         .playerBleed(!inline)
+    }
+}
+
+/// The comments over the picture. Only this view reads them, so a live room's chat redraws it alone, not the player with
+/// its open menus (#4501, #5041, #5010).
+private struct PlayerDanmakuLayer: View {
+    let session: PlaybackSession
+
+    var body: some View {
+        let comments = session.danmaku
+        if !comments.isEmpty {
+            DanmakuOverlay(player: session.player, comments: comments, opacity: session.danmakuOpacity, revision: session.danmakuRevision)
+        }
+    }
+}
+
+/// Danmaku List, off while there are no comments: whether there are any is read here rather than in the player's body,
+/// and not at all while the menu is open, when the value frozen as it opened stands (`PlayerMenuFreeze`).
+private struct PlayerDanmakuListButton: View {
+    let session: PlaybackSession
+    let frozenEmpty: Bool?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) { Label(L10n.text("Danmaku List"), systemImage: "list.bullet.rectangle") }
+            .disabled(frozenEmpty ?? session.danmaku.isEmpty)
+    }
+}
+
+/// The player's subtitle choices: the item's own, files beside the video or added now (#576), a second line, and the
+/// subtitle settings. A drive's transcoded copy has none of the file's: the menu says why (#1343).
+private struct PlayerSubtitleItems: View {
+    let session: PlaybackSession
+    @Binding var slot: ExternalSubtitles.Slot
+    @Binding var importsFile: Bool
+    @Binding var asksAddress: Bool
+    @Binding var searches: Bool
+    @Binding var showsSettings: Bool
+
+    var body: some View {
+        EmbeddedSubtitlePicker(session: session)
+        ExternalSubtitleMenu(subtitles: session.externalSubtitles, addFile: { slot = .primary; importsFile = true },
+                             addAddress: { slot = .primary; asksAddress = true },
+                             searchOnline: { slot = .primary; searches = true })
+        Menu(L10n.text("Secondary Subtitles")) {
+            SecondarySubtitlePicker(session: session)
+            ExternalSubtitleMenu(subtitles: session.externalSubtitles, slot: .secondary, hasEmbeddedSelection: session.secondarySubtitleTrack != nil,
+                                 addFile: { slot = .secondary; importsFile = true },
+                                 addAddress: { slot = .secondary; asksAddress = true },
+                                 searchOnline: { slot = .secondary; searches = true })
+        }
+        Divider()
+        Button(L10n.text("Subtitle Settings")) { showsSettings = true }
+            .accessibilityIdentifier("player.subtitleSettings")
+        if session.playsDriveCopy { Text(L10n.text(ExternalSubtitles.driveCopyNote)) }
+    }
+}
+
+/// A subtitle track that runs ahead of its picture (#599): each step holds it back half a second.
+/// Stepping usually takes several taps, so the menu stays open (#6243), as the options switches do.
+private struct PlayerSubtitleDelayMenu: View {
+    let session: PlaybackSession
+
+    var body: some View {
+        Menu {
+            Text(SubtitleDelay.title(session.subtitles.delay))
+            Button(String(format: "%+.1f s", -SubtitleDelay.step)) {
+                SubtitleDelay.save(session.subtitles.delay - SubtitleDelay.step)
+            }
+            .disabled(session.subtitles.delay <= SubtitleDelay.range.lowerBound)
+            .menuActionDismissBehavior(.disabled)
+            Button(String(format: "%+.1f s", SubtitleDelay.step)) {
+                SubtitleDelay.save(session.subtitles.delay + SubtitleDelay.step)
+            }
+            .disabled(session.subtitles.delay >= SubtitleDelay.range.upperBound)
+            .menuActionDismissBehavior(.disabled)
+            if session.subtitles.delay != 0 {
+                Button(L10n.text("Reset")) { SubtitleDelay.save(0) }
+                    .menuActionDismissBehavior(.disabled)
+            }
+        } label: { Label(L10n.text("Subtitle Delay"), systemImage: "clock.arrow.2.circlepath") }
     }
 }
 
@@ -1246,21 +1928,34 @@ struct WatchCoverBackdrop: View {
                     .accessibilityHidden(true)
                     .transition(.opacity)
             }
-            if loading { WaitSpinner(status: status) }
+            if loading {
+                if LoadingStyle.isClassic {
+                    WaitSpinner(status: status)
+                } else {
+                    // The chosen pattern's dots across the player while it waits, as in full screen.
+                    BreathingField(pattern: .current)
+                    WaitSpinner(status: status, mark: false)
+                }
+            }
         }
         .animation(.easeOut(duration: 0.3), value: clear)
         .clipped()
     }
 }
 
-/// A spinner first; once the wait has run `PlaybackWait.detailsAfter`, its line and small print along the bottom,
-/// so the spinner stays where it was.
+/// The breathing dots first (`BreathingDots`, in place of a spinner); once the wait has run `PlaybackWait.detailsAfter`,
+/// its line and small print along the bottom, so the dots stay where they were.
 struct WaitSpinner: View {
     var status: (@MainActor (TimeInterval) -> PlaybackWait)?
+    /// Off where the player's own dots already fill the picture.
+    var mark = true
     @State private var started = Date()
     var body: some View {
         ZStack {
-            ProgressView().appControlSize(.large).tint(.white)
+            if mark {
+                if LoadingStyle.isClassic { ProgressView().appControlSize(.large).tint(.white) }
+                else { BreathingDots(size: 40, color: .white) }
+            }
             if let status {
                 TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
                     let elapsed = max(0, timeline.date.timeIntervalSince(started))
@@ -1343,6 +2038,12 @@ extension View {
     func playerBleed(_ bleeds: Bool, edges: Edge.Set = .all) -> some View {
         ignoresSafeArea(edges: bleeds ? edges : [])
     }
+
+    /// The picture pinched larger and moved (#4378), kept inside the player's frame (a watch page's, too). Always
+    /// applied, at 1 when not zoomed, so the picture's layer is never built anew (#652).
+    func pictureZoom(_ zoom: PictureZoom?) -> some View {
+        scaleEffect(zoom?.scale ?? 1).offset(zoom?.offset ?? .zero).clipped()
+    }
 }
 
 #endif
@@ -1357,6 +2058,8 @@ extension View {
 struct SeekBar<Accessory: View>: View {
     /// The height of the time's row, which the accessory shares: the episode buttons are 36 points round.
     static var timeRow: CGFloat { 36 }
+    /// The whole bar: the time's row, the gap under it, and the bar's own row.
+    static var height: CGFloat { timeRow + 6 + 32 }
     let clock: PlayerClock
     /// Playing with the controls showing: the bar follows the player every frame.
     let moving: Bool
@@ -1364,6 +2067,15 @@ struct SeekBar<Accessory: View>: View {
     let sought: () -> Void
     /// Where the chapters start, in seconds: the handle ticks as it crosses one (#1600).
     var marks: [Double] = []
+    /// Where the intro ends and the outro starts while skipping is on (#4420): a small dot on the bar at each.
+    var skipMarks: [Double] = []
+    /// A slide across the picture is scrubbing (#4272): the bar shows it as if held, with the frame above the handle.
+    var sliding = false
+    /// Where that slide began (#5527): the capsule says how far it has moved, as the slim bar with the
+    /// controls hidden does. Nil for a drag on the bar itself.
+    var slideStart: Double? = nil
+    /// The longer side of the frame above the handle: smaller in a watch page's player (#4272, #4280).
+    var previewLength: CGFloat = 160
     /// At the right of the time: the episode buttons.
     @ViewBuilder let accessory: () -> Accessory
     /// Where a drag began: the position then and the finger's start. The handle moves by as much as the finger does
@@ -1384,9 +2096,9 @@ struct SeekBar<Accessory: View>: View {
         // Outside the bar, which is one accessibility element. Gone while scrubbing, when the time grows with the
         // scrubbing speed's label and the finger is there to scrub.
         .overlay(alignment: .topTrailing) {
-            if drag == nil { accessory().frame(height: Self.timeRow).transition(.opacity) }
+            if drag == nil && !sliding { accessory().frame(height: Self.timeRow).transition(.opacity) }
         }
-        .animation(.easeOut(duration: 0.15), value: drag == nil)
+        .animation(.easeOut(duration: 0.15), value: drag == nil && !sliding)
         .sensoryFeedback(.selection, trigger: fineness)
         // The handle taken hold of, then a tick at each chapter and at either end (#1600): nothing while it only slides.
         .sensoryFeedback(trigger: drag != nil) { _, held in held ? .impact(flexibility: .soft, intensity: 0.6) : nil }
@@ -1402,20 +2114,36 @@ struct SeekBar<Accessory: View>: View {
     }
 
     private func bar(_ position: Double) -> some View {
+        // The handle's place comes from the width layout actually gives the bar, not the width remembered
+        // from the last geometry change: paused, the TimelineView above doesn't redraw across a rotation,
+        // and the remembered width stayed the portrait one on a landscape bar — the fill stopped halfway
+        // at 87% played, the times right, until rotating again forced a redraw (#6350). The remembered
+        // width still serves the drag maths and the frame interval.
+        GeometryReader { proxy in
+            content(position, width: proxy.size.width)
+        }
+        .frame(height: Self.height)
+    }
+
+    private func content(_ position: Double, width: CGFloat) -> some View {
         let duration = clock.duration
         let value = min(max(0, position), duration)
         let x = duration > 0 ? width * value / duration : 0
         // How far the video has loaded past the position (#900): a lighter part of the bar ahead of the played one.
         let loaded = duration > 0 ? width * min(max(clock.buffered, value), duration) / duration : 0
-        let held = drag != nil
+        let held = drag != nil || sliding
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(Self.format(value) + " / " + Self.format(duration))
+                if sliding, let slideStart {
+                    let moved = value - slideStart
+                    Text((moved < 0 ? "\u{2212}" : "+") + Self.format(abs(moved))).foregroundStyle(.white.opacity(0.75))
+                }
                 if let speed = Self.fineLabel(fineness) { Text(speed).foregroundStyle(.white.opacity(0.75)) }
             }
             .font(.footnote.monospacedDigit().weight(.medium))
             .padding(.horizontal, 10).padding(.vertical, 5)
-            .glassSurface(.regular, in: Capsule())
+            .playerSurface(.regular, in: Capsule())
             .frame(height: Self.timeRow)
             .accessibilityHidden(true)
             ZStack(alignment: .leading) {
@@ -1425,6 +2153,7 @@ struct SeekBar<Accessory: View>: View {
                 Capsule().fill(.white.opacity(0.25)).frame(height: held ? 6 : 4)
                     .overlay(alignment: .leading) { Capsule().fill(.white.opacity(0.5)).frame(width: max(0, loaded)) }
                     .overlay(alignment: .leading) { Capsule().fill(.white).frame(width: max(0, x)) }
+                ProgressBarMark.marks(skipMarks, duration: duration, width: width)
                 Circle().fill(.white)
                     .frame(width: held ? 24 : 14, height: held ? 24 : 14)
                     .shadow(color: .black.opacity(0.35), radius: 3)
@@ -1432,7 +2161,7 @@ struct SeekBar<Accessory: View>: View {
             }
             .frame(maxWidth: .infinity, minHeight: 32)
             .contentShape(Rectangle())
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { self.width = $0 }
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { changed($0, value: value, duration: duration) }
                 .onEnded { ended($0) })
@@ -1443,7 +2172,7 @@ struct SeekBar<Accessory: View>: View {
             if held, let preview = clock.preview {
                 // Sized here rather than by the overlay, which offered the bar's own height: the frame then sat on
                 // the bar and its handle, not above them. An upright video's frame is as tall as a wide one's is wide.
-                let size = Self.previewSize(width: preview.width, height: preview.height)
+                let size = Self.previewSize(width: preview.width, height: preview.height, length: previewLength)
                 Image(decorative: preview, scale: 1).resizable()
                     .frame(width: size.width, height: size.height)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -1502,10 +2231,11 @@ struct SeekBar<Accessory: View>: View {
         sought()
     }
 
-    /// The preview's size in points: the frame's shape, 160 wide for a wide picture and 160 tall for an upright one.
-    static func previewSize(width: Int, height: Int) -> CGSize {
-        guard width > 0, height > 0 else { return CGSize(width: 160, height: 90) }
-        let scale = 160 / CGFloat(max(width, height))
+    /// The preview's size in points: the frame's shape, `length` wide for a wide picture and `length` tall for an
+    /// upright one.
+    static func previewSize(width: Int, height: Int, length: CGFloat = 160) -> CGSize {
+        guard width > 0, height > 0 else { return CGSize(width: length, height: (length * 9 / 16).rounded()) }
+        let scale = length / CGFloat(max(width, height))
         return CGSize(width: (CGFloat(width) * scale).rounded(), height: (CGFloat(height) * scale).rounded())
     }
 
@@ -1522,6 +2252,99 @@ struct SeekBar<Accessory: View>: View {
         let total = Int(seconds.isFinite ? max(0, seconds) : 0)
         let hours = total / 3600, minutes = total / 60 % 60, rest = total % 60
         return hours > 0 ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%d:%02d", minutes, rest)
+    }
+}
+
+/// Where the intro ends or the outro starts on a progress bar (#4420): a small dark dot in a white ring, as in the
+/// reporter's player, under the handle.
+struct ProgressBarMark: View {
+    static let size: CGFloat = 8
+
+    var body: some View {
+        Circle().fill(.black.opacity(0.55))
+            .overlay(Circle().strokeBorder(.white.opacity(0.9), lineWidth: 1.5))
+            .frame(width: Self.size, height: Self.size)
+            .allowsHitTesting(false)
+    }
+
+    /// Each of `marks` (seconds) at its place on a bar `width` points long, in a ZStack aligned to the bar's leading edge.
+    static func marks(_ marks: [Double], duration: Double, width: CGFloat) -> some View {
+        ForEach(Array(marks.enumerated()), id: \.offset) { _, mark in
+            if duration > 0, width > 0, mark > 0, mark < duration {
+                ProgressBarMark().offset(x: width * mark / duration - size / 2)
+            }
+        }
+    }
+}
+
+#endif
+
+#if os(iOS)
+
+/// A slide across the picture with the controls hidden (#4272, #4269): a slim bar along the bottom and, above its
+/// handle and kept inside the picture, the frame there (Settings › Playback › Scrub Preview Thumbnails) and the time
+/// in a small capsule, as in Bilibili and SenPlayer. Smaller in a watch page's player (#4280).
+struct SlideScrubBar: View {
+    /// The longer side of the frame in a watch page's player; the full-screen one is the seek bar's 160.
+    static let compactPreview: CGFloat = 112
+    let clock: PlayerClock
+    /// Where the slide began.
+    let start: Double
+    var marks: [Double] = []
+    /// In a watch page's player.
+    let compact: Bool
+    @State private var width: CGFloat = 0
+    @State private var bubble: CGFloat = 0
+
+    var body: some View {
+        let duration = clock.duration
+        let target = min(max(0, clock.scrubbing ?? start), duration)
+        let x = duration > 0 ? width * target / duration : 0
+        let moved = target - start
+        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
+            VStack(spacing: compact ? 4 : 6) {
+                if let preview = clock.preview {
+                    let size = SeekBar<EmptyView>.previewSize(width: preview.width, height: preview.height, length: compact ? Self.compactPreview : 160)
+                    let corner: CGFloat = compact ? 6 : 8
+                    Image(decorative: preview, scale: 1).resizable()
+                        .frame(width: size.width, height: size.height)
+                        .clipShape(RoundedRectangle(cornerRadius: corner))
+                        .overlay(RoundedRectangle(cornerRadius: corner).stroke(.white.opacity(0.8), lineWidth: 1))
+                        .shadow(color: .black.opacity(0.4), radius: 6)
+                        .transition(.opacity)
+                }
+                HStack(spacing: 6) {
+                    Text(SeekBar<EmptyView>.format(target) + " / " + SeekBar<EmptyView>.format(duration))
+                    Text((moved < 0 ? "\u{2212}" : "+") + SeekBar<EmptyView>.format(abs(moved))).foregroundStyle(.white.opacity(0.7))
+                }
+                .font((compact ? Font.caption : .footnote).monospacedDigit().weight(.semibold))
+                .padding(.horizontal, compact ? 8 : 10).padding(.vertical, compact ? 3 : 5)
+                .playerSurface(.regular, in: Capsule(), backed: true)
+            }
+            .fixedSize()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { bubble = $0 }
+            .offset(x: min(max(0, x - bubble / 2), max(0, width - bubble)))
+            // The track from the width layout gives it, as the seek bar's is (#6350): the remembered width
+            // can lag a rotation, and the fill then stops short of the handle's real place.
+            GeometryReader { proxy in
+                let laid = proxy.size.width
+                let handle = duration > 0 ? laid * target / duration : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.3)).frame(height: 3)
+                        .overlay(alignment: .leading) { Capsule().fill(.white).frame(width: max(0, handle)) }
+                    ProgressBarMark.marks(marks, duration: duration, width: laid)
+                    Circle().fill(.white).frame(width: 10, height: 10)
+                        .shadow(color: .black.opacity(0.35), radius: 3)
+                        .offset(x: handle - 5)
+                }
+                .frame(maxWidth: .infinity, minHeight: 10)
+            }
+            .frame(height: 10)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+        }
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .animation(.easeOut(duration: 0.12), value: clock.preview != nil)
     }
 }
 
@@ -1565,7 +2388,8 @@ private struct PlayerTopBar: SwiftUI.Layout {
         let back = subviews[0].sizeThatFits(.unspecified), buttons = subviews[2].sizeThatFits(.unspecified)
         /// Places a subview with its vertical centre at `middle`; the title gets `room` and truncates to it.
         func place(_ index: Int, x: CGFloat, middle: CGFloat, room: CGFloat? = nil) {
-            let size = room.map { subviews[index].sizeThatFits(ProposedViewSize(width: $0, height: nil)) } ?? subviews[index].sizeThatFits(.unspecified)
+            let size = index == 2 ? buttons
+                : room.map { subviews[index].sizeThatFits(ProposedViewSize(width: $0, height: nil)) } ?? subviews[index].sizeThatFits(.unspecified)
             subviews[index].place(at: CGPoint(x: x, y: middle - size.height / 2), proposal: ProposedViewSize(width: size.width, height: size.height))
         }
         switch arrangement(bounds.width, back: back, buttons: buttons) {
@@ -1600,12 +2424,14 @@ struct PlayerCircleStyle: ButtonStyle {
     var size: CGFloat
     @Environment(\.isEnabled) private var enabled
     @Environment(\.chromeGrouped) private var grouped
+    @Environment(\.classicPlayerControls) private var classic
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: size * 0.4, weight: .semibold)).foregroundStyle(.white)
+            // Classic (`PlayerControlsStyle`): with no circle around it, the symbol itself is the button, a size up.
+            .font(.system(size: size * (classic && !grouped && size > 40 ? 0.52 : 0.4), weight: .semibold)).foregroundStyle(.white)
             .frame(width: size, height: size)
             // In a button group (`chromeGroup`) the group's capsule is the glass.
-            .glassSurface(grouped ? .identity : .regular.interactive(), in: Circle())
+            .playerSurface(grouped ? .identity : .regular.interactive(), in: Circle())
             .contentShape(Circle())
             .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.38)
             // Gives under the finger, so a tap shows before the player answers.
@@ -1674,12 +2500,20 @@ private final class AirPlayMarkView: UIView {
     }
 }
 
+#if DEBUG
+/// `-qaPictureZoom` zooms the picture once for each size of the player (turning it puts the zoom back).
+@MainActor private enum QAZoomApplied { static var area: CGSize? }
+#endif
+
 /// The picture's own gestures, in UIKit: taps, a touch and hold followed while the finger moves, slides and a pinch.
 /// SwiftUI's long press ends where a drag would begin, and a tap beside it can fire as the held finger lifts.
 private struct PictureGestures: UIViewRepresentable {
     enum Hold { case began, moved(CGSize), ended }
-    /// Sideways seeks; up or down sets the brightness on the left half and the volume on the right.
-    enum Slide { case seek, brightness, volume }
+    /// Sideways seeks; up or down sets the brightness on the left half and the volume on the right. On a zoomed
+    /// picture, any slide moves it (#4378).
+    enum Slide { case seek, brightness, volume, move }
+    /// Two fingers: where they began (in a view `in` big), the scale since then and where they are now, the end.
+    enum Pinch { case began(at: CGPoint, in: CGSize), changed(scale: CGFloat, at: CGPoint), ended(scale: CGFloat) }
     enum Swipe { case began(Slide), moved(CGSize, in: CGSize, velocity: CGSize), ended }
     /// Where the tap landed across the picture, and the picture's width.
     let tap: (CGFloat, CGFloat) -> Void
@@ -1687,8 +2521,10 @@ private struct PictureGestures: UIViewRepresentable {
     let swipe: (Swipe) -> Void
     /// Whether slides up or down set the brightness and the volume.
     var levels = true
-    /// Pinched out (true) or in, as in YouTube: fill the screen or fit the picture.
-    let pinch: (Bool) -> Void
+    /// The picture is zoomed: a slide moves it instead of seeking or setting a level.
+    var moves = false
+    /// Pinched out or in, as in YouTube: fill the screen or fit the picture, or zoom it past Fill (#4378).
+    let pinch: (Pinch) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -1714,6 +2550,7 @@ private struct PictureGestures: UIViewRepresentable {
         var parent: PictureGestures?
         private var start = CGPoint.zero
         private var slide = Slide.seek
+        private var pinchedAt = CGPoint.zero
 
         @objc func tapped(_ tap: UITapGestureRecognizer) {
             guard let view = tap.view else { return }
@@ -1743,14 +2580,22 @@ private struct PictureGestures: UIViewRepresentable {
         }
 
         @objc func pinched(_ pinch: UIPinchGestureRecognizer) {
-            guard pinch.state == .ended, abs(pinch.scale - 1) > 0.1 else { return }
-            parent?.pinch(pinch.scale > 1)
+            guard let view = pinch.view else { return }
+            // With one finger lifted the centre jumps to the other: the last point between two stays.
+            if pinch.numberOfTouches >= 2 { pinchedAt = pinch.location(in: view) }
+            switch pinch.state {
+            case .began: parent?.pinch(.began(at: pinchedAt, in: view.bounds.size))
+            case .changed: parent?.pinch(.changed(scale: pinch.scale, at: pinchedAt))
+            case .ended, .cancelled, .failed: parent?.pinch(.ended(scale: pinch.scale))
+            default: break
+            }
         }
 
         /// Sideways anywhere; up or down only away from the edges that Notification Center, Control Center and the
         /// Home indicator use.
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer, let view = pan.view else { return true }
+            if parent?.moves == true { slide = .move; return true }
             let velocity = pan.velocity(in: view)
             if abs(velocity.x) > abs(velocity.y) { slide = .seek; return true }
             let location = pan.location(in: view)
@@ -1812,13 +2657,6 @@ private struct PlayerLayerView: UIViewRepresentable {
 }
 
 extension VideoFill {
-    var gravity: AVLayerVideoGravity {
-        switch self {
-        case .fit: .resizeAspect
-        case .fill: .resizeAspectFill
-        case .stretch: .resize
-        }
-    }
     var title: String {
         switch self {
         case .fit: L10n.text("Fit")
@@ -1833,8 +2671,7 @@ extension VideoFill {
         case .stretch: "arrow.left.and.right"
         }
     }
-    /// The next mode, cycling Fit -> Fill -> Stretch (#2660).
-    var next: VideoFill {
+    var nextSize: VideoFill {
         switch self {
         case .fit: .fill
         case .fill: .stretch
@@ -1843,16 +2680,28 @@ extension VideoFill {
     }
 }
 
+#endif
+
+// Shared with the Mac player, which shows them in full screen (#3327).
+#if !os(tvOS)
+
 /// The time and the battery at the start of the full-screen buttons (#996). The battery is watched only while it
-/// shows; the simulator, which has none, shows the time alone. The battery is a gauge without a number: iOS tells apps
-/// the level in steps of 5%, so a number read 60% beside the system's 62% (#1366). Those who'd rather read that
-/// number choose Battery Percentage in the player's options (#1743).
+/// shows; the simulator, which has none, shows the time alone. The battery is a gauge, and with Battery Percentage
+/// on the number sits inside it, as the status bar shows it (#3359). iOS tells apps the level in steps of 5%, so a
+/// number read 60% beside the system's 62% (#1366); that discrepancy already applied to the percentage option.
 struct PlayerStatusBadge: View {
     static let key = "player.showsTimeAndBattery"
+    /// Kept on the picture while the controls are hidden (`PlayerStatusCorner`, #3061, #2089); off unless chosen.
+    static let alwaysKey = "player.timeAndBatteryAlways"
+    /// The corner readout without its tinted capsule (#5401); off unless chosen.
+    static let transparentKey = "player.timeAndBatteryTransparent"
+    /// The Mac player's own switch, off unless chosen: the Mac had no readout before (#3327), and the menu bar has
+    /// the time and battery outside full screen.
+    static let macKey = "player.mac.showsTimeAndBattery"
     /// In the buttons' glass capsule, or bare on the title's row.
     var grouped = true
     @State private var battery = PlayerBattery()
-    @AppStorage(BatteryPercentage.key) private var showsPercentage = false
+    @StoredSetting(BatteryPercentage.key) private var showsPercentage = false
 
     var body: some View {
         HStack(spacing: 6) {
@@ -1861,15 +2710,7 @@ struct PlayerStatusBadge: View {
                 Text(context.date, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
             }
             if let level = battery.level {
-                if showsPercentage {
-                    // The gauge's colors: green while charging, red when low.
-                    Text(Double(BatteryPercentage.percent(level)) / 100, format: .percent.precision(.fractionLength(0)))
-                        .foregroundStyle(battery.charging ? Color.green : level <= 0.2 ? .red : .white)
-                        .accessibilityLabel(L10n.text(battery.charging ? "Battery, charging" : "Battery"))
-                        .accessibilityValue(Text(level, format: .percent.precision(.fractionLength(0))))
-                } else {
-                    BatteryGauge(level: level, charging: battery.charging)
-                }
+                BatteryGauge(level: level, charging: battery.charging, showsPercentage: showsPercentage)
             }
         }
         .font(.system(size: 14, weight: .semibold)).monospacedDigit()
@@ -1883,41 +2724,86 @@ struct PlayerStatusBadge: View {
 }
 
 /// The status bar's battery: an outline filled to the level, green while charging and red when low.
+/// With the percentage on, the number sits inside the outline, as the status bar shows it (#3359). The outline keeps
+/// the battery's shape either way: a 44-point one holding "62%" looked stretched (#3902). Charging also shows the
+/// status bar's bolt beside it (#3982), so it doesn't rest on the fill's colour alone.
 private struct BatteryGauge: View {
     let level: Double
     let charging: Bool
+    var showsPercentage = false
     var body: some View {
         let fill: Color = charging ? .green : level <= 0.2 ? .red : .white
+        // Without a number inside, the outline was wider than the status bar's battery next to it (#4089).
+        // Keep the roomy outline only when it has to hold a percentage.
+        let width: CGFloat = 21
+        let height: CGFloat = 10
+        let inset: CGFloat = 1.5
         HStack(spacing: 1.5) {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
+            if showsPercentage {
+                Text(verbatim: "\(BatteryPercentage.percent(level))")
+                    .font(.system(size: 9.5, weight: .bold)).foregroundStyle(.white).lineLimit(1).fixedSize().shadow(radius: 1).padding(.trailing, 2)
+            }
+            RoundedRectangle(cornerRadius: height / 3, style: .continuous)
                 .strokeBorder(.white.opacity(0.45), lineWidth: 1)
-                .overlay(alignment: .leading) {
+                .overlay {
                     GeometryReader { box in
+                        let filled = max(1.5, (box.size.width - inset * 2) * min(max(level, 0), 1))
                         RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(fill)
-                            .frame(width: max(2, (box.size.width - 4) * min(max(level, 0), 1)))
-                            .padding(2)
+                            .frame(width: filled)
+                            .padding(inset)
                     }
                 }
-                .frame(width: 25, height: 12)
-            RoundedRectangle(cornerRadius: 1).fill(.white.opacity(0.45)).frame(width: 1.5, height: 4)
+                .frame(width: width, height: height)
+            RoundedRectangle(cornerRadius: 1).fill(.white.opacity(0.45)).frame(width: 1.5, height: height * 0.36)
+            if charging {
+                Image(systemName: "bolt.fill").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                    .padding(.leading, 1.5)
+            }
         }
+        .environment(\.layoutDirection, .leftToRight)
         .accessibilityElement()
         .accessibilityLabel(L10n.text(charging ? "Battery, charging" : "Battery"))
         .accessibilityValue(Text(level, format: .percent.precision(.fractionLength(0))))
     }
+
 }
+
+/// The time and battery kept over the picture while the controls are hidden, with Always Show on (#3061, #2089,
+/// #3327): small, on a light tint of its own so it reads over a bright picture.
+struct PlayerStatusCorner: View {
+    @StoredSetting(PlayerStatusBadge.transparentKey) private var transparent = false
+    var body: some View {
+        PlayerStatusBadge(grouped: false)
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(.black.opacity(transparent ? 0 : 0.3), in: Capsule())
+            .shadow(color: .black.opacity(0.35), radius: 3)
+            .foregroundStyle(.white)
+            .environment(\.colorScheme, .dark)
+    }
+}
+
+#if os(macOS)
+/// The poke from IOKit when a power source changes (plugged in, a percent used), passed on to the batteries showing.
+private let powerSourcesChanged = Notification.Name("PlayerBattery.powerSourcesChanged")
+#endif
 
 @MainActor @Observable final class PlayerBattery {
     /// 0 to 1; nil where the device has no battery to report.
     private(set) var level: Double?
     private(set) var charging = false
+    #if os(iOS)
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    @ObservationIgnored private var enabledMonitoring = false
+    @ObservationIgnored private var watching = false
+    /// The controls' readout and the corner's (#3061) can show at once: the first one on turns the device's battery
+    /// monitoring on, and only the last one off turns it off again (if it was off before).
+    private static var watchers = 0
+    private static var enabledMonitoring = false
 
     func start() {
         guard observers.isEmpty else { return }
         let device = UIDevice.current
-        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true; enabledMonitoring = true }
+        if Self.watchers == 0, !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true; Self.enabledMonitoring = true }
+        Self.watchers += 1; watching = true
         read()
         for name in [UIDevice.batteryLevelDidChangeNotification, UIDevice.batteryStateDidChangeNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -1929,14 +2815,18 @@ private struct BatteryGauge: View {
     func stop() {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
-        if enabledMonitoring { UIDevice.current.isBatteryMonitoringEnabled = false; enabledMonitoring = false }
+        guard watching else { return }
+        watching = false
+        Self.watchers = max(0, Self.watchers - 1)
+        if Self.watchers == 0, Self.enabledMonitoring { UIDevice.current.isBatteryMonitoringEnabled = false; Self.enabledMonitoring = false }
     }
 
     private func read() {
         #if DEBUG
         // `-qaBattery 0.62`: that level, for screenshots on a simulator, which has no battery.
         if UserDefaults.standard.object(forKey: "qaBattery") != nil {
-            level = UserDefaults.standard.double(forKey: "qaBattery"); charging = false
+            // `-qaBatteryCharging 1`: charging, too.
+            level = UserDefaults.standard.double(forKey: "qaBattery"); charging = UserDefaults.standard.bool(forKey: "qaBatteryCharging")
             return
         }
         #endif
@@ -1945,7 +2835,59 @@ private struct BatteryGauge: View {
         level = value < 0 || device.batteryState == .unknown ? nil : Double(value)
         charging = device.batteryState == .charging || device.batteryState == .full
     }
+    #else
+    /// A Mac's internal battery from IOKit's power sources (#3327); a Mac without one shows the time alone.
+    @ObservationIgnored private var source: CFRunLoopSource?
+    @ObservationIgnored private var observer: NSObjectProtocol?
+
+    func start() {
+        guard source == nil else { return }
+        read()
+        observer = NotificationCenter.default.addObserver(forName: powerSourcesChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.read() }
+        }
+        // Called on the main run loop it is added to.
+        source = IOPSNotificationCreateRunLoopSource({ _ in
+            NotificationCenter.default.post(name: powerSourcesChanged, object: nil)
+        }, nil)?.takeRetainedValue()
+        if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode) }
+    }
+
+    func stop() {
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode) }
+        source = nil
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+    }
+
+    private func read() {
+        #if DEBUG
+        // `-qaBattery 0.62` (`-qaBatteryCharging 1`), as on iPhone, for a Mac without a battery.
+        if UserDefaults.standard.object(forKey: "qaBattery") != nil {
+            level = UserDefaults.standard.double(forKey: "qaBattery"); charging = UserDefaults.standard.bool(forKey: "qaBatteryCharging")
+            return
+        }
+        #endif
+        let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
+        let sources = IOPSCopyPowerSourcesList(info).takeRetainedValue() as [CFTypeRef]
+        for source in sources {
+            guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+                  description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  let current = description[kIOPSCurrentCapacityKey] as? Int,
+                  let capacity = description[kIOPSMaxCapacityKey] as? Int, capacity > 0 else { continue }
+            level = min(1, Double(current) / Double(capacity))
+            // Plugged in counts as charging, as a full iPhone on its cable does: the bolt shows either way.
+            charging = description[kIOPSIsChargingKey] as? Bool == true || description[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
+            return
+        }
+        level = nil; charging = false
+    }
+    #endif
 }
+
+#endif
+
+#if os(iOS)
 
 /// Picture in Picture for the player layer: the button, and carrying on in a floating window when the app is left.
 @MainActor @Observable final class PictureInPicture: NSObject, AVPictureInPictureControllerDelegate {
@@ -1956,30 +2898,91 @@ private struct BatteryGauge: View {
     /// The window is up over the app (started from the player's button): the player screen can go while it floats.
     var floating: Bool { state.floating }
     /// The view of the layer the window shows, kept for a player screen opened again while it floats.
-    @ObservationIgnored private(set) var layerView: PlayerLayerUIView?
-    @ObservationIgnored private var controller: AVPictureInPictureController?
-    @ObservationIgnored private var observation: NSKeyValueObservation?
+    private(set) var layerView: PlayerLayerUIView? {
+        get { avKit.layerView }
+        set { avKit.layerView = newValue }
+    }
+    private var controller: AVPictureInPictureController? {
+        get { avKit.controller }
+        set { avKit.controller = newValue }
+    }
+    private var observation: NSKeyValueObservation? {
+        get { avKit.observation }
+        set { avKit.observation = newValue }
+    }
+    @ObservationIgnored private let avKit = AVKitParts()
     /// Settings › Playback › Picture in Picture: off, leaving the app doesn't start it.
-    @ObservationIgnored var startsWhenLeaving = PictureInPicturePreference.isOn() {
-        didSet { controller?.canStartPictureInPictureAutomaticallyFromInline = startsWhenLeaving }
+    @ObservationIgnored var startsWhenLeaving = PictureInPicturePreference.startsWhenLeaving() {
+        didSet {
+            controller?.canStartPictureInPictureAutomaticallyFromInline = startsWhenLeaving
+            applyPreference()
+        }
+    }
+
+    override init() {
+        super.init()
+        // A video can keep floating after its player screen closed. Settings changes while it is away
+        // would otherwise leave this PiP holding the old flag and start on the next exit (#3368).
+        NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged), name: UserDefaults.didChangeNotification, object: nil)
+        // The setting is read once more as the app is about to leave (#3554): however a stale flag got
+        // here, a start decision must not float the window over another app with Picture in Picture off.
+        NotificationCenter.default.addObserver(self, selector: #selector(preferencesChanged), name: UIApplication.willResignActiveNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        // The last reference can go on another thread: a settings change posts its notification on the thread that
+        // wrote it, and the center holds this object while it delivers. AVKit takes the window's views down with
+        // its controller and observation, and doing that off the main thread aborts the app. Hand them to the
+        // main thread to let go of there.
+        let avKit = self.avKit
+        guard !Thread.isMainThread, avKit.controller != nil || avKit.layerView != nil else { return }
+        DispatchQueue.main.async { withExtendedLifetime(avKit) {} }
+    }
+
+    @objc nonisolated private func preferencesChanged() {
+        Task { @MainActor [weak self] in
+            self?.startsWhenLeaving = PictureInPicturePreference.startsWhenLeaving()
+            self?.applyPreference()
+        }
+    }
+
+    /// With Picture in Picture off in Settings the player holds no controller at all (#3948), so nothing can float the
+    /// window: the start flag was the only guard (#3368, #3554), and on build 78 leaving the app still started it for
+    /// a viewer who had turned it off. Turned on again, the layer on screen gets one; a window already floating is
+    /// left to finish.
+    private func applyPreference() {
+        if PictureInPicturePreference.isOn() {
+            if controller == nil, let layerView { attach(layerView) }
+        } else if let controller, !controller.isPictureInPictureActive {
+            controller.delegate = nil
+            observation = nil
+            self.controller = nil
+            possible = false
+        }
     }
 
     func attach(_ view: PlayerLayerUIView) {
         guard supported else { return }
         let layer = view.playerLayer
         if controller?.isPictureInPictureActive != true { layerView = view }
+        guard PictureInPicturePreference.isOn() || controller?.isPictureInPictureActive == true else { return applyPreference() }
         if let controller {
             // A new layer for the same player: Picture in Picture follows the one on screen.
             if controller.contentSource?.playerLayer !== layer, !controller.isPictureInPictureActive {
                 controller.contentSource = .init(playerLayer: layer)
+                // A new content source: state the setting again, so the layer now shown starts only
+                // as it is allowed to (#3554).
+                controller.canStartPictureInPictureAutomaticallyFromInline = PictureInPicturePreference.startsWhenLeaving()
             }
             return
         }
         let controller = AVPictureInPictureController(contentSource: .init(playerLayer: layer))
         controller.delegate = self
         // Leaving the app while a video plays carries on in Picture in Picture, as AVKit's own player did, unless
-        // Settings turned Picture in Picture off (#1731).
-        controller.canStartPictureInPictureAutomaticallyFromInline = startsWhenLeaving
+        // Settings turned Picture in Picture off (#1731) or chose Background Sound (#2968). Read live, not from a flag an
+        // earlier session left.
+        controller.canStartPictureInPictureAutomaticallyFromInline = PictureInPicturePreference.startsWhenLeaving()
         observation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
             let possible = controller.isPictureInPicturePossible
             Task { @MainActor [weak self] in self?.possible = possible }
@@ -2013,7 +3016,12 @@ private struct BatteryGauge: View {
         Task { @MainActor [weak self] in self?.state.willStart() }
     }
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor [weak self] in self?.state.didStart() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            state.didStart()
+            // In the log, so a report about switching to and from the window shows when it happened (#3081, #4519).
+            Diagnostics.shared.record(.info, "player", "Picture in Picture started floating=\(state.floating)")
+        }
     }
     nonisolated func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor [weak self] in self?.state.willStop() }
@@ -2022,6 +3030,7 @@ private struct BatteryGauge: View {
         Task { @MainActor [weak self] in
             guard let self else { return }
             state.didStop()
+            Diagnostics.shared.record(.info, "player", "Picture in Picture stopped")
             FloatingPlayback.shared.stopped(self)
         }
     }
@@ -2043,10 +3052,18 @@ private struct BatteryGauge: View {
     }
 }
 
+/// What `PictureInPicture` holds of AVKit and UIKit. They are main-thread objects; kept in one box, `deinit` can hand
+/// them to the main thread when the last reference to their owner goes elsewhere.
+private final class AVKitParts: @unchecked Sendable {
+    var layerView: PlayerLayerUIView?
+    var controller: AVPictureInPictureController?
+    var observation: NSKeyValueObservation?
+}
+
 /// A video playing on in Picture in Picture after its player screen closed, as in the TV app (#1239, #1442): starting
 /// Picture in Picture takes the player screen away, so the app is there to use under the window, and the window's
-/// button that returns to the app opens the player again where the video is. Closing the window ends the video, and so
-/// does another video starting.
+/// button that returns to the app opens the player again where the video is. A watch page stays instead: its detail
+/// page is where the video comes back to (#2970). Closing the window ends the video, and so does another video starting.
 @MainActor final class FloatingPlayback {
     static let shared = FloatingPlayback()
     struct Parked {
@@ -2197,6 +3214,7 @@ private struct BatteryGauge: View {
     @ObservationIgnored private var token: Any?
     /// The item's loaded ranges, which grow while it is paused too.
     @ObservationIgnored private var loading: NSKeyValueObservation?
+    @ObservationIgnored private var durationObservation: NSKeyValueObservation?
 
     func attach(_ player: AVPlayer) {
         detach()
@@ -2208,16 +3226,36 @@ private struct BatteryGauge: View {
         tick(player.currentTime())
     }
 
+    /// Follows the mpv engine instead (`MPVPlayback`), four times a second as with AVPlayer.
+    func attach(_ playback: MPVPlayback) {
+        detach()
+        mpv = playback
+        mpvTicks = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let mpv = self.mpv else { return }
+                if self.scrubbing == nil { self.position = mpv.position }
+                self.duration = mpv.duration
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
+    @ObservationIgnored private weak var mpv: MPVPlayback?
+    @ObservationIgnored private var mpvTicks: Task<Void, Never>?
+
     func detach() {
+        mpvTicks?.cancel(); mpvTicks = nil; mpv = nil
         if let token { player?.removeTimeObserver(token) }
         token = nil
         loading = nil
+        durationObservation = nil
+        item = nil
         dropReader()
         dropPreviewAsset()
     }
 
     /// The player's position now, read without waiting for the next tick.
     var currentPosition: Double {
+        if let mpv { return mpv.position }
         let seconds = player?.currentTime().seconds ?? 0
         return seconds.isFinite ? seconds : position
     }
@@ -2245,6 +3283,9 @@ private struct BatteryGauge: View {
     /// False while the video plays elsewhere (another device, Picture in Picture): no second reader then.
     @ObservationIgnored var streamPreviews = true { didSet { if !streamPreviews { dropReader() } } }
 
+    /// Off with Settings › Playback › Scrub Preview Thumbnails (#4280): a drag makes no frame and opens no second reader.
+    @ObservationIgnored var makesPreviews = true
+
     /// How much time one point of the drag moves (at its scrubbing speed): how close to the target the seek it ends
     /// with has to land (`SeekTolerance.release`).
     @ObservationIgnored private var scrubPrecision = 0.0
@@ -2256,7 +3297,7 @@ private struct BatteryGauge: View {
         if secondsPerPoint > 0 { scrubPrecision = secondsPerPoint }
         held = true
         readerIdle?.cancel()
-        nextPreview = seconds
+        nextPreview = makesPreviews ? seconds : nil
         makePreview()
     }
 
@@ -2284,6 +3325,11 @@ private struct BatteryGauge: View {
     /// A seek landing up to `tolerance` seconds either side of `seconds` (exact at 0); the bar stays at the target
     /// until it lands, rather than jumping back to the old position, then shows where it landed.
     func seek(to seconds: Double, tolerance: Double = 0) {
+        if let mpv {
+            mpv.seek(to: seconds)
+            position = seconds; scrubbing = nil
+            return
+        }
         guard let player else { scrubbing = nil; return }
         scrubbing = seconds
         let window = CMTime(seconds: max(0, tolerance), preferredTimescale: 600)
@@ -2413,14 +3459,21 @@ private struct BatteryGauge: View {
             loading = item?.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in self?.measureLoaded() }
             }
+            durationObservation = item?.observe(\.duration, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.measureDuration() }
+            }
         }
         let seconds = time.seconds
         position = seconds.isFinite ? max(0, seconds) : 0
-        let length = player.currentItem?.duration.seconds ?? 0
+        measureDuration()
+        measureLoaded()
+    }
+
+    private func measureDuration() {
+        let length = player?.currentItem?.duration.seconds ?? 0
         let finite = length.isFinite ? max(0, length) : 0
         // Observation reports every assignment, even of the same value; the duration rarely changes.
         if finite != duration { duration = finite }
-        measureLoaded()
     }
 
     /// Changed by a second or more, so the bar isn't redrawn for every few packets.
@@ -2459,7 +3512,7 @@ private struct BatteryGauge: View {
             targets.append((command, target))
         }
         on(commands.playCommand) { session, _ in if session.paused { session.togglePlayback() } }
-        on(commands.pauseCommand) { session, _ in session.player.pause() }
+        on(commands.pauseCommand) { session, _ in session.pausePlayback() }
         on(commands.togglePlayPauseCommand) { session, _ in session.togglePlayback() }
         commands.skipForwardCommand.preferredIntervals = [10]
         commands.skipBackwardCommand.preferredIntervals = [10]
@@ -2467,7 +3520,7 @@ private struct BatteryGauge: View {
         on(commands.skipBackwardCommand) { session, _ in session.skip(-10) }
         on(commands.changePlaybackPositionCommand) { session, event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return }
-            session.player.seek(to: CMTime(seconds: event.positionTime, preferredTimescale: 600))
+            session.seekPlayback(to: event.positionTime)
         }
     }
 
@@ -2542,10 +3595,12 @@ private struct LockButtonStyle: ViewModifier {
         if locked {
             content.buttonStyle(.plain)
                 .padding(.horizontal, 14).frame(height: 44)
-                .glassSurface(.regular.interactive(), in: Capsule())
+                .playerSurface(.regular.interactive(), in: Capsule(), backed: true)
                 .contentShape(Capsule())
         } else {
-            content.chromeButton()
+            // The circle a thumb swipes at from across the player (#3823): the reach widens what
+            // takes the tap, the drawn button stays its 44 points, as the way out's does.
+            content.chromeButton(reach: 12)
         }
     }
 }

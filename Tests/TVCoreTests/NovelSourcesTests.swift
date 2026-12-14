@@ -40,6 +40,28 @@ import Testing
     #expect(hits[0].books.map(\.sourceKey) == ["s1", "s2"])
 }
 
+@Test func novelExactSearchMatchesWholeContinuousKeywordCaseInsensitively() {
+    var hits: [NovelSearchHit] = []
+    NovelBooks.merge([
+        NovelBook(sourceKey: "s1", url: "/match", name: "The Quiet Sea", author: "A"),
+        NovelBook(sourceKey: "s1", url: "/split", name: "The Quiet: Blue Sea", author: "B"),
+        NovelBook(sourceKey: "s1", url: "/words", name: "Sea of Quiet", author: "C")
+    ], into: &hits, keyword: "  QUIET SEA  ", mode: .exact)
+
+    #expect(hits.map(\.book.url) == ["/match"])
+}
+
+@Test func novelFuzzySearchKeepsCurrentTitleResultsAndExactSearchAllowsBlankKeyword() {
+    let matching = NovelBook(sourceKey: "s1", url: "/match", name: "Quiet Sea", author: "A")
+    let unrelated = NovelBook(sourceKey: "s1", url: "/other", name: "Blue Sky", author: "B")
+    var fuzzyHits: [NovelSearchHit] = []
+    NovelBooks.merge([unrelated, matching], into: &fuzzyHits, keyword: "Quiet Sea")
+    #expect(fuzzyHits.map(\.book.url) == ["/match", "/other"])
+
+    let matcher = NovelSearchMatcher(keyword: " \n ", dimension: .title, mode: .exact)
+    #expect(matcher.matches(name: "Anything", author: "Anyone"))
+}
+
 /// A search over a few hundred sources: every answer is merged on the main thread, so it must stay quick as results pile up.
 @Test func novelSearchMergesManyAnswersQuickly() {
     var hits: [NovelSearchHit] = []
@@ -105,4 +127,35 @@ import Testing
     list.name = "王二小"
     let again = try JSONDecoder().decode(NovelSourceList.self, from: JSONEncoder().encode(list))
     #expect(NovelSources.title(of: again) == "王二小")
+}
+
+/// Explore kinds as the source lays them out (#5462): headings and `layout_wrapBefore` kinds start rows,
+/// and a repeated entry — each filter dimension's 全部 at one address — gets an identity of its own.
+@Test func novelExploreKindsGroupAndKey() {
+    let kinds = [
+        NovelExploreKind(title: "状态", url: ""),
+        NovelExploreKind(title: "全部", url: "/books"),
+        NovelExploreKind(title: "已完结", url: "/books?done=1"),
+        NovelExploreKind(title: "字数", url: ""),
+        NovelExploreKind(title: "全部", url: "/books"),
+        NovelExploreKind(title: "长篇", url: "/books?long=1", wrap: true),
+        NovelExploreKind(title: "短篇", url: "/books?short=1"),
+        NovelExploreKind(title: "空组", url: ""),
+    ]
+    let groups = NovelExploreKind.groups(kinds)
+    #expect(groups.map(\.heading) == ["状态", "字数", nil])
+    #expect(groups.map { $0.kinds.map(\.title) } == [["全部", "已完结"], ["全部"], ["长篇", "短篇"]])
+    let lists = kinds.filter { !$0.url.isEmpty }
+    #expect(NovelExploreKind.keys(lists) == ["全部|/books", "已完结|/books?done=1", "全部|/books#1", "长篇|/books?long=1", "短篇|/books?short=1"])
+    // No headings, no wraps: one unheaded row, as before.
+    #expect(NovelExploreKind.groups(lists.filter { $0.wrap == nil }).count == 1)
+}
+
+/// The shelf's new-chapter badge never counts more than the chapters after the reading place, nor below zero.
+@Test func novelNewChapterBadgeStaysWithinUnreadChapters() {
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 85, chapterIndex: 10) == 5)
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 85, chapterIndex: 82) == 2)
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 85, chapterIndex: 84) == 0)
+    #expect(NovelLibrary.ShelfBook.unreadNew(5, count: 40, chapterIndex: 60) == 0)
+    #expect(NovelLibrary.ShelfBook.unreadNew(0, count: 85, chapterIndex: 0) == 0)
 }

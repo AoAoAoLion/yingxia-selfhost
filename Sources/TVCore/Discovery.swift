@@ -4,6 +4,15 @@ extension Site {
     public var searchable: Bool { (raw["searchable"]?.int ?? 1) == 1 }
     /// TVBox's `hide: 1` keeps a search-only source out of the source lists.
     public var hidden: Bool { raw["hide"]?.int == 1 }
+    /// TVBox's `style`, `{"type": "rect", "ratio": 1.597}`: the shape the source asks its covers to have, width over
+    /// height. Most sources send none, and their covers stay 2:3 posters.
+    public var coverRatio: Double? { CoverShape.ratio(style: raw["style"]) }
+    /// The source's covers are wider than tall (#3220): rows and grids show them as landscape cards.
+    public var landscapeCovers: Bool { (coverRatio ?? 0) > 1 }
+    /// Answered by the embedded Node (CatPawOpen) on iPhone, iPad and Apple TV, as `CatalogClient` routes it.
+    var runsOnNode: Bool {
+        isCatPawOpen && runtime == .javascript && !native && !isCloudFiles && !isTelegram && !runsInProcess && liteScript == nil
+    }
     public func canBrowse(jarURL: URL?) -> Bool {
         // Cloud Files and Telegram channels are answered by the app itself, not by a spider.
         if isCloudFiles || isTelegram { return true }
@@ -50,7 +59,8 @@ public struct SearchSourceActivity: Identifiable, Sendable {
 }
 
 public enum GlobalSearch {
-    /// Limit simultaneous plugin processes and publish each source independently.
+    /// Searches each source once and publishes each answer as it comes. `concurrency` is the width of the lane of
+    /// sources the app answers itself (CMS APIs); plugin runtimes use `SearchWidths`.
     public static func search(sites: [Site], origin: URL, jarURL: URL?, query: String,
                               http: HTTPClient = HTTPClient(), concurrency: Int = 4,
                               onStart: @escaping @Sendable (Site) async -> Void = { _ in },
@@ -66,16 +76,28 @@ public enum GlobalSearch {
         Diagnostics.shared.record(.info, "search", "begin sources=\(eligible.count) plugins=\(eligible.filter { !$0.native }.count) skipped=\(sites.count - eligible.count)")
         defer { Diagnostics.shared.record(.info, "search", "end elapsed=\(began.duration(to: .now)) cancelled=\(Task.isCancelled)") }
         #if os(iOS) || os(tvOS) || os(macOS)
-        // Each runtime has its own lane, so slow JVM searches never hold up the cheaper sources.
-        // The plugin JVM runs at most `searchWidth` plugin searches and turns away callers
-        // beyond a short queue, so JAR sources never exceed that width.
-        async let plugins: Void = run(eligible.filter { $0.preferredRuntime == .jar }, concurrency: EmbeddedJarHost.searchWidth, origin: origin, jarURL: jarURL,
+        // Each runtime has its own lane, so slow JVM searches never hold up the cheaper sources. Each lane's width is
+        // the viewer's to set (`SearchWidths`): script sources wait on their sites, not the CPU, and ask 20 at a time;
+        // the plugin JVM runs at most the Java width of plugin searches and turns away callers beyond a short queue.
+        let python = SearchWidths.width(.python), javascript = SearchWidths.width(.javascript)
+        let nodeWidth = SearchWidths.width(.node), java = SearchWidths.width(.java)
+        Diagnostics.shared.record(.debug, "search", "widths python=\(python) javascript=\(javascript) node=\(nodeWidth) java=\(java)")
+        async let plugins: Void = run(eligible.filter { $0.preferredRuntime == .jar }, concurrency: java, origin: origin, jarURL: jarURL,
                                       keyword: keyword, http: http, onStart: onStart, onResult: onResult)
-        async let scripts: Void = run(eligible.filter { $0.preferredRuntime == .javascript || $0.preferredRuntime == .python }, concurrency: concurrency,
+        // CatPawOpen sources answer from Node, whose calls wait on the sites: a lane of their own (#3788).
+        let node = eligible.filter { $0.runsOnNode }
+        let onNode = Set(node.map(\.id))
+        async let catPaw: Void = run(node, concurrency: nodeWidth, origin: origin, jarURL: jarURL,
+                                     keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+        async let pythons: Void = run(eligible.filter { $0.preferredRuntime == .python }, concurrency: python,
+                                     origin: origin, jarURL: jarURL, keyword: keyword, http: http, onStart: onStart, onResult: onResult)
+        async let scripts: Void = run(eligible.filter { $0.preferredRuntime == .javascript && !onNode.contains($0.id) }, concurrency: javascript,
                                       origin: origin, jarURL: jarURL, keyword: keyword, http: http, onStart: onStart, onResult: onResult)
         await run(eligible.filter(\.native), concurrency: concurrency, origin: origin, jarURL: jarURL,
                   keyword: keyword, http: http, onStart: onStart, onResult: onResult)
         await scripts
+        await pythons
+        await catPaw
         await plugins
         #else
         await run(eligible, concurrency: concurrency, origin: origin, jarURL: jarURL, keyword: keyword, http: http, onStart: onStart, onResult: onResult)

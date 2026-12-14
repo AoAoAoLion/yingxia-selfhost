@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 import AVKit
 import CoreMedia
 import CoreVideo
@@ -13,19 +16,44 @@ import TVCore
 /// through the processors on a queue of their own, and are drawn by a sample-buffer layer above AVKit's
 /// picture (under danmaku and the controls), on the item's own timebase so sound stays in sync. When
 /// there is nothing to improve (HDR, AirPlay, a hot device, a picture already big and fast enough, an
-/// older system) that layer steps aside and AVKit's own picture shows.
+/// older system) that layer steps aside and AVKit's own picture shows. SDR to HDR turns SDR frames into HLG HDR
+/// ones on the GPU, for a screen that shows HDR (#3494).
 enum VideoEnhancement {
     static let upscaleKey = "videoUpscale"
     static let smoothKey = "videoSmoothMotion"
+    static let hdrKey = "videoSDRToHDR"
 
     static var upscaleNote: String { L10n.text("Upscales video smaller than your screen with on-device machine learning.") }
     static var smoothNote: String { L10n.text("Adds in-between frames so 24–30 fps video plays at 60 fps. Uses more battery, and films can look like TV soap operas.") }
-    /// Both notes, for a settings group that explains its switches underneath.
-    static var note: String { [canUpscale ? upscaleNote : nil, canSmooth ? smoothNote : nil].compactMap { $0 }.joined(separator: " ") }
+    static var hdrNote: String { L10n.text("Shows SDR video in HDR on an HDR screen, with brighter highlights. Uses more battery.") }
+    static var hdrStrengthNote: String { L10n.text("HDR Strength sets how much brighter the highlights get; faces and other midtones stay as they are.") }
+    /// Every note, for a settings group that explains its switches underneath.
+    static var note: String {
+        [canUpscale ? upscaleNote : nil, canSmooth ? smoothNote : nil, canConvertHDR ? hdrNote + " " + hdrStrengthNote : nil]
+            .compactMap { $0 }.joined(separator: " ")
+    }
+    /// Whether any picture switch is offered on this device.
+    static var offered: Bool { canUpscale || canSmooth || canConvertHDR }
+    /// Keep the surface and observer available when an HDR display is connected later.
+    static var supported: Bool { canUpscale || canSmooth || supportsHDRConversion }
 
-    /// Whether this device can upscale: OS 26 on a real device (the Simulator has no processors), unless the scaler
-    /// failed every size it was started at on this system before (`EnhancementHealth`): the switch then isn't offered.
-    static let canUpscale: Bool = {
+    /// Whether Sharper Picture is offered: with Apple's scaler, or with Anime4K or Waifu2x (`VideoUpscaler`).
+    static var canUpscale: Bool { canUpscaleWithApple || canUpscaleWithAI }
+
+    /// Anime4K and Waifu2x need only the GPU (and the Neural Engine, which Core ML falls back from), but they run in
+    /// this pipeline, which needs OS 26 on a real device.
+    static let canUpscaleWithAI: Bool = {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        if #available(macOS 26, iOS 26, tvOS 26, *) { return MTLCreateSystemDefaultDevice() != nil }
+        return false
+        #endif
+    }()
+
+    /// Whether Apple's scaler runs here: OS 26 on a real device (the Simulator has no processors), unless the scaler
+    /// failed every size it was started at on this system before (`EnhancementHealth`).
+    static let canUpscaleWithApple: Bool = {
         #if targetEnvironment(simulator)
         return false
         #else
@@ -39,6 +67,19 @@ enum VideoEnhancement {
         return false
         #else
         if #available(macOS 26, iOS 26, tvOS 26, *) { return VTLowLatencyFrameInterpolationConfiguration.isSupported && usable(.smooth) }
+        return false
+        #endif
+    }()
+
+    /// SDR to HDR: OS 26 on a real device with a GPU and a screen that shows HDR (on a Mac or an Apple TV, one
+    /// connected that does). The conversion is a Metal pass, not a machine-learning model, so it has no health record.
+    /// Read each time: a Mac can move to another display and an Apple TV to another TV.
+    static var canConvertHDR: Bool { supportsHDRConversion && AVPlayer.eligibleForHDRPlayback }
+    static let supportsHDRConversion: Bool = {
+        #if targetEnvironment(simulator)
+        return false
+        #else
+        if #available(macOS 26, iOS 26, tvOS 26, *) { return MTLCreateSystemDefaultDevice() != nil }
         return false
         #endif
     }()
@@ -69,6 +110,10 @@ enum VideoEnhancement {
 
 struct VideoEnhancementOptions: Equatable, Sendable {
     var upscale = false
+    /// Apple's scaler, or the model chains of Anime4K or Waifu2x, best first: a device that can't keep up with one
+    /// moves to the next (Waifu2x, then Anime4K's, then its lighter one). Only downloaded models are listed.
+    var upscaler = VideoUpscaler.apple
+    var chains: [[URL]] = []
     var smooth = false
     /// The picture's size on screen, in pixels.
     var target = CGSize.zero
@@ -76,6 +121,10 @@ struct VideoEnhancementOptions: Equatable, Sendable {
     var mark = false
     /// The grid smoothed frames are drawn on: the screen's refresh rate while smoothing.
     var outputRate = 60.0
+    /// SDR frames converted to HLG HDR before they are drawn.
+    var hdr = false
+    /// How much the conversion lifts the highlights (#3882).
+    var hdrStrength = HDRStrength.standard
 }
 
 /// A frame format handed from the pipeline's queue to the main actor; format descriptions are immutable.
@@ -83,10 +132,15 @@ struct VideoFormatBox: @unchecked Sendable { let format: CMFormatDescription }
 
 struct VideoEnhancementStatus: Equatable, Sendable {
     var upscaling = false
+    /// Which upscaler takes the frames now: Apple's, or Anime4K or Waifu2x (also once a device too slow for Waifu2x
+    /// moved to Anime4K). Nil while none does: the player's tags name it only then (#3646).
+    var upscaler: VideoUpscaler?
     var smoothing = false
     /// The source's frames per second, to the hundredth; 0 until two frames have been seen.
     var sourceRate = 0.0
-    var active: Bool { upscaling || smoothing }
+    /// The frames drawn are SDR made HDR.
+    var converting = false
+    var active: Bool { upscaling || smoothing || converting }
 }
 
 private protocol EnhancementEngine: AnyObject, Sendable {
@@ -104,9 +158,13 @@ private protocol EnhancementEngine: AnyObject, Sendable {
     private(set) var summary = "off"
     @ObservationIgnored let layer = AVSampleBufferDisplayLayer()
     @ObservationIgnored private weak var player: AVPlayer?
+    @ObservationIgnored private weak var surface: EnhancedVideoSurface.SurfaceView?
     @ObservationIgnored private var engine: (any EnhancementEngine)?
     @ObservationIgnored private var item: AVPlayerItem?
     @ObservationIgnored private var output: AVPlayerItemVideoOutput?
+    @ObservationIgnored private var inspectedItem: AVPlayerItem?
+    @ObservationIgnored private var inspectingHDR: Task<Void, Never>?
+    @ObservationIgnored private var sourceHDR: Bool?
     @ObservationIgnored private var itemObservation: NSKeyValueObservation?
     @ObservationIgnored private var jumpObserver: NSObjectProtocol?
     @ObservationIgnored private var options = VideoEnhancementOptions()
@@ -121,10 +179,44 @@ private protocol EnhancementEngine: AnyObject, Sendable {
     /// enhancement surface steps aside instead of drawing a second picture or running ML frames off screen (#2318, #1847).
     @ObservationIgnored var suspended = false { didSet { if suspended != oldValue { refresh() } } }
 
-    /// Smoothed frames need the screen at `rate`; nil when the screen should follow the video as usual.
+    /// The rate converted frames ask the screen for, fixed once known: the measured rate wobbles in its last digits,
+    /// and every change would switch the TV's mode again.
+    @ObservationIgnored private var convertedRate: Double?
+
+    /// Smoothed frames need the screen at `rate`, and frames made HDR need an HDR mode at the video's own rate;
+    /// nil when the screen should follow the video as usual.
     var displayRequest: (rate: Double, format: CMFormatDescription)? {
-        guard status.smoothing, let format else { return nil }
-        return (options.outputRate, format)
+        guard let format else { return nil }
+        if status.smoothing { return (options.outputRate, format) }
+        if status.converting, let convertedRate, Self.isHLG(format) { return (convertedRate, format) }
+        return nil
+    }
+
+    /// The common frame rate nearest a measured one.
+    static func displayRate(source: Double) -> Double {
+        let rates = [24000 / 1001.0, 24, 25, 30000 / 1001.0, 30, 50, 60000 / 1001.0, 60]
+        return rates.min { abs($0 - source) < abs($1 - source) } ?? 60
+    }
+
+    /// Inspect the source track as well as output pixels: an 8-bit video output may already be tone mapped.
+    static func containsHDRVideo(_ asset: AVAsset) async throws -> Bool {
+        let advertised = try await asset.loadTracks(withMediaCharacteristic: .containsHDRVideo)
+        if !advertised.isEmpty { return true }
+        // A source may carry PQ or HLG format tags without advertising the HDR track characteristic.
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        for track in tracks {
+            for format in try await track.load(.formatDescriptions) {
+                let transfer = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+                if transfer == kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String
+                    || transfer == kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String { return true }
+            }
+        }
+        return false
+    }
+
+    static func isHLG(_ format: CMFormatDescription) -> Bool {
+        let transfer = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        return transfer == kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String
     }
 
     /// The grid for smoothed frames. 25 fps doubles to 50 when the TV follows the video's rate (Match Frame
@@ -141,7 +233,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
         layer.videoGravity = .resizeAspect
         layer.isHidden = true
         layer.backgroundColor = nil
-        guard VideoEnhancement.canUpscale || VideoEnhancement.canSmooth else { return }
+        guard VideoEnhancement.supported else { return }
         #if !targetEnvironment(simulator)
         if #available(macOS 26, iOS 26, tvOS 26, *) {
             engine = EnhancementPipeline(renderer: layer.sampleBufferRenderer) { [weak self] status, summary, note, format in
@@ -162,6 +254,25 @@ private protocol EnhancementEngine: AnyObject, Sendable {
         }
     }
 
+    func setSurface(_ surface: EnhancedVideoSurface.SurfaceView) {
+        self.surface = surface
+        refresh()
+    }
+
+    /// The actual player window can be on an SDR screen even when another connected screen supports HDR.
+    private var displaysHDR: Bool {
+        #if os(macOS)
+        return (surface?.window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1
+        #elseif os(tvOS)
+        // A TV in SDR mode must be allowed to request its HDR mode through display criteria.
+        return surface?.window != nil && AVPlayer.eligibleForHDRPlayback
+        #else
+        guard let screen = surface?.window?.screen else { return false }
+        if #available(iOS 16, *) { return screen.potentialEDRHeadroom > 1 }
+        return false
+        #endif
+    }
+
     /// The surface's size in pixels, which decides how much to upscale.
     func setDisplaySize(_ size: CGSize) {
         guard size != displaySize else { return }
@@ -171,18 +282,38 @@ private protocol EnhancementEngine: AnyObject, Sendable {
 
     private func refresh() {
         guard let engine, let player else { return }
+        if inspectedItem !== player.currentItem {
+            inspectingHDR?.cancel()
+            inspectedItem = player.currentItem
+            sourceHDR = nil
+            if let inspectedItem {
+                inspectingHDR = Task { [weak self] in
+                    let hdr = try? await Self.containsHDRVideo(inspectedItem.asset)
+                    guard !Task.isCancelled, let self, self.inspectedItem === inspectedItem else { return }
+                    self.sourceHDR = hdr
+                    self.refresh()
+                }
+            }
+        }
         let defaults = UserDefaults.standard
         // A kind found unusable during this run is off from then on: no frames pulled for it, no output on the item.
-        var next = VideoEnhancementOptions(upscale: VideoEnhancement.canUpscale && defaults.bool(forKey: VideoEnhancement.upscaleKey)
-                                               && VideoEnhancement.usable(.scale),
+        let upscaling = defaults.bool(forKey: VideoEnhancement.upscaleKey) ? upscalerOptions : (false, .apple, [])
+        var next = VideoEnhancementOptions(upscale: upscaling.upscale, upscaler: upscaling.upscaler, chains: upscaling.chains,
                                            smooth: VideoEnhancement.canSmooth && defaults.bool(forKey: VideoEnhancement.smoothKey)
                                                && VideoEnhancement.usable(.smooth),
                                            target: displaySize)
-        if !allowed(player) { next.upscale = false; next.smooth = false }
+        // Read on every refresh: HDR only while the screen showing the picture takes it. The switch first: asking
+        // AVPlayer whether the display takes HDR costs milliseconds on the main thread, four times a second.
+        next.hdr = defaults.bool(forKey: VideoEnhancement.hdrKey) && sourceHDR == false && displaysHDR
+            && VideoEnhancement.canConvertHDR
+        if next.hdr { next.hdrStrength = HDRStrength.stored(defaults.string(forKey: HDRStrength.key)) }
+        // Keep native HDR on AVKit even if its 8-bit video output loses the original transfer metadata.
+        if sourceHDR == true { next.upscale = false; next.smooth = false }
+        if !allowed(player) { next.upscale = false; next.smooth = false; next.hdr = false }
         #if DEBUG
         next.mark = defaults.bool(forKey: "qaEnhanceHUD")
         #endif
-        let current = (next.upscale || next.smooth) ? player.currentItem : nil
+        let current = (next.upscale || next.smooth || next.hdr) ? player.currentItem : nil
         if current !== item || (current != nil && output == nil) {
             if let item, let output { item.remove(output) }
             if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
@@ -223,24 +354,37 @@ private protocol EnhancementEngine: AnyObject, Sendable {
         announceDisplay()
     }
 
+    /// The upscaler Settings chose and the model chains of it already on the device. Until Anime4K's or Waifu2x's
+    /// models are downloaded (asked for here, once per run), Apple's scaler upscales where it can.
+    private var upscalerOptions: (upscale: Bool, upscaler: VideoUpscaler, chains: [[URL]]) {
+        let apple = VideoEnhancement.canUpscaleWithApple && VideoEnhancement.usable(.scale)
+        let chosen = VideoUpscaler.current
+        guard chosen != .apple else { return (apple, .apple, []) }
+        let chains = chosen.chains.compactMap { ids -> [URL]? in
+            let files = ids.compactMap(AIUpscaleModels.installed)
+            return files.count == ids.count ? files : nil
+        }
+        if chains.count < chosen.chains.count { VideoUpscaler.download(chosen) }
+        if chains.isEmpty { return (apple, .apple, []) }
+        return (true, chosen, chains)
+    }
+
     private func announceDisplay() {
-        let key = displayRequest.map { "\($0.rate)" }
+        if !status.converting { convertedRate = nil }
+        else if convertedRate == nil, status.sourceRate > 0 { convertedRate = Self.displayRate(source: status.sourceRate) }
+        let key = displayRequest.map { "\($0.rate) \(Self.isHLG($0.format) ? "hlg" : "sdr")" }
         guard key != announced else { return }
         announced = key
         onDisplayChange?()
     }
 
-    /// Not while AirPlay shows the video elsewhere, the device is hot, or it is saving power. A phone or iPad is held in
-    /// the hand: there the machine-learning frames stop as soon as it gets warm (`fair`), rather than once the system
-    /// already slows it down (`serious`), which a hand feels as a hot phone (#1428, #1384).
+    /// Not while AirPlay shows the video elsewhere or the device is saving power. Until 12-04 also not once the device
+    /// got warm (#1428, #1384); see below.
     private func allowed(_ player: AVPlayer) -> Bool {
         if suspended || player.isExternalPlaybackActive { return false }
-        #if os(iOS)
-        let warm = ProcessInfo.ThermalState.fair
-        #else
-        let warm = ProcessInfo.ThermalState.serious
-        #endif
-        if ProcessInfo.processInfo.thermalState.rawValue >= warm.rawValue { return false }
+        // Not stopped for heat: these are only on when chosen, and a choice made in the player was undone without a word
+        // the moment an iPhone read "fair" (charging was enough), so Anime4K never started. The system slows a hot device
+        // down itself. Low Power Mode is a choice too, and it wins.
         #if !os(tvOS)
         if ProcessInfo.processInfo.isLowPowerModeEnabled { return false }
         #endif
@@ -249,7 +393,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
 
     private func apply(_ status: VideoEnhancementStatus, summary: String, note: String?, format: VideoFormatBox?) {
         if let note { Diagnostics.shared.record(.info, "enhance", note) }
-        if let format { self.format = format.format }
+        self.format = format?.format
         defer { announceDisplay() }
         #if DEBUG
         let frame = layer.frame, host = layer.superlayer
@@ -266,8 +410,9 @@ private protocol EnhancementEngine: AnyObject, Sendable {
 #if os(tvOS)
 /// In-between frames need the TV at 60 Hz, but AVKit's automatic display matching would switch it to the film's
 /// own 24 Hz and drop them, and AVKit refuses to turn that off once playback has begun. So on an Apple TV that can
-/// smooth, the player applies the display criteria itself: the video's own, as AVKit would, and while smoothing
-/// none, which leaves the TV in the mode chosen in Settings (normally 60 Hz).
+/// smooth, or with "Match Dynamic Range for HDR Only" on, the player applies the display criteria itself
+/// (`DisplayModeRule`): the video's own, as AVKit would, or none for an SDR video with that setting (#3835), which
+/// AVKit can't be told; and while smoothing, the rate of the frames drawn.
 @MainActor final class DisplayCriteriaKeeper {
     private weak var controller: AVPlayerViewController?
     private weak var enhancer: VideoEnhancer?
@@ -277,10 +422,14 @@ private protocol EnhancementEngine: AnyObject, Sendable {
     private var manager: AVDisplayManager?
     /// Gone with its player view: the enhancer's and the item's late news change nothing.
     private var closed = false
+    private weak var player: AVPlayer?
+    /// Watches a mode switch asked for while the item may already play (`resync`).
+    private var switchWatch: Task<Void, Never>?
 
     init(controller: AVPlayerViewController, player: AVPlayer, enhancer: VideoEnhancer) {
         self.controller = controller
         self.enhancer = enhancer
+        self.player = player
         controller.appliesPreferredDisplayCriteriaAutomatically = false
         observation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.apply() }
@@ -295,6 +444,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
             Diagnostics.shared.record(.info, "player", "qa display keeper closed inWindow=\(controller?.view.window != nil) asked=\(manager != nil)")
         }
         applying?.cancel()
+        switchWatch?.cancel(); switchWatch = nil
         observation = nil
         // Its own mode, on the manager it asked: one that a newer player view asked for since stays.
         if let asked = manager ?? controller?.view.window?.avDisplayManager { DisplayCriteria.withdraw(on: asked, by: self) }
@@ -303,6 +453,10 @@ private protocol EnhancementEngine: AnyObject, Sendable {
 
     private func apply() {
         guard !closed else { return }
+        #if os(tvOS)
+        // The black stand-in while mpv plays (`MPVStandInItem`) says nothing about the video: the mode stays.
+        if controller?.player?.currentItem is MPVStandInItem { return }
+        #endif
         applying?.cancel()
         // Smoothing: the rate the frames are drawn at. Otherwise the video's own criteria, as AVKit would.
         let request = enhancer?.displayRequest
@@ -310,7 +464,16 @@ private protocol EnhancementEngine: AnyObject, Sendable {
         let asset = request == nil ? controller?.player?.currentItem?.asset : nil
         applying = Task { [weak self] in
             var criteria = wanted
-            if let asset { criteria = try? await asset.load(.preferredDisplayCriteria) }
+            if let asset {
+                // With "Match Dynamic Range for HDR Only", an SDR picture leaves the TV in the mode chosen in Settings
+                // (#3835): asking for its own criteria switched a TV kept in HDR to SDR and back, black each time.
+                let hdrOnly = DisplayCriteria.hdrOnly
+                let hdr = hdrOnly ? await DisplayCriteria.showsHDR(asset) : false
+                guard !Task.isCancelled else { return }
+                let choice = DisplayModeRule.choose(smoothing: false, sourceHDR: hdr, hdrOnly: hdrOnly)
+                criteria = choice == .content ? try? await asset.load(.preferredDisplayCriteria) : nil
+                if hdrOnly { Diagnostics.shared.record(.info, "player", "display criteria hdrOnly hdr=\(hdr) asked=\(criteria != nil)") }
+            }
             // The HDR mode the player switched to before the item opened (`HDRDisplay`) stays until it stops.
             if criteria == nil, HDRDisplay.requested != nil { return }
             // The controller joins its window a moment after it is made.
@@ -321,11 +484,46 @@ private protocol EnhancementEngine: AnyObject, Sendable {
                     if let old = self.manager, old !== manager { DisplayCriteria.withdraw(on: old, by: self) }
                     self.manager = manager
                     DisplayCriteria.prefer(criteria, on: manager, by: self)
+                    if criteria != nil, self.switchWatch == nil { self.switchWatch = Task { [weak self] in await self?.resync(after: manager) } }
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
+    }
+
+    /// AVKit refuses a display mode switch once playback has begun; this player asks for it as the item opens, while the
+    /// item may already play (a drive that keeps up plays at once). With Match Frame Rate on, the TV then changes to the
+    /// video's 24, 25 or 50 Hz under a running sound clock, and on an Apple TV the sound stayed out of step with the
+    /// picture for the rest of the episode (#3951). Once such a switch is over, the player goes back to the very spot
+    /// it is at, which starts sound and picture together again. A switch over before playback began needs nothing.
+    private func resync(after manager: AVDisplayManager) async {
+        defer { switchWatch = nil }
+        let start = ContinuousClock.now
+        var began = false, whilePlaying = false
+        while start.duration(to: .now) < .seconds(10) {
+            guard !Task.isCancelled, !closed else { return }
+            if manager.isDisplayModeSwitchInProgress {
+                began = true
+                if player?.timeControlStatus == .playing { whilePlaying = true }
+            } else if began || start.duration(to: .now) > .milliseconds(1500) { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard began else { return }
+        let took = Int(start.duration(to: .now) / .milliseconds(1))
+        // Still opening or seeking (a resume): it starts after the switch, in step. Waits a moment for it to play on.
+        for _ in 0..<20 where player?.timeControlStatus != .playing {
+            guard !Task.isCancelled, !closed else { return }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard whilePlaying, !Task.isCancelled, !closed, let player = self.player, let item = player.currentItem, item.status == .readyToPlay,
+              player.timeControlStatus == .playing else {
+            Diagnostics.shared.record(.info, "player", "display mode switched ms=\(took) whilePlaying=\(whilePlaying)")
+            return
+        }
+        let at = player.currentTime()
+        let done = await player.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero)
+        Diagnostics.shared.record(.info, "player", "display mode switched ms=\(took) whilePlaying=true resynced=\(done) at=\(Int(at.seconds))s")
     }
 }
 #endif
@@ -340,7 +538,7 @@ struct EnhancedVideoSurface: View {
     /// watch page it keeps to its frame, so the enhanced picture must too.
     var bleeds = true
     var body: some View {
-        if VideoEnhancement.canUpscale || VideoEnhancement.canSmooth {
+        if VideoEnhancement.supported {
             // The same area as AVKit's own picture: inside the safe area (under the Mac's title bar) the fitted
             // picture came out smaller than AVKit's, and under the status bar above a watch page's player it came out
             // taller and higher; either way AVKit's picture showed around its edges.
@@ -365,6 +563,7 @@ struct EnhancedVideoSurface: View {
             super.init(frame: .zero)
             wantsLayer = true
             layer?.addSublayer(enhancer.layer)
+            enhancer.setSurface(self)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -403,6 +602,7 @@ struct EnhancedVideoSurface: View {
             isUserInteractionEnabled = false
             backgroundColor = .clear
             layer.addSublayer(enhancer.layer)
+            enhancer.setSurface(self)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         override func layoutSubviews() {
@@ -452,6 +652,9 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     private var scaler: Stage?
     private var interpolator: Stage?
     private var wanted: (scale: String?, smooth: String?) = (nil, nil)
+    /// Anime4K or Waifu2x in place of Apple's scaler (`options.upscaler`), and the chain wanted now.
+    private var aiScaler: AIScaler?
+    private var wantedAI: String?
     private var starting: Set<String> = []
     /// Configurations that failed or ran too slowly, not tried again for this item.
     private var refused: Set<String> = []
@@ -488,6 +691,8 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     /// Paused on an in-between frame, the picture would stay on it; the latest real frame replaces it.
     private var latestReal: CMSampleBuffer?
     private var showingReal = true
+    /// A flush waiting for the main thread (true: it also clears the picture). Frames stay in `pending` until it ran.
+    private var flushWaiting: Bool?
     private var presentTimer: DispatchSourceTimer?
     /// The marker is read on a queue of its own: `queue` is busy for most of each frame while processing.
     private let probeQueue = DispatchQueue(label: "com.tvbox.video-enhancement.probe", qos: .userInteractive)
@@ -495,8 +700,13 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
 
     /// Keeps still parts of in-between frames (subtitles, logos, background) at the video's own sharpness.
     private var stillRegions: StillRegions?
+    /// Makes SDR frames HLG HDR; nil until its shader is compiled, or where it can't be.
+    private var converter: HDRConverter?
+    /// Conversions that failed in a row, and whether this item gave up on converting (too slow or failing).
+    private var convertFailures = 0
+    private var convertRuledOut = false
     /// Seconds spent per step since the item started (QA).
-    private var timing = (shrink: 0.0, interpolate: 0.0, compose: 0.0, scale: 0.0)
+    private var timing = (shrink: 0.0, interpolate: 0.0, compose: 0.0, scale: 0.0, convert: 0.0)
 
     init(renderer: AVSampleBufferVideoRenderer, report: @escaping @Sendable (VideoEnhancementStatus, String, String?, VideoFormatBox?) -> Void) {
         self.renderer = renderer
@@ -504,15 +714,38 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         // Compiling the shader takes a moment: off the frame queue.
         setup.async { [weak self] in
             let regions = StillRegions()
-            self?.queue.async { [weak self] in self?.stillRegions = regions }
+            let converter = HDRConverter()
+            self?.queue.async { [weak self] in self?.stillRegions = regions; self?.converter = converter }
         }
     }
 
     deinit { timer?.cancel(); probeTimer?.cancel(); presentTimer?.cancel() }
 
+    /// The layer's flush commits a Core Animation transaction, which lays out the views around the layer. Off the main
+    /// thread UIKit throws "Modifications to the layout engine must not be performed from a background thread" (tvOS 26,
+    /// flushing a renderer that needed it to resume decoding), so it runs there: once, however often it was asked meanwhile.
     private func flush(removingImage: Bool = false) {
-        pendingLock.lock(); pending.removeAll(); latestReal = nil; showingReal = true; pendingLock.unlock()
-        if removingImage { renderer.flush(removingDisplayedImage: true, completionHandler: nil) } else { renderer.flush() }
+        pendingLock.lock()
+        pending.removeAll(); latestReal = nil; showingReal = true
+        let waiting = flushWaiting != nil
+        flushWaiting = (flushWaiting ?? false) || removingImage
+        pendingLock.unlock()
+        guard !waiting else { return }
+        DispatchQueue.main.async { [weak self] in self?.flushWaitingFlush() }
+    }
+
+    /// On the main thread. Nothing reached the layer since the flush was asked for, so one flush does, unless clearing the
+    /// picture was asked for while a plain one ran.
+    private func flushWaitingFlush() {
+        var cleared: Bool?
+        while true {
+            pendingLock.lock()
+            let removing = flushWaiting ?? false
+            if let cleared, cleared || !removing { flushWaiting = nil; pendingLock.unlock(); return }
+            pendingLock.unlock()
+            if removing { renderer.flush(removingDisplayedImage: true, completionHandler: nil) } else { renderer.flush() }
+            cleared = removing
+        }
     }
 
     /// Every 2 ms: the newest frame whose time has come (a few ms early, for the next refresh) goes to the layer.
@@ -520,6 +753,8 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         let due = CMTimebaseGetTime(renderer.timebase).seconds + 0.004
         let paused = CMTimebaseGetRate(renderer.timebase) == 0
         pendingLock.lock()
+        // Frames for after a flush wait for it, or it would take them off the layer too.
+        guard flushWaiting == nil else { return pendingLock.unlock() }
         var ready: (sample: CMSampleBuffer, real: Bool)?
         var skipped = 0
         while let first = pending.first, CMSampleBufferGetPresentationTimeStamp(first.sample).seconds <= due {
@@ -541,10 +776,11 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         queue.async { [self] in
             self.output = output
             timebaseReady = false
-            previous = nil; interval = nil; hdr = false; slow = 0; workBudget = 1280 * 720
+            previous = nil; interval = nil; lastFormat = nil; hdr = false; slow = 0; workBudget = 1280 * 720
             limitedFor = 0; smoothingRuledOut = false
-            scaler = nil; interpolator = nil; refused = []
-            counts = (0, 0, 0, 0, 0, 0, 0); timing = (0, 0, 0, 0)
+            scaler = nil; interpolator = nil; aiScaler = nil; wantedAI = nil; refused = []
+            convertFailures = 0; convertRuledOut = false
+            counts = (0, 0, 0, 0, 0, 0, 0); timing = (0, 0, 0, 0, 0)
             flush(removingImage: true)
             update(VideoEnhancementStatus())
             if output == nil { presentTimer?.cancel(); presentTimer = nil }
@@ -567,7 +803,16 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     }
 
     func setOptions(_ options: VideoEnhancementOptions) {
-        queue.async { [self] in self.options = options }
+        queue.async { [self] in
+            let old = self.options
+            self.options = options
+            // Another choice of what runs: Smooth Motion dropped as too slow beside Anime4K gets a fresh try once that is
+            // off, instead of staying off for the rest of the video while its menu still showed it on.
+            if (old.upscale, old.upscaler, old.chains, old.smooth, old.hdr) != (options.upscale, options.upscaler, options.chains, options.smooth, options.hdr) {
+                refused = refused.filter { !$0.hasPrefix("smooth ") }
+                slow = 0; limitedFor = 0
+            }
+        }
     }
 
     func setTimebaseReady(_ ready: Bool) {
@@ -607,12 +852,16 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     }
 
     private func handle(_ frame: Frame, output: AVPlayerItemVideoOutput) {
-        guard options.upscale || options.smooth else { return update(VideoEnhancementStatus()) }
+        guard options.upscale || options.smooth || options.hdr else { return update(VideoEnhancementStatus()) }
         if Self.isHDR(frame.buffer) {
-            // Processing is 8-bit SDR; HDR keeps AVKit's own picture and the TV's HDR mode.
-            if !hdr { hdr = true; update(VideoEnhancementStatus(), note: "hdr source, left to AVKit") }
+            // Processing is 8-bit SDR; HDR keeps AVKit's own picture and the TV's HDR mode (and needs no converting).
+            let entered = !hdr
+            hdr = true
+            previous = nil; interval = nil; lastFormat = nil
+            update(VideoEnhancementStatus(), note: entered ? "hdr source, left to AVKit" : nil)
             return
         }
+        if hdr { hdr = false; previous = nil; interval = nil; lastFormat = nil }
         counts.frames += 1
         let width = CVPixelBufferGetWidth(frame.buffer), height = CVPixelBufferGetHeight(frame.buffer)
         if let last = previous {
@@ -641,14 +890,16 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
 
         let started = CACurrentMediaTime()
         var current = frame
-        // A big picture is interpolated from a smaller copy: only the in-between frames are drawn at that size.
-        let shrinks = work != (width, height)
+        // The interpolator works from a copy of a picture it can't take as it is: a big one is interpolated from a
+        // smaller copy (only the in-between frames are drawn at that size), and one laid out otherwise than it asks
+        // from a copy laid out its way (#2781).
+        let copies = interpolator.map { !$0.takes(frame.buffer) } ?? false
         let shrinking = CACurrentMediaTime()
-        if shrinks, let interpolator { current.work = shrink(frame.buffer, with: interpolator) }
+        if copies, let interpolator { current.work = interpolator.copy(frame.buffer) }
         timing.shrink += CACurrentMediaTime() - shrinking
         var frames = [current]
         let smoothing = interpolator != nil && smoothable
-        if smoothing, let interpolator, let last = previous, !shrinks || (last.work != nil && current.work != nil) {
+        if smoothing, let interpolator, let last = previous, !copies || (last.work != nil && current.work != nil) {
             // Across a cut the two frames show different shots, and morphing one into the other gives a
             // scrambled mix of both: hold each shot instead, as TVs do.
             let change = Self.sceneChange(last.work ?? last.buffer, current.work ?? current.buffer)
@@ -658,7 +909,22 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
             if let made = interpolate(from: last, to: current, with: interpolator, cut: cut) { frames = made }
             else { failed(interpolator) }
         }
-        let upscaling = scaler != nil
+        // The in-between frames' own share, which alone decides whether this device can smooth this size.
+        let smoothSpent = CACurrentMediaTime() - started
+        let upscaling = scaler != nil || aiScaler != nil
+        // The one that takes this frame's size: a scaler made for the size before a change passes frames through.
+        let upscaler: VideoUpscaler? = if let aiScaler, aiScaler.accepts(frame.buffer) { aiScaler.kind }
+            else if let scaler, scaler.accepts(frame.buffer) { .apple } else { nil }
+        if let aiScaler {
+            let began = CACurrentMediaTime()
+            frames = frames.map { source in
+                guard aiScaler.accepts(source.buffer) else { return source }
+                if let scaled = aiScaler.scale(source.buffer) { return Frame(buffer: scaled, time: source.time, real: source.real) }
+                failed(aiScaler)
+                return source
+            }
+            timing.scale += CACurrentMediaTime() - began
+        }
         if let scaler {
             frames = frames.map { source in
                 guard scaler.accepts(source.buffer) else { return source }
@@ -667,14 +933,36 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
                 return source
             }
         }
+        // Last, on the frames as drawn: the processors take 8-bit SDR, and converting is cheapest done once per frame shown.
+        var converting = false
+        // Upscaled by Anime4K or Waifu2x, frames are BGRA, which the converter doesn't take.
+        if options.hdr, !convertRuledOut, aiScaler == nil, let converter {
+            let converted = CACurrentMediaTime()
+            if let made = converter.convert(frames.map(\.buffer), strength: options.hdrStrength) {
+                frames = zip(frames, made).map { Frame(buffer: $1, time: $0.time, real: $0.real) }
+                converting = true
+                convertFailures = 0
+            } else {
+                convertFailures += 1
+                if convertFailures >= 30 {
+                    convertRuledOut = true
+                    note("sdr to hdr failed \(convertFailures) frames in a row (\(Self.fourCC(frame.buffer))), dropped")
+                }
+            }
+            timing.convert += CACurrentMediaTime() - converted
+        }
         let spent = CACurrentMediaTime() - started
         counts.busy += spent
         if counts.frames % 15 == 0 { inspect() } else { inspection = nil }
         previous = current
-        update(VideoEnhancementStatus(upscaling: upscaling, smoothing: smoothing, sourceRate: interval.map { (100 / $0).rounded() / 100 } ?? 0))
-        budget(spent)
-        guard status.active, timebaseReady else { return }
-        enqueue(frames, now: output.itemTime(forHostTime: CACurrentMediaTime()).seconds)
+        let next = VideoEnhancementStatus(upscaling: upscaling, upscaler: upscaler, smoothing: smoothing, sourceRate: interval.map { (100 / $0).rounded() / 100 } ?? 0,
+                                          converting: converting)
+        if next.active, timebaseReady {
+            enqueue(frames, now: output.itemTime(forHostTime: CACurrentMediaTime()).seconds, upscaling: upscaling)
+        }
+        // Report the format just queued, so HDR mode changes never use the previous SDR format.
+        update(next)
+        budget(spent, smoothing: smoothSpent)
     }
 
     /// Whether the source is slow enough to gain from in-between frames (24–30 fps, up to 47).
@@ -693,17 +981,18 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         return rate > 1 ? interval / rate : interval
     }
 
-    private func enqueue(_ frames: [Frame], now: Double) {
+    private func enqueue(_ frames: [Frame], now: Double, upscaling: Bool) {
         for (index, frame) in frames.enumerated() {
             // A frame already past its turn would only flash; the last one still shows the newest picture.
             if frame.time.seconds < now - 1 / options.outputRate, index < frames.count - 1 { counts.late += 1; continue }
             // isReadyForMoreMediaData is advice for a source that could run ahead; frames here arrive at
             // playback speed, at most a few dozen milliseconds early, so the queue stays short.
             var buffer = frame.buffer
-            if options.mark {
+            // The marker is drawn and read as 8-bit luma: converted frames go without it.
+            if options.mark, CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
                 // A source frame is shared with AVKit's own picture, so it is marked on a copy.
-                if !status.upscaling, let copy = markCopy(buffer) { buffer = copy }
-                if status.upscaling || buffer !== frame.buffer { Self.mark(buffer, index: counts.shown) }
+                if !upscaling, let copy = markCopy(buffer) { buffer = copy }
+                if upscaling || buffer !== frame.buffer { Self.mark(buffer, index: counts.shown) }
             }
             do {
                 let format = try CMVideoFormatDescription(imageBuffer: buffer)
@@ -904,20 +1193,10 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         return work()
     }
 
-    private func shrink(_ buffer: CVPixelBuffer, with stage: Stage) -> CVPixelBuffer? {
-        if shrinker == nil {
-            var session: VTPixelTransferSession?
-            VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &session)
-            shrinker = session
-        }
-        guard let shrinker, let small = stage.makeBuffer(), VTPixelTransferSessionTransferImage(shrinker, from: buffer, to: small) == noErr else { return nil }
-        CVBufferPropagateAttachments(buffer, small)
-        return small
-    }
-
     private func scale(_ frame: Frame, with stage: Stage) -> Frame? {
         guard let buffer = stage.makeBuffer(),
-              let source = VTFrameProcessorFrame(buffer: frame.buffer, presentationTimeStamp: frame.time),
+              let input = stage.takes(frame.buffer) ? frame.buffer : stage.copy(frame.buffer),
+              let source = VTFrameProcessorFrame(buffer: input, presentationTimeStamp: frame.time),
               let destination = VTFrameProcessorFrame(buffer: buffer, presentationTimeStamp: frame.time),
               stage.run(VTLowLatencySuperResolutionScalerParameters(sourceFrame: source, destinationFrame: destination)) else { return nil }
         CVBufferPropagateAttachments(frame.buffer, buffer)
@@ -928,7 +1207,11 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
 
     /// Starts the processors this source needs and drops the ones it no longer does.
     private func prepare(width: Int, height: Int, work: (width: Int, height: Int), format: OSType) {
-        let factor = options.upscale ? Self.scaleFactor(width: width, height: height, target: options.target) : nil
+        let factor = options.upscale && options.upscaler == .apple ? Self.scaleFactor(width: width, height: height, target: options.target) : nil
+        let ai = options.upscale && options.upscaler != .apple ? aiChoice(width: width, height: height) : nil
+        wantedAI = ai?.key
+        if aiScaler?.key != ai?.key { aiScaler = nil }
+        if let ai, aiScaler == nil { startAI(ai.key, models: ai.models, width: width, height: height) }
         let scaleKey = factor.map { "scale \(width)x\(height) x\($0)" }
         let tooFast = shownInterval.map { $0 <= 1 / 47.0 } ?? false
         let smoothKey = options.smooth && !tooFast && !smoothingRuledOut && Self.interpolationFits(width: work.width, height: work.height)
@@ -987,6 +1270,55 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         }
     }
 
+    /// The model chain to upscale with: the first of `options.chains` that suits the picture and wasn't dropped for
+    /// this video (too slow, failing), or nil when the picture needs no upscaling.
+    private func aiChoice(width: Int, height: Int) -> (key: String, models: [URL])? {
+        guard options.target.width > 0, options.target.height > 0, width > 0, height > 0 else { return nil }
+        let need = min(options.target.width / CGFloat(width), options.target.height / CGFloat(height))
+        guard need > 1.05 else { return nil }
+        for models in options.chains {
+            // Waifu2x is the heavier network: about 75 ms for a 720p frame on an M5 (tiles on the Neural Engine), so
+            // past 540p it can't keep up with video anywhere, and bigger pictures go straight to Anime4K.
+            if models.contains(where: { $0.pathExtension == "mlmodelc" }), width * height > 960 * 544 { continue }
+            let key = models.map { $0.deletingPathExtension().lastPathComponent }.joined(separator: "+") + " \(width)x\(height) x2"
+            if refused.contains(key) { continue }
+            return (key, models)
+        }
+        return nil
+    }
+
+    private func startAI(_ key: String, models: [URL], width: Int, height: Int) {
+        guard !starting.contains(key) else { return }
+        starting.insert(key)
+        setup.async { [weak self] in
+            let began = CACurrentMediaTime()
+            let result = Result { try AIScaler(key: key, models: models, width: width, height: height) }
+            let took = Int((CACurrentMediaTime() - began) * 1000)
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                starting.remove(key)
+                switch result {
+                case .success(let made):
+                    guard wantedAI == key else { return }
+                    aiScaler = made
+                    note("\(key) started in \(took) ms")
+                case .failure(let error):
+                    refused.insert(key)
+                    note("\(key) unavailable: \(Diagnostics.describe(error))")
+                }
+            }
+        }
+    }
+
+    private func failed(_ stage: AIScaler) {
+        counts.failed += 1
+        stage.failures += 1
+        guard stage.failures >= 10 else { return }
+        refused.insert(stage.key)
+        if aiScaler === stage { aiScaler = nil }
+        note("\(stage.key) dropped after repeated failures (\(stage.successes) worked; \(stage.lastError ?? "no buffer"))")
+    }
+
     /// A processor that keeps failing (some systems accept a size at start and then refuse every frame) is dropped.
     private func failed(_ stage: Stage) {
         counts.failed += 1
@@ -1002,23 +1334,37 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     }
 
     /// When the work takes most of a frame's time, the device can't keep up: give up upscaling first, then smoothing.
-    private func budget(_ spent: Double) {
+    private func budget(_ spent: Double, smoothing: Double) {
         let allowance = (interval ?? 1 / 30.0) * 0.92
         slow = spent > allowance ? slow + 1 : max(0, slow - 1)
         guard slow > 45 else { return }
         slow = 0
-        if let scaler {
+        if let aiScaler {
+            // The next chain (Waifu2x to Anime4K, Anime4K to its lighter network) takes over at the next frame.
+            refused.insert(aiScaler.key); self.aiScaler = nil
+            note("\(aiScaler.key) too slow (\(Int(spent * 1000)) ms a frame), dropped")
+        } else if let scaler {
             refused.insert(scaler.key); self.scaler = nil
             note("\(scaler.key) too slow (\(Int(spent * 1000)) ms a frame), dropped")
+        } else if interpolator == nil, status.converting {
+            convertRuledOut = true
+            note("sdr to hdr too slow (\(Int(spent * 1000)) ms a frame), dropped")
         } else if let interpolator {
             refused.insert(interpolator.key); self.interpolator = nil
-            let pixels = limitedFor, tried = workBudget
-            Self.limits.withLock { $0.tooSlow(pixels: pixels, budget: tried, now: CACurrentMediaTime()) }
-            if workBudget > 960 * 540 {
-                workBudget = 960 * 540
-                note("\(interpolator.key) too slow (\(Int(spent * 1000)) ms a frame), trying 540p")
+            let times = "\(Int(spent * 1000)) ms a frame, \(Int(smoothing * 1000)) of them smoothing"
+            // Remembered for this device (`SmoothingLimits`) only when the in-between frames alone ran over: the rest of the
+            // frame's work is what was slow otherwise, and the next video shouldn't lose Smooth Motion for it.
+            let alone = smoothing > allowance
+            let pixels = limitedFor
+            // A copy smaller than the picture helps only when the picture is bigger than 540p.
+            if alone && workBudget > SmoothingLimits.reduced && pixels > SmoothingLimits.reduced {
+                let tried = workBudget
+                Self.limits.withLock { $0.tooSlow(pixels: pixels, budget: tried, now: CACurrentMediaTime()) }
+                workBudget = SmoothingLimits.reduced
+                note("\(interpolator.key) too slow (\(times)), trying 540p")
             } else {
-                note("\(interpolator.key) too slow (\(Int(spent * 1000)) ms a frame), dropped")
+                if alone { Self.limits.withLock { $0.tooSlow(pixels: pixels, budget: SmoothingLimits.reduced, now: CACurrentMediaTime()) } }
+                note("\(interpolator.key) too slow (\(times)), dropped\(alone ? "" : " for this video")")
             }
         }
     }
@@ -1051,11 +1397,12 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     /// The SDK marks the size query 27.0, but iOS 27.0 lacks its Swift wrappers: calling them jumped to address 0
     /// (crash report e8d4f2a2b133). The Objective-C methods are asked for by selector instead, once; 0 means unsupported.
     private static let interpolationLimit: (side: Int, pixels: Int)? = {
-        // This fork builds with Xcode 26.6, whose SDK has no tvOS 27 symbol for this query, so it cannot be
-        // compiled in. Returning nil makes `interpolationFits` use the 1280x720 ceiling the comment above
-        // documents as the safe path — exactly what every device below tvOS 27 does anyway.
-        // Restore the selector-based query once the build moves to Xcode 27.
-        nil
+        guard #available(macOS 27, iOS 27, tvOS 27, *) else { return nil }
+        let type = VTLowLatencyFrameInterpolationConfiguration.self
+        guard type.responds(to: #selector(VTLowLatencyFrameInterpolationConfiguration.__maximumDimension(forSpatialScaleFactor:))),
+              type.responds(to: #selector(VTLowLatencyFrameInterpolationConfiguration.__maximumPixelCount(forSpatialScaleFactor:)))
+        else { return nil }
+        return (type.__maximumDimension(forSpatialScaleFactor: 1), type.__maximumPixelCount(forSpatialScaleFactor: 1))
     }()
 
     private static func isHDR(_ buffer: CVPixelBuffer) -> Bool {
@@ -1100,7 +1447,7 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
 
     private var summary: String {
         let average = counts.frames > 0 ? counts.busy / Double(counts.frames) * 1000 : 0
-        let parts = [scaler?.key, interpolator?.key, hdr ? "hdr" : nil].compactMap { $0 }
+        let parts = [scaler?.key, aiScaler?.key, interpolator?.key, status.converting ? "sdr to hdr" : nil, hdr ? "hdr" : nil].compactMap { $0 }
         return (parts.isEmpty ? "idle" : parts.joined(separator: ", "))
             + String(format: " · %.1f → %.1f fps", interval.map { 1 / $0 } ?? 0, drawnRate)
             + rendererState
@@ -1108,8 +1455,9 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
                                      distance.previous / Double(max(1, distance.count)), distance.current / Double(max(1, distance.count)),
                                      distance.between / Double(max(1, distance.count)))
                            + String(format: " · luma prev %.1f mid %.1f next %.1f ", brightness.previous, brightness.middle, brightness.current) + brightness.range : "")
-            + String(format: " · shrink %.1f interp %.1f compose %.1f ms", timing.shrink / Double(max(1, counts.frames)) * 1000,
-                            timing.interpolate / Double(max(1, counts.frames)) * 1000, timing.compose / Double(max(1, counts.frames)) * 1000)
+            + String(format: " · shrink %.1f interp %.1f compose %.1f scale %.1f convert %.1f ms", timing.shrink / Double(max(1, counts.frames)) * 1000,
+                            timing.interpolate / Double(max(1, counts.frames)) * 1000, timing.compose / Double(max(1, counts.frames)) * 1000,
+                            timing.scale / Double(max(1, counts.frames)) * 1000, timing.convert / Double(max(1, counts.frames)) * 1000)
             + String(format: " · in %d shown %d late %d failed %d cuts %d (max %.2f/%.0f) · %.1f ms, lead %.0f ms", counts.frames, counts.shown, counts.late,
                             counts.failed, counts.cuts, changeMax.histogram, changeMax.difference, average, counts.shown > 0 ? counts.lead / Double(counts.shown) * 1000 : 0)
     }
@@ -1188,7 +1536,7 @@ private final class StillRegions: @unchecked Sendable {
         encoder.setTexture(planes[0][0], index: 0); encoder.setTexture(planes[0][1], index: 1); encoder.setTexture(map, index: 2)
         var threshold = Self.threshold
         encoder.setBytes(&threshold, length: MemoryLayout<Float>.size, index: 0)
-        encoder.dispatchThreads(MTLSize(width: map.width, height: map.height, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        encoder.dispatchGrid(width: map.width, height: map.height)
         var outputs: [CVPixelBuffer] = []
         encoder.setComputePipelineState(blend)
         for (buffer, phase) in zip(made, phases) {
@@ -1199,7 +1547,7 @@ private final class StillRegions: @unchecked Sendable {
                 for (index, item) in [planes[plane][0], planes[plane][1], madeTexture, map, target].enumerated() { encoder.setTexture(item, index: index) }
                 var value = phase
                 encoder.setBytes(&value, length: MemoryLayout<Float>.size, index: 0)
-                encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+                encoder.dispatchGrid(width: target.width, height: target.height)
             }
             CVBufferPropagateAttachments(previous, out)
             outputs.append(out)
@@ -1246,6 +1594,176 @@ private final class StillRegions: @unchecked Sendable {
     }
 }
 
+private extension MTLComputeCommandEncoder {
+    /// A thread per point of a `width` x `height` grid, in whole 16x16 groups; each kernel returns early outside its
+    /// texture. `dispatchThreads` would need non-uniform threadgroups, which the A8 and A10X in Apple TV HD and
+    /// Apple TV 4K (1st generation) lack: there Metal throws "API is not supported" and the app quits.
+    func dispatchGrid(width: Int, height: Int) {
+        dispatchThreadgroups(MTLSize(width: (width + 15) / 16, height: (height + 15) / 16, depth: 1),
+                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+    }
+}
+
+/// SDR frames made HLG HDR, so an HDR screen shows them with brighter highlights (#3494). One Metal pass per frame,
+/// a thread per 2x2 block of pixels: 8-bit BT.709 (or 601) YCbCr in, decoded to display light with the SDR
+/// reference display's 2.4 gamma, moved to BT.2020 primaries and lifted by an inverse tone map that keeps SDR
+/// white near HDR reference white (BT.2408, 203 of 1,000 nits) and stretches only the brightest part of the picture
+/// towards the peak, as far as the chosen `HDRStrength` says; then HLG encoded (BT.2100, with its 1.2 system gamma undone) into 10-bit BT.2020 YCbCr.
+@available(macOS 26, iOS 26, tvOS 26, *)
+final class HDRConverter: @unchecked Sendable {
+    private static let shader = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Params {
+        float4 decode;      // luma offset, luma scale, chroma offset, chroma scale
+        float4 matrix;      // Cr to R, Cb to G, Cr to G, Cb to B
+        float4 row0, row1, row2;    // source primaries to BT.2020, in linear light
+        float4 curve;       // knee, strength, reference white (of the HDR peak)
+    };
+    static float oetf(float e) {
+        const float a = 0.17883277, b = 0.28466892, c = 0.55991073;
+        return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : a * log(12.0 * e - b) + c;
+    }
+    kernel void convert(texture2d<float, access::read> lumaIn [[texture(0)]], texture2d<float, access::read> chromaIn [[texture(1)]],
+                        texture2d<float, access::write> lumaOut [[texture(2)]], texture2d<float, access::write> chromaOut [[texture(3)]],
+                        constant Params &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+        if (gid.x >= chromaOut.get_width() || gid.y >= chromaOut.get_height()) return;
+        float2 c = (chromaIn.read(gid).rg - p.decode.z) * p.decode.w;
+        uint2 size = uint2(lumaOut.get_width(), lumaOut.get_height());
+        float2 sum = float2(0.0);
+        float count = 0.0;
+        for (uint dy = 0; dy < 2; dy++) for (uint dx = 0; dx < 2; dx++) {
+            uint2 pos = gid * 2 + uint2(dx, dy);
+            if (pos.x >= size.x || pos.y >= size.y) continue;
+            float y = (lumaIn.read(pos).r - p.decode.x) * p.decode.y;
+            float3 rgb = clamp(float3(y + p.matrix.x * c.y, y - p.matrix.y * c.x - p.matrix.z * c.y, y + p.matrix.w * c.x), float3(0.0), float3(1.0));
+            float3 light = pow(rgb, float3(2.4));
+            light = max(float3(dot(p.row0.xyz, light), dot(p.row1.xyz, light), dot(p.row2.xyz, light)), float3(0.0));
+            float lum = dot(float3(0.2627, 0.6780, 0.0593), light);
+            float lift = max(0.0, (lum - p.curve.x) / (1.0 - p.curve.x));
+            float target = p.curve.z * lum + (1.0 - p.curve.z) * p.curve.y * lift * lift;
+            // Display light of that luminance, back to HLG scene light: the display applies Ys^0.2 on top.
+            float3 scene = lum > 1e-5 ? light * (target / lum) * pow(max(target, 1e-5), -0.2 / 1.2) : float3(0.0);
+            float peak = max(scene.r, max(scene.g, scene.b));
+            if (peak > 1.0) scene /= peak;
+            float3 e = float3(oetf(scene.r), oetf(scene.g), oetf(scene.b));
+            float luma = dot(float3(0.2627, 0.6780, 0.0593), e);
+            sum += float2((e.b - luma) / 1.8814, (e.r - luma) / 1.4746);
+            count += 1.0;
+            // 10-bit narrow range codes in the top bits of 16.
+            lumaOut.write(float4(round(clamp(64.0 + 876.0 * luma, 64.0, 940.0)) * 64.0 / 65535.0), pos);
+        }
+        float2 chroma = sum / max(count, 1.0);
+        chromaOut.write(float4(round(clamp(512.0 + 896.0 * chroma, 64.0, 960.0)) * 64.0 / 65535.0, 0.0, 1.0), gid);
+    }
+    """
+    private struct Params {
+        var decode: SIMD4<Float>
+        var matrix: SIMD4<Float>
+        var row0: SIMD4<Float>
+        var row1: SIMD4<Float>
+        var row2: SIMD4<Float>
+        var curve: SIMD4<Float>
+    }
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLComputePipelineState
+    private let cache: CVMetalTextureCache
+    private var pool: (width: Int, height: Int, pool: CVPixelBufferPool)?
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let library = try? device.makeLibrary(source: Self.shader, options: nil),
+              let pipeline = library.makeFunction(name: "convert").flatMap({ try? device.makeComputePipelineState(function: $0) }) else { return nil }
+        var cache: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess, let cache else { return nil }
+        self.queue = queue; self.pipeline = pipeline; self.cache = cache
+    }
+
+    /// Every frame in one GPU submission; nil when any of it fails or a frame isn't 8-bit 4:2:0.
+    func convert(_ buffers: [CVPixelBuffer], strength: HDRStrength = .standard) -> [CVPixelBuffer]? {
+        guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return nil }
+        encoder.setComputePipelineState(pipeline)
+        var textures: [CVMetalTexture] = []   // kept until the GPU is done
+        var outputs: [CVPixelBuffer] = []
+        for buffer in buffers {
+            let format = CVPixelBufferGetPixelFormatType(buffer)
+            let transfer = CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nil) as? String
+            guard transfer != kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String,
+                  transfer != kCVImageBufferTransferFunction_ITU_R_2100_HLG as String,
+                  CVPixelBufferGetPlaneCount(buffer) == 2,
+                  format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                  let out = makeBuffer(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)),
+                  let lumaIn = texture(buffer, 0, .r8Unorm, &textures), let chromaIn = texture(buffer, 1, .rg8Unorm, &textures),
+                  let lumaOut = texture(out, 0, .r16Unorm, &textures), let chromaOut = texture(out, 1, .rg16Unorm, &textures)
+            else { encoder.endEncoding(); return nil }
+            var params = Self.params(for: buffer, fullRange: format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, curve: strength.curve)
+            for (index, item) in [lumaIn, chromaIn, lumaOut, chromaOut].enumerated() { encoder.setTexture(item, index: index) }
+            encoder.setBytes(&params, length: MemoryLayout<Params>.stride, index: 0)
+            encoder.dispatchGrid(width: chromaOut.width, height: chromaOut.height)
+            CVBufferRemoveAllAttachments(out)
+            CVBufferPropagateAttachments(buffer, out)
+            CVBufferSetAttachment(out, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+            CVBufferSetAttachment(out, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG, .shouldPropagate)
+            CVBufferSetAttachment(out, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+            CVBufferRemoveAttachment(out, kCVImageBufferGammaLevelKey)
+            CVBufferRemoveAttachment(out, kCVImageBufferICCProfileKey)
+            outputs.append(out)
+        }
+        encoder.endEncoding()
+        commands.commit()
+        commands.waitUntilCompleted()
+        withExtendedLifetime(textures) {}
+        return commands.status == .completed ? outputs : nil
+    }
+
+    /// How to read this frame: its range, its matrix (BT.601 for SD video tagged so, BT.709 otherwise) and its primaries.
+    /// `curve` is where the highlight lift starts, how far it takes SDR peak white and reference white (`HDRStrength`).
+    private static func params(for buffer: CVPixelBuffer, fullRange: Bool, curve: SIMD4<Float>) -> Params {
+        let attachments = CVBufferCopyAttachments(buffer, .shouldPropagate) as? [String: Any]
+        let matrix = attachments?[kCVImageBufferYCbCrMatrixKey as String] as? String
+        let primaries = attachments?[kCVImageBufferColorPrimariesKey as String] as? String
+        let decode = fullRange ? SIMD4<Float>(0, 1, 128 / 255, 1) : SIMD4<Float>(16 / 255, 255 / 219, 128 / 255, 255 / 224)
+        let coefficients: SIMD4<Float>
+        if matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String {
+            coefficients = [1.402, 0.344136, 0.714136, 1.772]
+        } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String {
+            coefficients = [1.4746, 0.164553, 0.571353, 1.8814]
+        } else {
+            coefficients = [1.5748, 0.187324, 0.468124, 1.8556]
+        }
+        if primaries == kCVImageBufferColorPrimaries_ITU_R_2020 as String {
+            return Params(decode: decode, matrix: coefficients, row0: [1, 0, 0, 0], row1: [0, 1, 0, 0], row2: [0, 0, 1, 0], curve: curve)
+        }
+        return Params(decode: decode, matrix: coefficients, row0: [0.6274, 0.3293, 0.0433, 0], row1: [0.0691, 0.9195, 0.0114, 0],
+                      row2: [0.0164, 0.0880, 0.8956, 0], curve: curve)
+    }
+
+    private func texture(_ buffer: CVPixelBuffer, _ plane: Int, _ format: MTLPixelFormat, _ keep: inout [CVMetalTexture]) -> MTLTexture? {
+        var made: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, buffer, nil, format,
+                                                  CVPixelBufferGetWidthOfPlane(buffer, plane), CVPixelBufferGetHeightOfPlane(buffer, plane), plane, &made)
+        guard let made, let texture = CVMetalTextureGetTexture(made) else { return nil }
+        keep.append(made)
+        return texture
+    }
+
+    private func makeBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        if pool?.width != width || pool?.height != height {
+            var made: CVPixelBufferPool?
+            let attributes: [String: Any] = [kCVPixelBufferWidthKey as String: width, kCVPixelBufferHeightKey as String: height,
+                                             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                                             kCVPixelBufferIOSurfacePropertiesKey as String: [String: String](),
+                                             kCVPixelBufferMetalCompatibilityKey as String: true]
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &made)
+            pool = made.map { (width, height, $0) }
+        }
+        guard let pool else { return nil }
+        var buffer: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool.pool, &buffer)
+        return buffer
+    }
+}
+
 /// One running processor and the pool its output frames come from.
 @available(macOS 26, iOS 26, tvOS 26, *)
 private final class Stage: @unchecked Sendable {
@@ -1259,12 +1777,19 @@ private final class Stage: @unchecked Sendable {
     let source: (width: Int, height: Int)
     private let processor = VTFrameProcessor()
     private let pool: CVPixelBufferPool
+    /// How the processor wants its source frames laid out, and copies made that way of frames that aren't.
+    private let sourceAttributes: [String: Any]
+    private let format: OSType
+    private var sourcePool: CVPixelBufferPool?
+    private var transfer: VTPixelTransferSession?
 
     init(key: String, kind: EnhancementHealth.Kind, configuration: any VTFrameProcessorConfiguration, destination: [String: Any],
          source: (width: Int, height: Int), width: Int, height: Int, format: OSType) throws {
         self.key = key
         self.kind = kind
         self.source = source
+        self.format = format
+        sourceAttributes = configuration.sourcePixelBufferAttributes
         var attributes = destination
         attributes[kCVPixelBufferWidthKey as String] = width
         attributes[kCVPixelBufferHeightKey as String] = height
@@ -1287,6 +1812,36 @@ private final class Stage: @unchecked Sendable {
         return buffer
     }
 
+    /// Whether a frame can go to the processor as it is: its size, and its rows padded as the processor asks. HEVC
+    /// at 1254x720 decodes with 2 pixels of padding where both processors ask for 10; macOS 27 refuses such a
+    /// frame (paramErr), and the Smooth Motion of macOS 26.2 crashed the app a few seconds into that video (#2781).
+    func takes(_ buffer: CVPixelBuffer) -> Bool {
+        guard accepts(buffer) else { return false }
+        var left = 0, right = 0, top = 0, bottom = 0
+        CVPixelBufferGetExtendedPixels(buffer, &left, &right, &top, &bottom)
+        func wanted(_ key: CFString) -> Int { (sourceAttributes[key as String] as? NSNumber)?.intValue ?? 0 }
+        return left == wanted(kCVPixelBufferExtendedPixelsLeftKey) && right == wanted(kCVPixelBufferExtendedPixelsRightKey)
+            && top == wanted(kCVPixelBufferExtendedPixelsTopKey) && bottom == wanted(kCVPixelBufferExtendedPixelsBottomKey)
+    }
+
+    /// A copy of a frame at the processor's size, laid out as it asks (scaled down when the frame is bigger).
+    func copy(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+        if sourcePool == nil {
+            var attributes = sourceAttributes
+            attributes[kCVPixelBufferWidthKey as String] = source.width
+            attributes[kCVPixelBufferHeightKey as String] = source.height
+            attributes[kCVPixelBufferPixelFormatTypeKey as String] = format
+            attributes[kCVPixelBufferIOSurfacePropertiesKey as String] = attributes[kCVPixelBufferIOSurfacePropertiesKey as String] ?? [String: String]()
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &sourcePool)
+        }
+        if transfer == nil { VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &transfer) }
+        var copy: CVPixelBuffer?
+        if let sourcePool { CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, sourcePool, &copy) }
+        guard let transfer, let copy, VTPixelTransferSessionTransferImage(transfer, from: buffer, to: copy) == noErr else { return nil }
+        CVBufferPropagateAttachments(buffer, copy)
+        return copy
+    }
+
     /// Runs one request and waits for it: this queue does nothing else meanwhile.
     func run(_ parameters: any VTFrameProcessorParameters) -> Bool {
         let done = DispatchSemaphore(value: 0)
@@ -1304,5 +1859,137 @@ private final class Stage: @unchecked Sendable {
     }
 
     private final class Outcome: @unchecked Sendable { var error: Error? }
+}
+
+/// Anime4K or Waifu2x on frames of one size (`AIUpscaleEngine`), into BGRA frames twice as big. Loading the models,
+/// compiling the shader and allocating the feature maps happen at start, on a first frame of black, not on a real one.
+@available(macOS 26, iOS 26, tvOS 26, *)
+private final class AIScaler: @unchecked Sendable {
+    let key: String
+    var failures = 0
+    private(set) var successes = 0
+    private(set) var lastError: String?
+    private let models: [URL]
+    private let engine: AIUpscaleEngine
+    private let pool: CVPixelBufferPool
+    private let source: (width: Int, height: Int)
+
+    /// Waifu2x is the Core ML network; Anime4K's are weights files run as Metal passes.
+    var kind: VideoUpscaler { models.contains { $0.pathExtension == "mlmodelc" } ? .waifu2x : .anime4k }
+
+    init(key: String, models: [URL], width: Int, height: Int) throws {
+        self.key = key
+        self.models = models
+        source = (width, height)
+        engine = try AIUpscaleEngine()
+        let scale = try engine.scale(of: models)
+        guard let pool = AIUpscaleEngine.pool(width: width * scale, height: height * scale) else { throw StageError.pool }
+        self.pool = pool
+        var blank: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                            [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](), kCVPixelBufferMetalCompatibilityKey as String: true] as CFDictionary,
+                            &blank)
+        guard let blank else { throw StageError.pool }
+        _ = try engine.upscale(blank, models: models, pool: pool)
+    }
+
+    func accepts(_ buffer: CVPixelBuffer) -> Bool {
+        CVPixelBufferGetWidth(buffer) == source.width && CVPixelBufferGetHeight(buffer) == source.height
+    }
+
+    func scale(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+        do {
+            let made = try engine.upscale(buffer, models: models, pool: pool)
+            successes += 1
+            return made
+        } catch {
+            lastError = Diagnostics.describe(error)
+            return nil
+        }
+    }
+}
+#endif
+
+// MARK: - SDR to HDR strength (#3882)
+
+/// The player's SDR to HDR control: Off or a strength, the same two settings as Settings › Picture. The pipeline reads
+/// them four times a second, so a choice applies to the video playing.
+enum PlayerHDR {
+    /// The strength in use; nil while SDR to HDR is off.
+    static var current: HDRStrength? {
+        let defaults = UserDefaults.standard
+        return defaults.bool(forKey: VideoEnhancement.hdrKey) ? HDRStrength.stored(defaults.string(forKey: HDRStrength.key)) : nil
+    }
+
+    static func choose(_ strength: HDRStrength?) {
+        if let strength { UserDefaults.standard.set(strength.rawValue, forKey: HDRStrength.key) }
+        UserDefaults.standard.set(strength != nil, forKey: VideoEnhancement.hdrKey)
+    }
+
+    #if canImport(UIKit)
+    /// The UIKit players' Picture menu item (Apple TV): a submenu of Off and the strengths.
+    @MainActor static func menuElement() -> UIMenuElement {
+        let chosen = current
+        let off = UIAction(title: L10n.text("Off"), state: chosen == nil ? .on : .off) { _ in choose(nil) }
+        let choices = HDRStrength.allCases.map { strength in
+            UIAction(title: strength.title, state: chosen == strength ? .on : .off) { _ in choose(strength) }
+        }
+        return UIMenu(title: L10n.text("SDR to HDR"), subtitle: chosen?.title ?? L10n.text("Off"), image: UIImage(systemName: "sun.max"),
+                      options: .singleSelection, children: [off] + choices)
+    }
+    #endif
+}
+
+#if os(tvOS)
+/// Apple TV Settings › Picture, under SDR to HDR while it is on: each press moves to the next strength.
+struct TVHDRStrengthRow: View {
+    @AppStorage(HDRStrength.key) private var stored = HDRStrength.standard.rawValue
+
+    var body: some View {
+        let current = HDRStrength.stored(stored)
+        TVSettingsAction(title: L10n.text("HDR Strength"), value: current.title) {
+            let all = HDRStrength.allCases
+            stored = all[((all.firstIndex(of: current) ?? 0) + 1) % all.count].rawValue
+        }
+    }
+}
+#else
+/// The SwiftUI players' SDR to HDR item (iPhone and iPad menu, Mac options menu): Off and the strengths.
+struct PlayerHDRMenu: View {
+    @AppStorage(VideoEnhancement.hdrKey) private var converts = false
+    @AppStorage(HDRStrength.key) private var stored = HDRStrength.standard.rawValue
+
+    var body: some View {
+        let chosen: HDRStrength? = converts ? HDRStrength.stored(stored) : nil
+        Menu {
+            Picker(L10n.text("SDR to HDR"), selection: Binding(get: { chosen }, set: { PlayerHDR.choose($0) })) {
+                Text(L10n.text("Off")).tag(HDRStrength?.none)
+                ForEach(HDRStrength.allCases) { Text($0.title).tag(Optional($0)) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Label {
+                Text(L10n.text("SDR to HDR"))
+                Text(chosen?.title ?? L10n.text("Off"))
+            } icon: { Image(systemName: "sun.max") }
+        }
+        .accessibilityIdentifier("player.sdrToHDR")
+    }
+}
+
+/// Settings › Picture, under SDR to HDR while it is on: how much the highlights are lifted.
+struct HDRStrengthPicker: View {
+    @AppStorage(HDRStrength.key) private var stored = HDRStrength.standard.rawValue
+    /// The row's own note, where the form has no footer for it (Mac).
+    var note: String? = nil
+
+    var body: some View {
+        Picker(selection: Binding(get: { HDRStrength.stored(stored) }, set: { stored = $0.rawValue })) {
+            ForEach(HDRStrength.allCases) { Text($0.title).tag($0) }
+        } label: {
+            FormLabel(symbol: "dial.medium", tint: .orange, title: L10n.text("HDR Strength"), subtitle: note)
+        }
+        .accessibilityIdentifier("settings.hdrStrength")
+    }
 }
 #endif

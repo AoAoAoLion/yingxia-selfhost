@@ -12,16 +12,25 @@ struct MusicPlayerScreen: View {
     @Environment(\.dismiss) private var dismiss
     /// Lyrics show by themselves when the song has them; the transport bar turns them off.
     @State private var showsLyrics = true
+    /// The song's music video, once found: the transport bar offers it, for singing along (#3715).
+    @State private var video: MusicVideo?
+    @StoredSetting(MusicPlayerSkin.key) private var skin = MusicPlayerSkin.standard
+    @StoredSetting(TurntableDeck.key) private var deck = TurntableDeck.standard
 
     var body: some View {
         let music = store.music
         // Read here so the transport bar is rebuilt whenever what it lists changes.
         let revision = [String(music.queue?.index ?? -1), String(music.queue?.tracks.count ?? 0), String(music.attempts.count),
-                        music.selection?.candidate.id ?? "", String(music.lyrics != nil), String(music.lyricsOffset), String(showsLyrics)]
+                        music.selection?.candidate.id ?? "", String(music.lyrics != nil), String(music.lyricsOffset), String(showsLyrics),
+                        video?.url.absoluteString ?? "", skin.rawValue, deck.rawValue, music.lyricsScript.rawValue,
+                        String(music.track.map { store.favorites.contains(.music($0)) } ?? false),
+                        music.selection?.probe.format.label ?? "", String(music.changingQuality), music.preferences.quality.rawValue,
+                        MusicSoundController.shared.summary]
             .joined(separator: "|")
-        MusicNativePlayer(store: store, showsLyrics: $showsLyrics, revision: revision)
+        MusicNativePlayer(store: store, showsLyrics: $showsLyrics, video: video, revision: revision).modifier(MusicPlaylistToastHost(bottomPadding: 160))
             .ignoresSafeArea()
             .onChange(of: music.track == nil) { _, gone in if gone { dismiss() } }
+            .musicVideoLookup(music.track, into: $video)
     }
 }
 
@@ -41,6 +50,7 @@ private final class MusicPlayerController: AVPlayerViewController {
 private struct MusicNativePlayer: UIViewControllerRepresentable {
     let store: Store
     @Binding var showsLyrics: Bool
+    let video: MusicVideo?
     let revision: String
     final class Coordinator { var host: UIHostingController<AnyView>? }
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -71,14 +81,22 @@ private struct MusicNativePlayer: UIViewControllerRepresentable {
         context.coordinator.host?.rootView = overlay
         var items: [UIMenuElement] = []
         if let queue = music.queue, queue.tracks.count > 1 {
-            let previous = queue.hasPrevious ? queue.tracks[queue.index - 1].title : nil
-            // With the whole queue repeating, the last song is followed by the first.
-            let next = queue.hasNext ? queue.tracks[queue.index + 1].title : music.canAdvance ? queue.tracks.first?.title : nil
+            // With the whole queue repeating, the last song is followed by the first, and the first goes back to the last.
+            let previous = queue.previousIndex(repeat: music.activeRepeat).map { queue.tracks[$0].title }
+            let next = queue.nextIndex(repeat: music.activeRepeat).map { queue.tracks[$0].title }
             items.append(UIAction(title: L10n.text("Previous"), subtitle: previous, image: UIImage(systemName: "backward.end.fill")) { _ in music.previous() })
             items.append(UIAction(title: L10n.text("Next"), subtitle: next, image: UIImage(systemName: "forward.end.fill"),
                                   attributes: next == nil ? [.disabled] : []) { _ in music.next() })
         }
-        if let queue = music.queue, !queue.tracks.isEmpty {
+        // Like, beside Previous and Next: the song kept in Liked Songs without leaving the player (#5519).
+        if let track = music.track {
+            let favorites = store.favorites
+            let liked = favorites.contains(.music(track))
+            items.append(UIAction(title: L10n.text(liked ? "Unlike" : "Like"), image: UIImage(systemName: liked ? "heart.fill" : "heart"),
+                                  state: liked ? .on : .off) { _ in favorites.toggle(.music(track)) })
+        }
+        // Repeat is for songs; an audiobook's chapters go on to the next (#3907).
+        if let queue = music.queue, !queue.tracks.isEmpty, music.offersRepeat {
             let repeats = MusicRepeatMode.allCases.map { mode in
                 UIAction(title: mode.label, state: music.repeatMode == mode ? .on : .off) { _ in music.setRepeat(mode) } as UIMenuElement
             }
@@ -87,10 +105,36 @@ private struct MusicNativePlayer: UIViewControllerRepresentable {
                 items.append(UIAction(title: L10n.text("Shuffle"), image: UIImage(systemName: "shuffle"), state: music.shuffled ? .on : .off) { _ in music.toggleShuffle() })
             }
         }
+        if let video, let track = music.track {
+            let store = store
+            items.append(UIAction(title: L10n.text("Play Music Video"), subtitle: video.quality, image: UIImage(systemName: "music.note.tv")) { _ in
+                store.playMusicVideo(video, for: track)
+            })
+        }
         if let lyrics = music.lyrics, !lyrics.lines.isEmpty {
             let binding = $showsLyrics
             items.append(UIAction(title: L10n.text("Lyrics"), image: UIImage(systemName: showsLyrics ? "quote.bubble.fill" : "quote.bubble"),
                                   state: showsLyrics ? .on : .off) { _ in binding.wrappedValue.toggle() })
+        }
+        // The Turntable style's record player, near the front of the bar so it is found at once: the deck on its stage (MusicTurntableTV).
+        if MusicSkinAccess.shared.showing == .turntable {
+            let picked = UserDefaults.standard.string(forKey: TurntableDeck.key).flatMap(TurntableDeck.init(rawValue:)) ?? TurntableDeck.standard
+            let decks = TurntableDeck.allCases.map { deck in
+                UIAction(title: deck.name, state: deck == picked ? .on : .off) { _ in
+                    UserDefaults.standard.set(deck.rawValue, forKey: TurntableDeck.key)
+                } as UIMenuElement
+            }
+            items.append(UIMenu(title: L10n.text("Record Player"), image: UIImage(systemName: "record.circle"), children: decks))
+        }
+        // The transport bar is the only place to reach a setting on Apple TV. Every skin shares it,
+        // so the listener can convert Chinese lyrics whichever style is showing (#3987).
+        if music.lyricsHaveChinese {
+            let scripts = NovelScript.allCases.map { script in
+                UIAction(title: MusicLyricsScriptPicker.title(script), state: music.lyricsScript == script ? .on : .off) { _ in
+                    music.lyricsScript = script
+                } as UIMenuElement
+            }
+            items.append(UIMenu(title: L10n.text("Chinese Script"), image: UIImage(systemName: "character"), children: scripts))
         }
         let channels = MusicChannelsView.rows(music).map { row in
             let current = row.candidate == music.selection?.candidate && music.failure == nil
@@ -118,10 +162,22 @@ private struct MusicNativePlayer: UIViewControllerRepresentable {
             let state = music.lyricsOffset == 0 ? L10n.text("Lyrics in sync") : String(format: "%+.1f s", music.lyricsOffset)
             items.append(UIMenu(title: state, image: UIImage(systemName: "timer"), children: timing))
         }
+        // The quality playing, and another for this song or as the default (#4882).
+        if music.offersQuality { items.append(MusicTVSoundMenus.quality(music)) }
+        // The equalizer's presets, levelling and crossfade at hand; the bands and effects are in Music Settings › Sound.
+        items.append(MusicTVSoundMenus.sound())
         // A book's intro and outro, for all its chapters (#1486); never a song's.
         if music.canSkip {
             items.append(SkipTimesMenu.make(music.skipSettings, set: { music.applySkipSettings($0) }, mark: { music.markSkip(intro: $0) }))
         }
+        // How this screen looks; also in Music Settings.
+        let skin = MusicPlayerSkin.shown(MusicPlayerSkin(rawValue: UserDefaults.standard.string(forKey: MusicPlayerSkin.key) ?? "") ?? .standard)
+        let styles = MusicPlayerSkin.offered.map { style in
+            UIAction(title: style.name, state: style == skin ? .on : .off) { _ in
+                UserDefaults.standard.set(style.rawValue, forKey: MusicPlayerSkin.key)
+            } as UIMenuElement
+        }
+        items.append(UIMenu(title: L10n.text("Player Style"), image: UIImage(systemName: "paintpalette"), children: styles))
         items.append(SleepTimer.shared.uiMenu(item: music.sleepItem))
         controller.transportBarCustomMenuItems = items
     }
@@ -135,21 +191,41 @@ private struct MusicNativePlayer: UIViewControllerRepresentable {
 /// the cover with the song, or beside its lyrics.
 private struct MusicTVContent: View {
     @Environment(Store.self) private var store
+    @StoredSetting(MusicPlayerSkin.key) private var skin = MusicPlayerSkin.standard
     let showsLyrics: Bool
 
     var body: some View {
+        // The style picked in Music Settings › Player Style, or the transport bar.
+        let showing = MusicSkinAccess.shared.showing
+        Group {
+            switch showing {
+            case .glass: MusicGlassTV(showsLyrics: showsLyrics)
+            case .studio: MusicStudioTV(showsLyrics: showsLyrics)
+            case .turntable: MusicTurntableTV(showsLyrics: showsLyrics)
+            case .standard: standard
+            }
+        }
+        .id(showing)
+        .transition(.opacity)
+        .animation(.smooth(duration: 0.35), value: showing)
+        .onChange(of: skin) { _, skin in MusicSkinAccess.shared.chose(skin) }
+        .modifier(MusicSkinRefusalToast())
+    }
+
+    private var standard: some View {
         let music = store.music
-        ZStack {
+        return ZStack {
             MusicTVBackdrop(artwork: music.track?.artwork)
             VStack(spacing: 0) {
-                Text(music.queue?.source ?? music.track?.album ?? L10n.text("Music"))
+                Text(ContentText.display(music.queue?.source ?? music.track?.album ?? L10n.text("Music")))
                     .font(.system(size: 24, weight: .semibold)).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
                     .padding(.top, 70)
                 Spacer(minLength: 30)
                 if showsLyrics, let lyrics = music.lyrics, !lyrics.lines.isEmpty {
                     HStack(alignment: .center, spacing: 100) {
                         MusicTVSong(music: music, art: 400, alignment: .leading)
-                        MusicLyricLines(lyrics: lyrics, current: music.currentLyric, size: 44, translationSize: 26)
+                        MusicLyricLines(lyrics: lyrics, current: music.currentLyric, size: 44 * MusicLyricsLook.shared.scale,
+                                        translationSize: 26 * MusicLyricsLook.shared.scale)
                             .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.18),
                                                          .init(color: .black, location: 0.82), .init(color: .clear, location: 1)],
                                                  startPoint: .top, endPoint: .bottom))
@@ -174,9 +250,7 @@ private struct MusicTVSong: View {
 
     var body: some View {
         VStack(alignment: alignment, spacing: 0) {
-            PosterImage(url: music.track?.artwork, symbol: "music.note")
-                .frame(width: art, height: art)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            MusicLargeArtwork(url: music.track?.artwork, lookup: .song(music.track), size: art, cornerRadius: 16)
                 .shadow(color: .black.opacity(0.35), radius: 36, y: 20)
                 .scaleEffect(music.phase == .paused ? 0.92 : 1)
                 .animation(.spring(duration: 0.5), value: music.phase == .paused)

@@ -102,6 +102,24 @@ import Testing
     #expect(snapshot.entries.last?.message.contains("last line") == true)
 }
 
+@Test func pluginStackTracesKeepTheirFirstFrames() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let logger = Diagnostics(directory: root)
+    let output = DiagnosticOutput(context: "host=test", logger: logger)
+    var text = "java.net.ConnectException: Failed to connect\n"
+    for index in 0..<20 { text += "\tat okhttp3.Frame.call\(index)(Frame.kt:1)\n" }
+    text += "Caused by: java.net.ConnectException: Connection refused\n\tat sun.nio.ch.Net.pollConnect(Native Method)\n\t... 62 more\nHTTP_RESULT 200\n"
+    output.accept(Data(text.utf8), end: true)
+    let messages = await logger.snapshot().entries.map(\.message)
+    #expect(messages.count == 1 + DiagnosticOutput.framesKept + 1 + 1 + 2 + 1)
+    #expect(messages.contains("host=test \t... 14 more frames not logged"))
+    #expect(messages.contains { $0.contains("Frame.call5(") })
+    #expect(!messages.contains { $0.contains("Frame.call6(") })
+    #expect(messages.contains { $0.contains("... 62 more") })
+    #expect(messages.last == "host=test HTTP_RESULT 200")
+}
+
 @Test func diagnosticOverloadPreservesErrors() async {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -139,5 +157,42 @@ import Testing
         #expect(error.localizedDescription.contains("stopped unexpectedly"))
     }
     #expect(!process.isRunning)
+}
+
+/// A CatPawOpen bundle answers its sources side by side (Global Search's Node lane): five calls that each take a second
+/// come back together, not in five seconds, and a call that never comes back times out alone while the bundle goes on.
+@Test func bundleCallsAreAwaitedSideBySide() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let job = root.appendingPathComponent("job")
+    try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let executable = root.appendingPathComponent("node")
+    try Data("""
+    #!/bin/sh
+    mkdir -p responses
+    echo '{"ready":true}' > ready.json
+    while IFS= read -r line; do
+      id=$(printf '%s' "$line" | sed 's/.*"id":"\\([^"]*\\)".*/\\1/')
+      case "$line" in *never*) continue;; esac
+      ( sleep 1; printf '{"result":"%s"}' "$id" > "responses/$id.tmp"; mv "responses/$id.tmp" "responses/$id.json" ) &
+    done
+    wait
+    """.utf8).write(to: executable)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    let process = try LocalJarProcess(host: root, job: job, request: job.appendingPathComponent("request.json"), cacheRoot: root, profile: root.appendingPathComponent("profile"), context: "test bundle", timeout: 3, runtime: .javascript, concurrent: true)
+    defer { process.stop() }
+    let started = ContinuousClock.now
+    try await withThrowingTaskGroup(of: String?.self) { group in
+        for n in 0..<5 { group.addTask { try await process.request(["wd": "q\(n)"], trace: "t\(n)")["result"]?.string } }
+        for try await answer in group { #expect(answer?.isEmpty == false) }
+    }
+    #expect(started.duration(to: .now) < .seconds(3))
+    // The bundle keeps answering its other calls while one waits on a site that never answers.
+    let lost = Task { try await process.request(["wd": "never"], trace: "never") }
+    for n in 0..<4 { _ = try await process.request(["wd": "more\(n)"], trace: "more\(n)") }
+    do { _ = try await lost.value; Issue.record("Expected a timeout") }
+    catch { #expect(error.localizedDescription.contains("timed out")) }
+    #expect(process.isRunning)
+    #expect(try await process.request(["wd": "after"], trace: "after")["result"]?.string?.isEmpty == false)
 }
 #endif

@@ -35,10 +35,33 @@ final class RemuxSession: @unchecked Sendable {
     let source: RemuxSource
     /// What the plan is made for; nil for this device (`device()`). Tests name one: a Mac's display decides HDR.
     private let device: RemuxPlan.Device?
+    /// Fails to open rather than convert the picture: the file plays as it is then (`Remux.open`).
+    private let copyingPicture: Bool
     private(set) var plan: RemuxPlan!
     private(set) var master = ""
+    /// The segments as a trick-play playlist, when `qaIFramePlaylist` asks for one and the plan can give it
+    /// (`RemuxPlan.iFramePlaylist`). Served beside the master, which names it (Docs/fast-forward-plan.md).
+    private(set) var iFrames: String?
     /// The master playlist's picture attributes (`RemuxPlan.variantSummary`), for a failure report.
     var variant: String? { condition.withLock { RemuxPlan.variantSummary(master) } }
+
+    /// `-qaIFramePlaylist 1`: offer AVPlayer an I-frame playlist, so 3× and 4× stop being capped at 2× on a
+    /// repackaged file. Off by default: a stream AVPlayer takes the playlist for but can't scan would play as the
+    /// slideshow the 2× ceiling stopped (#2550, #2679), so it is measured on a real file first.
+    static var trickPlay: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: "qaIFramePlaylist")
+        #else
+        false
+        #endif
+    }
+
+    /// The master playlist, and the trick-play one beside it.
+    private func makePlaylists() {
+        master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec),
+                                     fastForward: Self.trickPlay)
+        iFrames = Self.trickPlay ? plan.iFramePlaylist() : nil
+    }
     private(set) var playlists: [Int: String] = [:]
     private(set) var initializations: [Int: Data] = [:]
     private(set) var format = ""
@@ -74,6 +97,58 @@ final class RemuxSession: @unchecked Sendable {
     /// Every cue of the file's own subtitles read so far, by track (#576). FFmpeg hands a cue to the segment it starts
     /// in; one that runs on into the next is carried there too, so a seek into its middle still shows it.
     private var embedded: [Int: [RemuxPlan.Cue]] = [:]
+    /// Search indexes over `embedded` and `external`, kept with their cues under `condition`.
+    private var textIndexes: [Int: RemuxTextSubtitleIndex] = [:]
+
+    var textSubtitles: [RemuxTextSubtitleTrack] {
+        condition.withLock {
+            guard !closed, let plan else { return [] }
+            let names = plan.subtitleNames()
+            return plan.tracks.indices.filter { plan.tracks[$0].kind == .subtitle }.enumerated().compactMap { position, track in
+                let stream = plan.tracks[track].stream
+                guard stream.isText, !RemuxPlan.bitmapCodecs.contains(stream.codec), translations[track] == nil,
+                      let name = names[track] else { return nil }
+                return RemuxTextSubtitleTrack(name: name, position: position, read: { [weak self] time in
+                    self?.texts(track: track, at: time) ?? []
+                }, window: { [weak self] from, to in
+                    self?.cues(track: track, from: from, to: to) ?? []
+                })
+            }
+        }
+    }
+
+    private func texts(track: Int, at time: Int64) -> [String] {
+        condition.withLock {
+            let (sourceTime, overflow) = time.addingReportingOverflow(startTime)
+            guard !closed, time >= 0, !overflow else { return [] }
+            subtitlesAsked = Date()
+            guard let cues = external[track] ?? embedded[track], let index = textIndexes[track] else { return [] }
+            return index.texts(at: sourceTime, in: cues)
+        }
+    }
+
+    private func cues(track: Int, from: Int64, to: Int64) -> [SubtitleDocument.Cue] {
+        condition.withLock {
+            guard !closed, let cues = external[track] ?? embedded[track] else { return [] }
+            let (start, end) = (from &+ startTime, to &+ startTime)
+            return cues.compactMap { cue in
+                guard cue.end > start, cue.start < end else { return nil }
+                let text = SubtitleDocument.plain(cue.text)
+                return text.isEmpty ? nil : SubtitleDocument.Cue(start: cue.start - startTime, end: cue.end - startTime, text: text)
+            }
+        }
+    }
+
+    /// Called with `condition` held when a segment or a seek has read more source cues.
+    @discardableResult private func remember(_ cues: [RemuxPlan.Cue], track: Int) -> [RemuxPlan.Cue] {
+        let previous = embedded[track] ?? []
+        guard !cues.isEmpty else { return previous }
+        let known = RemuxPlan.merged(previous, cues)
+        embedded[track] = known
+        if known.count != previous.count { textIndexes[track] = RemuxTextSubtitleIndex(known) }
+        return known
+    }
+
     /// Segments whose subtitle packets have been read.
     private var scanned: Set<Int> = []
     /// When AVPlayer last asked for a segment of the file's own subtitles: they are on.
@@ -90,6 +165,8 @@ final class RemuxSession: @unchecked Sendable {
     private var producing: Int?
     private var abandon = false
     private var closed = false
+    /// Set by `handOff()`: the source went to another player, which closes it.
+    private var handedOff = false
     private var produced: Int?
     private let budget: Int
     /// Segments given up part-way for another one AVPlayer asked for.
@@ -102,9 +179,10 @@ final class RemuxSession: @unchecked Sendable {
 
     private struct Key: Hashable { var track: Int, segment: Int }
 
-    init(source: RemuxSource, device: RemuxPlan.Device? = nil) {
+    init(source: RemuxSource, device: RemuxPlan.Device? = nil, copyingPicture: Bool = false) {
         self.source = source
         self.device = device
+        self.copyingPicture = copyingPicture
         budget = Int(min(max(ProcessInfo.processInfo.physicalMemory / 24, 96 << 20), 384 << 20))
     }
 
@@ -131,6 +209,16 @@ final class RemuxSession: @unchecked Sendable {
         condition.unlock()
     }
 
+    /// Stops repackaging and gives up the source without closing it, for the mpv engine to read instead.
+    func handOff() -> RemuxSource {
+        condition.lock()
+        handedOff = true
+        closed = true
+        condition.broadcast()
+        condition.unlock()
+        return source
+    }
+
     /// Adds subtitle files as subtitles of the stream, before it is served. Their cues count from the start
     /// of the picture, which is where the item's clock starts (`startTime`).
     func add(_ files: [SubtitleFile.Track]) {
@@ -139,11 +227,13 @@ final class RemuxSession: @unchecked Sendable {
         defer { condition.unlock() }
         let start = startTime
         for (track, file) in zip(plan.addSubtitles(files), files) {
-            external[track] = file.cues.map { RemuxPlan.Cue(start: $0.start + start, end: $0.end + start, text: $0.text) }
+            let cues = file.cues.map { RemuxPlan.Cue(start: $0.start + start, end: $0.end + start, text: $0.text) }
+            external[track] = cues
+            textIndexes[track] = RemuxTextSubtitleIndex(cues)
             if let source = file.source { addedSources.insert(source) }
             playlists[track] = plan.mediaPlaylist(track: track)
         }
-        master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec))
+        makePlaylists()
         Diagnostics.shared.record(.info, "remux", "subtitle files=\(files.count) cues=\(files.map(\.cues.count))")
     }
 
@@ -166,7 +256,7 @@ final class RemuxSession: @unchecked Sendable {
                 translations[track] = Translation(source: source.track, language: source.language, translator: translator)
                 playlists[track] = plan.mediaPlaylist(track: track)
             }
-            master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec))
+            makePlaylists()
         }
         Diagnostics.shared.record(.info, "subtitles", "translations offered to=\(target.minimalIdentifier) from=\(sources.map { "\($0.track):\($0.language.minimalIdentifier)" })")
     }
@@ -289,7 +379,9 @@ final class RemuxSession: @unchecked Sendable {
         condition.lock()
         for segment in segments.values where segment.state != .done { segment.fail() }
         segments.removeAll()
+        let keepsSource = handedOff
         condition.unlock()
+        guard !keepsSource else { return }
         let source = source
         Task { await source.close() }
     }
@@ -340,6 +432,9 @@ final class RemuxSession: @unchecked Sendable {
                                         size: source.length, device: device) else {
             throw TVError.unsupported(L10n.text("This media cannot be played. Try another channel or source."))
         }
+        if copyingPicture, let video = plan.tracks.first, video.kind == .video, video.mode != .copy || video.toneMap {
+            throw TVError.unsupported("picture \(video.stream.codec) would be converted")
+        }
         self.plan = plan
         let known = source, seconds = Double(tvm_duration(input)) / 1_000_000
         if seconds > 1 { Task { await known.learned(duration: seconds) } }
@@ -385,10 +480,10 @@ final class RemuxSession: @unchecked Sendable {
             initializations[index] = data
             codecs[index] = plan.codec(track: index, initialization: data)
         }
-        master = plan.masterPlaylist(codecs: codecs, supplemental: initializations[0].flatMap(plan.supplementalCodec))
+        makePlaylists()
         for index in plan.tracks.indices where plan.tracks[index].kind != .other { playlists[index] = plan.mediaPlaylist(track: index) }
         let summary = plan.tracks.map { "\($0.stream.codec)\($0.mode == .copy ? "" : ">\($0.mode)")\($0.toneMap ? "(sdr)" : "")" }.joined(separator: ",")
-        Diagnostics.shared.record(.info, "remux", "open format=\(format) tracks=\(summary) segments=\(plan.segments) keyframes=\(keyframes.count) size=\(source.length) transfer=\(plan.tracks[0].stream.colorTransfer) hdr=\(device.hdr) ms=\(Int(Date().timeIntervalSince(began) * 1000))")
+        Diagnostics.shared.record(.info, "remux", "open format=\(format) tracks=\(summary) segments=\(plan.segments) keyframes=\(keyframes.count) size=\(source.length) transfer=\(plan.tracks[0].stream.colorTransfer) dovi=\(plan.tracks[0].stream.doviProfile).\(plan.tracks[0].stream.doviCompatibility) dv=\(plan.tracks[0].dolbyVision) hdr=\(device.hdr) ms=\(Int(Date().timeIntervalSince(began) * 1000))")
     }
 
     private struct Job { var segment: Int, active: [UInt8] }
@@ -476,8 +571,7 @@ final class RemuxSession: @unchecked Sendable {
             if status >= 0 {
                 if plan.tracks[track].kind == .subtitle {
                     // The segment's own lines and those of earlier segments still on screen in it, each with its whole timing.
-                    let known = RemuxPlan.merged(embedded[track] ?? [], cues[track] ?? [])
-                    embedded[track] = known
+                    let known = remember(cues[track] ?? [], track: track)
                     let carried = plan.cues(known, segment: index)
                     segment.append(Data(RemuxPlan.webVTT(carried, offset: Self.offset).utf8))
                     if translations.values.contains(where: { $0.source == track }) { sourceCues[key] = carried }
@@ -520,7 +614,7 @@ final class RemuxSession: @unchecked Sendable {
         let found = cues
         cues = [:]; writing = held
         guard status >= 0 else { return }
-        condition.withLock { for (track, list) in found { embedded[track] = RemuxPlan.merged(embedded[track] ?? [], list) } }
+        condition.withLock { for (track, list) in found { remember(list, track: track) } }
         Diagnostics.shared.record(.debug, "subtitles", "looked back segment=\(index) cues=\(found.values.map(\.count).reduce(0, +)) ms=\(Int(Date().timeIntervalSince(began) * 1000))")
     }
 
@@ -618,6 +712,7 @@ final class RemuxSession: @unchecked Sendable {
                                       hdr: AVPlayer.eligibleForHDRPlayback && !Remux.refusesHDR && !Remux.screenCaptured)
         device.dolbyVision = device.hdr && !Remux.refusesDolbyVision
         device.bitmapSubtitles = tvm_bitmap_available("hdmv_pgs_subtitle") != 0
+        device.losslessSound = tvm_encoder_available("flac") != 0
         #if !os(macOS)
         device.deinterlace = true
         // An Apple TV or iPhone tone maps a 4K picture too slowly to keep up; one that shows no HDR gets 1080p.

@@ -13,23 +13,55 @@ import TVCore
     private(set) var shelf: [NovelLibrary.ShelfBook] = NovelLibrary.distinct(NovelLibrary.load("shelf.json", as: [NovelLibrary.ShelfBook].self) ?? [])
     /// What the last search found, kept while the app runs so Back to the search shows it again.
     var lastSearch: (keyword: String, hits: [NovelSearchHit]) = ("", [])
+    /// What a change-source search found for each book title, kept while the app runs so reopening the picker after
+    /// picking an unusable source reuses it instead of searching again (#2971).
+    var sourceAlternatives: [String: [NovelBook]] = [:]
     /// The group search is limited to (nil: every source that is on). Big lists hold thousands of sources.
     var searchGroup: String? {
         didSet { UserDefaults.standard.set(searchGroup, forKey: "novel.searchGroup"); recomputeScope() }
+    }
+    /// What a novel search matches: the title, or the author (#2974).
+    var searchDimension: NovelSearchDimension = NovelSearchDimension(rawValue: UserDefaults.standard.string(forKey: "novel.searchDimension") ?? "") ?? .title {
+        didSet { UserDefaults.standard.set(searchDimension.rawValue, forKey: "novel.searchDimension") }
+    }
+    /// How closely a novel search filters source answers.
+    var searchMode: NovelSearchMode = NovelSearchMode(rawValue: UserDefaults.standard.string(forKey: "novel.searchMode") ?? "") ?? .fuzzy {
+        didSet { UserDefaults.standard.set(searchMode.rawValue, forKey: "novel.searchMode") }
+    }
+    /// Search only the source the section is currently exploring (#2873): the picker cannot list every source
+    /// (big lists hold thousands), but the one being browsed is the one the viewer wants to search in.
+    var searchSourceKey: String? {
+        didSet { UserDefaults.standard.set(searchSourceKey, forKey: "novel.searchSourceKey"); recomputeScope() }
+    }
+    /// The source a "current source" search asks: the one being explored, when it is searchable.
+    var searchSource: NovelSource? { searchSourceKey.flatMap { key in searchable.first { $0.key == key } } }
+    /// The source the "current source" scope offers: the one being explored, when it is searchable.
+    var currentSearchSource: NovelSource? {
+        currentExplore.flatMap { explore in searchable.first { $0.key == explore.key } }
     }
     /// The source whose explore page the section shows.
     var exploreSource: String? {
         didSet { UserDefaults.standard.set(exploreSource, forKey: "novel.exploreSource"); recomputeExplore() }
     }
+    var exploreRevisions: [String: Int] = [:]
 
     // Reader settings.
     var fontSize: Double { didSet { UserDefaults.standard.set(fontSize, forKey: "novel.fontSize") } }
     /// Line pitch as a multiple of the font size.
     var lineHeight: Double { didSet { UserDefaults.standard.set(lineHeight, forKey: "novel.lineHeight") } }
+    var autoAdvancePagesPerMinute: Double { didSet { UserDefaults.standard.set(autoAdvancePagesPerMinute, forKey: "novel.autoAdvancePagesPerMinute") } }
     /// Space at the sides of the page, in points.
     var margin: Double { didSet { UserDefaults.standard.set(margin, forKey: "novel.margin") } }
     var font: NovelFontChoice { didSet { UserDefaults.standard.set(font.rawValue, forKey: "novel.font") } }
     var theme: NovelTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "novel.theme") } }
+    var alwaysShowStatusBar: Bool { didSet { UserDefaults.standard.set(alwaysShowStatusBar, forKey: "novel.alwaysShowStatusBar") } }
+    /// The theme to follow when Automatic turns to dark (#3230); nil keeps `theme` for both halves of the day.
+    var darkTheme: NovelTheme? {
+        didSet {
+            if let darkTheme { UserDefaults.standard.set(darkTheme.rawValue, forKey: "novel.darkTheme") }
+            else { UserDefaults.standard.removeObject(forKey: "novel.darkTheme") }
+        }
+    }
     var appearance: NovelAppearance { didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "novel.appearance") } }
     var pageTurn: NovelPageTurn { didSet { UserDefaults.standard.set(pageTurn.rawValue, forKey: "novel.pageTurn") } }
     /// Space after each paragraph as a multiple of the font size (#1430).
@@ -38,15 +70,26 @@ import TVCore
     var verticalMargin: Double { didSet { UserDefaults.standard.set(verticalMargin, forKey: "novel.verticalMargin") } }
     /// iPhone and iPad: pages turn with a curl as in Books (仿真翻页, #1437/#1452) instead of sliding.
     var curl: Bool { didSet { UserDefaults.standard.set(curl, forKey: "novel.curl") } }
+    /// A tap in the outer zones turns a page (#3175): in scroll mode the top and bottom 30%, in
+    /// pages mode the configured left/right direction mapping. Off, a tap only shows or hides the chrome, so a tap near
+    /// the top or bottom never jumps a page by mistake.
+    var tapToTurn: Bool { didSet { UserDefaults.standard.set(tapToTurn, forKey: "novel.tapToTurn") } }
+    /// The left/right direction mapping for taps in paged layout.
+    var tapTurnMode: NovelTapTurnMode { didSet { UserDefaults.standard.set(tapTurnMode.rawValue, forKey: "novel.tapTurnMode") } }
     /// The script chapters are shown in (#1007).
     var script: NovelScript { didSet { UserDefaults.standard.set(script.rawValue, forKey: "novel.script") } }
     /// How strongly the background picture shows through the page colour (#1265).
     var backgroundOpacity: Double { didSet { UserDefaults.standard.set(backgroundOpacity, forKey: "novel.backgroundOpacity") } }
+    /// The text colour set apart from the theme (#3204); `.theme` follows the theme.
+    var textColor: NovelTextColor { didSet { UserDefaults.standard.set(textColor.rawValue, forKey: "novel.textColor") } }
+    /// The page colour set apart from the theme (#3231); `.theme` follows the theme.
+    var pageColor: NovelPageColor { didSet { UserDefaults.standard.set(pageColor.rawValue, forKey: "novel.pageColor") } }
     /// The picture behind the page, decoded off the main thread when the reader first opens; nil when none is set.
     private(set) var backgroundImage: CGImage?
     @ObservationIgnored private var backgroundLoaded = false
 
     static let lineHeightRange: ClosedRange<Double> = 1.3...2.4
+    static let autoAdvanceRange: ClosedRange<Double> = 2...20
     static let paragraphSpacingRange: ClosedRange<Double> = 0...1.6
     static let backgroundOpacityRange: ClosedRange<Double> = 0.1...1
     #if os(tvOS)
@@ -98,23 +141,36 @@ import TVCore
         let defaults = UserDefaults.standard
         exploreSource = defaults.string(forKey: "novel.exploreSource")
         searchGroup = defaults.string(forKey: "novel.searchGroup")
+        searchSourceKey = defaults.string(forKey: "novel.searchSourceKey")
         let size = defaults.double(forKey: "novel.fontSize")
         fontSize = Self.fontRange.contains(size) ? size : Self.defaultFont
         let height = defaults.double(forKey: "novel.lineHeight")
         lineHeight = Self.lineHeightRange.contains(height) ? height : 1.75
+        let autoAdvanceSpeed = defaults.object(forKey: "novel.autoAdvancePagesPerMinute") as? Double ?? 8
+        autoAdvancePagesPerMinute = min(Self.autoAdvanceRange.upperBound, max(Self.autoAdvanceRange.lowerBound, autoAdvanceSpeed))
         let margin = defaults.double(forKey: "novel.margin")
         self.margin = Self.marginRange.contains(margin) ? margin : Self.defaultMargin
         font = NovelFontChoice(rawValue: defaults.string(forKey: "novel.font") ?? "") ?? .songti
         theme = NovelTheme(rawValue: defaults.string(forKey: "novel.theme") ?? "") ?? .sepia
+        alwaysShowStatusBar = defaults.bool(forKey: "novel.alwaysShowStatusBar")
+        darkTheme = defaults.string(forKey: "novel.darkTheme").flatMap { NovelTheme(rawValue: $0) }
         appearance = NovelAppearance(rawValue: defaults.string(forKey: "novel.appearance") ?? "") ?? .automatic
         pageTurn = NovelPageTurn(rawValue: defaults.string(forKey: "novel.pageTurn") ?? "") ?? .pages
         let paragraph = defaults.object(forKey: "novel.paragraphSpacing") as? Double ?? NovelTypeStyle.standardParagraphSpacing
         paragraphSpacing = Self.paragraphSpacingRange.contains(paragraph) ? paragraph : NovelTypeStyle.standardParagraphSpacing
         verticalMargin = min(Self.verticalMarginRange.upperBound, max(0, defaults.double(forKey: "novel.verticalMargin")))
         curl = defaults.bool(forKey: "novel.curl")
-        script = NovelScript(rawValue: defaults.string(forKey: "novel.script") ?? "") ?? .original
+        tapToTurn = defaults.object(forKey: "novel.tapToTurn") as? Bool ?? true
+        tapTurnMode = NovelTapTurnMode(rawValue: defaults.string(forKey: "novel.tapTurnMode") ?? "") ?? .standard
+        // Never picked, with Show Source Text in the App's Script on: the app's own script, so a Traditional
+        // interface reads Traditional (#1007). Off, the book stays as written.
+        script = NovelScript(rawValue: defaults.string(forKey: "novel.script") ?? "")
+            ?? (!ContentText.isOn ? .original
+                : L10n.resolvedLanguage() == "zh-Hant" ? .traditional : L10n.resolvedLanguage() == "zh-Hans" ? .simplified : .original)
         let opacity = defaults.object(forKey: "novel.backgroundOpacity") as? Double ?? 0.35
         backgroundOpacity = Self.backgroundOpacityRange.contains(opacity) ? opacity : 0.35
+        textColor = NovelTextColor(rawValue: defaults.string(forKey: "novel.textColor") ?? "") ?? .theme
+        pageColor = NovelPageColor(rawValue: defaults.string(forKey: "novel.pageColor") ?? "") ?? .theme
         recompute()
         NotificationCenter.default.addObserver(forName: NovelSources.changedNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { NovelStore.shared.reloadSources() }
@@ -129,6 +185,7 @@ import TVCore
         recompute()
         if let key = exploreSource, !explorable.contains(where: { $0.key == key }) { exploreSource = nil }
         if let group = searchGroup, !searchGroups.contains(where: { $0.name == group }) { searchGroup = nil }
+        if let key = searchSourceKey, !searchable.contains(where: { $0.key == key }) { searchSourceKey = nil }
     }
 
     /// Lists hold thousands of sources, and views read these while scrolling, so they are worked out once per change
@@ -145,7 +202,11 @@ import TVCore
         recomputeExplore()
     }
     private func recomputeScope() {
-        searchScope = searchGroup.map { group in searchable.filter { $0.groups.contains(group) } } ?? searchable
+        if let source = searchSource {
+            searchScope = [source]
+        } else {
+            searchScope = searchGroup.map { group in searchable.filter { $0.groups.contains(group) } } ?? searchable
+        }
     }
     private func recomputeExplore() {
         currentExplore = explorable.first { $0.key == exploreSource } ?? explorable.first
@@ -226,23 +287,36 @@ import TVCore
     }
 
     /// Where reading stopped. Reading a book puts it on the shelf, most recent first.
-    func record(_ book: NovelBook, chapter: NovelChapter, count: Int, position: Double, seconds: Double? = nil) {
+    func record(_ book: NovelBook, chapter: NovelChapter, count: Int, position: Double, seconds: Double? = nil,
+                deferDiskWrite: Bool = false) {
+        // Incognito (#3021): the place isn't kept and the book doesn't join the shelf; an audiobook's neither.
+        guard Incognito.remembers else { return }
         var entry = shelfBook(book) ?? NovelLibrary.ShelfBook(book: book)
         // The entry's identity can change with its source's author spelling: drop it under the old one, and under
         // the new one, so a book read from two sources never sits on the shelf twice.
         let oldID = entry.id
         entry.book = book
         entry.chapterIndex = chapter.index; entry.chapterTitle = chapter.title; entry.chapterCount = count
+        // Reading on marks new chapters as seen: the badge never counts more than the chapters after this one,
+        // so reading up to the newest clears it.
+        entry.newChapters = NovelLibrary.ShelfBook.unreadNew(entry.newChapters, count: count, chapterIndex: chapter.index)
         entry.position = min(1, max(0, position)); entry.seconds = seconds; entry.updated = Date()
         shelf.removeAll { $0.id == oldID || $0.id == entry.id }
         shelf.insert(entry, at: 0)
-        saveShelf()
+        saveShelf(deferDiskWrite: deferDiskWrite)
     }
 
     /// A fresh table of contents says how many chapters there are: keep the shelf's "x of y" current (#2742),
     /// without moving the book or touching where reading stopped.
     func syncChapterCount(_ count: Int, for book: NovelBook) {
         guard let index = shelfIndex(book), shelf[index].chapterCount != count else { return }
+        // A table of contents that grew since the last open means new chapters. Only count it when we had a
+        // known non-zero count before, so the first open of a book doesn't badge every chapter as new.
+        let previous = shelf[index].chapterCount
+        var added = shelf[index].newChapters
+        if previous > 0 && count > previous { added += count - previous }
+        // A shorter table of contents (another source, chapters merged) can leave fewer chapters ahead.
+        shelf[index].newChapters = NovelLibrary.ShelfBook.unreadNew(added, count: count, chapterIndex: shelf[index].chapterIndex)
         shelf[index].chapterCount = count
         saveShelf()
     }
@@ -267,7 +341,44 @@ import TVCore
         saveShelf()
     }
 
-    private func saveShelf() { NovelLibrary.save(shelf, as: "shelf.json") }
+    private func saveShelf(deferDiskWrite: Bool = false) {
+        writeShelf(deferred: deferDiskWrite)
+        NotificationCenter.default.post(name: Self.shelfChanged, object: nil)
+    }
+
+    private static let shelfWriter = DispatchQueue(label: "novel.shelf", qos: .utility)
+
+    private func writeShelf(deferred: Bool = false) {
+        let snapshot = shelf
+        if deferred {
+            Self.shelfWriter.async { NovelLibrary.save(snapshot, as: "shelf.json") }
+        } else {
+            Self.shelfWriter.sync { NovelLibrary.save(snapshot, as: "shelf.json") }
+        }
+    }
+
+    // MARK: iCloud sync (#2165)
+
+    /// Posted when the shelf, a reading place or a bookmark changes, so iCloud sync uploads it.
+    static let shelfChanged = Notification.Name("NovelShelfChanged")
+
+    /// The shelf as other devices left it: books they added or took off, and where they stopped reading.
+    func adoptShelf(_ items: [CloudSyncItem<NovelLibrary.ShelfBook>]) {
+        let (next, removed) = NovelLibrary.adopt(items, into: shelf)
+        guard next != shelf else { return }
+        shelf = next
+        writeShelf()
+        for entry in removed { Task { await NovelBooks.shared.clear(entry.book) } }
+    }
+
+    /// The shelf a backup restored (#2165). Unlike a synced shelf it goes up to iCloud as a change made here.
+    func restoreShelf(_ backup: [NovelLibrary.ShelfBook], mode: BackupMode) {
+        let (next, removed) = BackupShelves.books(shelf, backup, mode: mode)
+        guard next != shelf else { return }
+        shelf = next
+        saveShelf()
+        for entry in removed { Task { await NovelBooks.shared.clear(entry.book) } }
+    }
 }
 
 enum NovelChapterTitle {
@@ -354,6 +465,64 @@ extension Color {
     }
 }
 
+/// The text colour, apart from the theme (#3204): `theme` keeps the theme's own. The reader's white tired
+/// the eyes on a long night, and black was the only pair the twelve themes could not offer on their own.
+enum NovelTextColor: String, CaseIterable, Identifiable {
+    case theme, black, white, gray, sepia, blue
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .theme: L10n.text("Theme")
+        case .black: L10n.text("Black")
+        case .white: L10n.text("White")
+        case .gray: L10n.text("Gray")
+        case .sepia: L10n.text("Sepia")
+        case .blue: L10n.text("Blue")
+        }
+    }
+    /// The colour to use, or nil to follow the theme.
+    var hex: UInt32? {
+        switch self {
+        case .theme: nil
+        case .black: 0x1A1A1A
+        case .white: 0xF2F2F2
+        case .gray: 0x767676
+        case .sepia: 0x6B4A2A
+        case .blue: 0x2A4A76
+        }
+    }
+    var color: Color? { hex.map { Color(novelHex: $0) } }
+}
+
+/// The page colour, apart from the theme (#3231): `theme` keeps the theme's own. Set beside the text colour,
+/// the two make a pair no theme had.
+enum NovelPageColor: String, CaseIterable, Identifiable {
+    case theme, white, black, gray, sepia, green
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .theme: L10n.text("Theme")
+        case .white: L10n.text("White")
+        case .black: L10n.text("Black")
+        case .gray: L10n.text("Gray")
+        case .sepia: L10n.text("Sepia")
+        case .green: L10n.text("Green")
+        }
+    }
+    /// The colour to use, or nil to follow the theme.
+    var hex: UInt32? {
+        switch self {
+        case .theme: nil
+        case .white: 0xFFFFFF
+        case .black: 0x1C1C1E
+        case .gray: 0xD6D6D6
+        case .sepia: 0xF1E8D0
+        case .green: 0xC9D6B0
+        }
+    }
+    var color: Color? { hex.map { Color(novelHex: $0) } }
+}
+
 // MARK: - Covers and cards
 
 /// A book cover from its source (with the headers it asks for); a titled placeholder when it has none.
@@ -392,8 +561,8 @@ struct NovelPlainCover: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                 Rectangle().fill(.white.opacity(0.10)).frame(width: max(2, width * 0.035)).padding(.leading, width * 0.07)
                 VStack(alignment: .leading, spacing: width * 0.05) {
-                    Text(title).font(.system(size: max(10, width * 0.13), weight: .bold, design: .serif)).lineLimit(4).minimumScaleFactor(0.6)
-                    if !author.isEmpty { Text(author).font(.system(size: max(8, width * 0.08))).lineLimit(1).opacity(0.75) }
+                    Text(ContentText.display(title)).font(.system(size: max(10, width * 0.13), weight: .bold, design: .serif)).lineLimit(4).minimumScaleFactor(0.6)
+                    if !author.isEmpty { Text(ContentText.display(author)).font(.system(size: max(8, width * 0.08))).lineLimit(1).opacity(0.75) }
                 }
                 .foregroundStyle(.white)
                 .padding(.leading, width * 0.17).padding(.trailing, width * 0.08).padding(.top, width * 0.14)
@@ -407,14 +576,18 @@ struct NovelPlainCover: View {
 struct NovelCard: View {
     let book: NovelBook
     var caption: String? = nil
+    /// Chapters added since the reader last opened the book; shown as a badge on the cover.
+    var newChapters: Int = 0
     var body: some View {
         let detail = caption ?? book.author
         #if os(tvOS)
         VStack(spacing: 5) {
-            Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit).overlay { NovelCover(book: book) }
+            Color.clear.aspectRatio(2.0 / 3.0, contentMode: .fit)
+                .overlay { NovelCover(book: book) }
+                .overlay(alignment: .topTrailing) { NovelNewChaptersBadge(count: newChapters) }
             VStack(spacing: 0) {
-                Text(book.name).font(.system(size: 26))
-                Text(detail.isEmpty ? " " : detail).font(.system(size: 22, weight: .medium)).foregroundStyle(.white.opacity(0.5))
+                Text(ContentText.display(book.name)).font(.system(size: 26))
+                Text(detail.isEmpty ? " " : ContentText.display(detail)).font(.system(size: 22, weight: .medium)).foregroundStyle(.white.opacity(0.5))
             }
             .lineLimit(1).cardCaption()
         }
@@ -424,10 +597,11 @@ struct NovelCard: View {
             Color.clear.aspectRatio(3.0 / 4.0, contentMode: .fit)
                 .overlay { NovelCover(book: book) }
                 .posterClip(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(alignment: .topTrailing) { NovelNewChaptersBadge(count: newChapters) }
             VStack(alignment: .leading, spacing: 2) {
-                Text(book.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                Text(ContentText.display(book.name)).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                     .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
-                Text(detail.isEmpty ? " " : detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(detail.isEmpty ? " " : ContentText.display(detail)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .cardCaption()
         }
@@ -441,9 +615,28 @@ struct NovelBookLink: View {
     let book: NovelBook
     var alternatives: [NovelBook] = []
     var caption: String? = nil
+    var newChapters: Int = 0
     var body: some View {
-        RouteLink { NovelDetailView(book: book, alternatives: alternatives) } label: { NovelCard(book: book, caption: caption) }
-            .cardButton()
+        RouteLink { NovelDetailView(book: book, alternatives: alternatives) } label: {
+            NovelCard(book: book, caption: caption, newChapters: newChapters)
+        }
+        .cardButton()
+    }
+}
+
+/// A small badge for chapters added since the reader last opened a book. Hidden at zero.
+struct NovelNewChaptersBadge: View {
+    let count: Int
+    var body: some View {
+        if count > 0 {
+            Text(count > 99 ? "99+" : "\(count)")
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(Color.red, in: Capsule())
+                .padding(6)
+                .accessibilityLabel(L10n.text("%lld new chapters", count))
+        }
     }
 }
 
@@ -461,11 +654,11 @@ enum NovelLayout {
 }
 
 /// A titled row of books that scrolls sideways, as the Manga and Watch Now shelves.
-struct NovelShelfRow<Item: Identifiable>: View {
+struct NovelShelfRow<Item: Identifiable, Content: View>: View {
     let title: String
     let items: [Item]
     var route: Route? = nil
-    let link: (Item) -> NovelBookLink
+    let link: (Item) -> Content
 
     var body: some View {
         #if os(tvOS)

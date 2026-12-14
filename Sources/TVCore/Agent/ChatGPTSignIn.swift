@@ -53,6 +53,8 @@ import Security
     @ObservationIgnored private var discovery: Discovery?
     @ObservationIgnored private var listener: LoopbackListener?
     @ObservationIgnored private var attempt = 0
+    /// The attempt `cancelSignIn()` last stopped.
+    @ObservationIgnored private var cancelled = 0
 
     public init(endpoints: Endpoints = .openAI, secrets: any AgentSecretStore = AgentKeychain(), defaults: UserDefaults = .standard,
                 session: URLSession = .shared, now: @escaping @Sendable () -> Date = { Date() }) {
@@ -69,7 +71,8 @@ import Security
         return id
     }
 
-    /// The client id OpenAI issued on the first sign-in (`oaiapp_…`); kept after sign-out.
+    /// The client id OpenAI issued on the first sign-in (`oaiapp_…`); kept after sign-out, and dropped when a sign-in
+    /// with it never comes back (another account or workspace, see `signIn`).
     public var clientID: String? { defaults.string(forKey: Self.clientIDKey).flatMap { $0.isEmpty ? nil : $0 } }
 
     public var email: String? { credentials?.email }
@@ -86,71 +89,118 @@ import Security
         let mine = attempt
         isSigningIn = true
         var opened: LoopbackListener?
+        // The listener whose browser page still waits for its answer: it gets "Signed in" once the tokens are saved, or
+        // is sent on to the retry's authorization (below).
+        var waiting: LoopbackListener?
         defer {
             opened?.stop()
+            waiting?.reply(done: false)
             if mine == attempt { isSigningIn = false; listener = nil }
         }
         let started = Date()
+        // The saved registration this attempt reuses, and whether OpenAI answered for it (a code, or the viewer's no) on
+        // any page of this attempt: a registration that gave a code belongs to the account chosen, even when the
+        // retry's page is closed.
+        var reused: String?, answered = false
         do {
             let discovery = try await loadDiscovery()
-            let verifier = Self.randomToken()
-            let state = Self.randomToken(), nonce = Self.randomToken()
-            let listener = try await LoopbackListener.start(ports: endpoints.callbackPorts, path: "/auth/callback", state: state)
-            opened = listener
-            guard mine == attempt else { throw CancellationError() }
-            self.listener = listener
-            let redirect = "http://127.0.0.1:\(listener.port)/auth/callback"
-            let saved = clientID
-            let url = Self.authorizationURL(endpoint: discovery.authorization, clientID: saved, hostID: hostID, redirectURI: redirect,
-                                            challenge: Self.challenge(verifier), state: state, nonce: nonce,
-                                            resource: endpoints.resource, idTokenHint: credentials?.idToken)
-            Diagnostics.shared.record(.info, "assistant", "signin start port=\(listener.port) registered=\(saved != nil)")
-            open(url)
-            let answer = try await withTaskCancellationHandler { try await listener.callback() } onCancel: { listener.cancel() }
-            if let error = answer["error"] {
-                Diagnostics.shared.record(.info, "assistant", "signin callback error=\(error.prefix(64))")
-                if error == "access_denied" { throw AgentFailure(.cancelled, L10n.text("Sign-in was cancelled."), code: error) }
-                throw AgentFailure(.unauthorized, L10n.text("Sign-in didn't finish. Try again."), code: error)
+            // OpenAI: a code the token endpoint refuses (invalid_grant) is discarded and the sign-in starts again with the
+            // issued client id kept. Some first registrations had their code refused at once (#3756) while OpenAI told the
+            // viewer the app was connected; the second authorization goes to the registration just made, so it runs once
+            // by itself instead of ending at "Sign-in didn't finish".
+            var retried = false
+            var tokens: TokenResponse?
+            var client = "", nonce = "", scope: String?
+            while tokens == nil {
+                let verifier = Self.randomToken()
+                let state = Self.randomToken()
+                nonce = Self.randomToken()
+                opened?.stop()
+                let listener = try await LoopbackListener.start(ports: endpoints.callbackPorts, path: "/auth/callback", state: state)
+                opened = listener
+                guard mine == attempt, cancelled != mine else { throw CancellationError() }
+                self.listener = listener
+                let redirect = "http://127.0.0.1:\(listener.port)/auth/callback"
+                let saved = clientID
+                reused = saved
+                let url = Self.authorizationURL(endpoint: discovery.authorization, clientID: saved, hostID: hostID, redirectURI: redirect,
+                                                challenge: Self.challenge(verifier), state: state, nonce: nonce,
+                                                resource: endpoints.resource, idTokenHint: credentials?.idToken)
+                // The retry goes on in the page that got the refused code (#4290, #4316). Each sheet is a private browser
+                // session (#3925), so a new sheet started signed out and asked for the account again; the viewer closed
+                // it, which dropped the registration, and every next try registered again and was refused again.
+                let samePage = waiting?.redirect(to: url) == true
+                waiting = nil
+                Diagnostics.shared.record(.info, "assistant", "signin start port=\(listener.port) registered=\(saved != nil)\(samePage ? " same page" : "")")
+                if !samePage { open(url) }
+                let answer = try await withTaskCancellationHandler { try await listener.callback() } onCancel: { listener.cancel() }
+                waiting = listener
+                if let error = answer["error"] {
+                    Diagnostics.shared.record(.info, "assistant", "signin callback error=\(error.prefix(64))")
+                    if error == "access_denied" { answered = true; throw AgentFailure(.cancelled, L10n.text("Sign-in was cancelled."), code: error) }
+                    throw AgentFailure(.unauthorized, L10n.text("Sign-in didn't finish. Try again."), code: error)
+                }
+                guard let code = answer["code"], !code.isEmpty else { throw AgentFailure(.invalidResponse, L10n.text("Sign-in didn't finish. Try again."), code: "no_code") }
+                answered = true
+                let issued = answer["client_id"].flatMap { $0.isEmpty ? nil : $0 }
+                if let saved {
+                    if let issued, issued != saved { throw AgentFailure(.invalidResponse, L10n.text("Sign-in didn't finish. Try again."), code: "client_mismatch") }
+                    client = saved
+                } else {
+                    guard let issued else { throw AgentFailure(.invalidResponse, L10n.text("Sign-in didn't finish. Try again."), code: "registration_incomplete") }
+                    client = issued
+                    // Saved before the code is exchanged, as OpenAI asks: if the exchange fails, the next attempt signs in to
+                    // this registration instead of registering the app again.
+                    defaults.set(issued, forKey: Self.clientIDKey)
+                    Diagnostics.shared.record(.info, "assistant", "signin registered")
+                }
+                do {
+                    tokens = try await tokenRequest(discovery.token, ["grant_type": "authorization_code", "client_id": client, "code": code,
+                                                                      "code_verifier": verifier, "redirect_uri": redirect, "resource": endpoints.resource])
+                } catch let failure as AgentFailure where failure.code == "invalid_grant" && !retried {
+                    retried = true
+                    Diagnostics.shared.record(.info, "assistant", "signin retry after invalid_grant")
+                }
+                scope = answer["scope"]
             }
-            guard let code = answer["code"], !code.isEmpty else { throw AgentFailure(.invalidResponse, L10n.text("Sign-in didn't finish. Try again."), code: "no_code") }
-            let issued = answer["client_id"].flatMap { $0.isEmpty ? nil : $0 }
-            let client: String
-            if let saved {
-                if let issued, issued != saved { throw AgentFailure(.invalidResponse, L10n.text("Sign-in didn't finish. Try again."), code: "client_mismatch") }
-                client = saved
-            } else {
-                guard let issued else { throw AgentFailure(.invalidResponse, L10n.text("Sign-in didn't finish. Try again."), code: "registration_incomplete") }
-                client = issued
-                // Saved before the code is exchanged, as OpenAI asks: if the exchange fails, the next attempt signs in to
-                // this registration instead of registering the app again.
-                defaults.set(issued, forKey: Self.clientIDKey)
-                Diagnostics.shared.record(.info, "assistant", "signin registered")
-            }
-            let tokens = try await tokenRequest(discovery.token, ["grant_type": "authorization_code", "client_id": client, "code": code,
-                                                                  "code_verifier": verifier, "redirect_uri": redirect, "resource": endpoints.resource])
+            guard let tokens else { throw CancellationError() }
             guard let idToken = tokens.idToken, let refresh = tokens.refreshToken else {
                 throw AgentFailure(.invalidResponse, L10n.text("Sign-in didn't finish. Try again."), code: "missing_tokens")
             }
             let keys = try await loadKeys(discovery.jwks)
             let claims = try Self.verifyIDToken(idToken, issuer: discovery.issuer, clientID: client, nonce: nonce, now: now(), keys: keys)
-            let scopes = (tokens.scope ?? answer["scope"] ?? "").split(separator: " ").map(String.init)
+            let scopes = (tokens.scope ?? scope ?? "").split(separator: " ").map(String.init)
             let record = Credentials(email: claims["email"]?.string ?? "", subject: claims["sub"]?.string ?? "", clientID: client,
                                      idToken: idToken, accessToken: tokens.accessToken, refreshToken: refresh,
                                      expiresAt: now().addingTimeInterval(tokens.expiresIn ?? 3600), earliestRefreshAt: tokens.earliestRefreshAt,
                                      scopes: scopes, savedAt: now())
             save(record)
+            waiting?.reply(done: true)
+            waiting = nil
             Diagnostics.shared.record(.info, "assistant", "signin ok direct=\(scopes.contains(Self.directScope)) \(AgentHTTP.elapsed(started))")
         } catch {
             let failure = AgentFailures.failure(error)
             Diagnostics.shared.record(failure.kind == .cancelled ? .info : .warning, "assistant",
                                       "signin failed kind=\(failure.kind.rawValue) status=\(failure.status.map(String.init) ?? "-") code=\(failure.code ?? "-")")
+            // A registration belongs to the ChatGPT account and workspace that made it (OpenAI: reuse it only for that
+            // account). Choosing another one stops on OpenAI's own page ("only available to members of its workspace",
+            // 3p_login_workspace_scope_denied) and never calls back, so every retry with the saved id failed the same way.
+            // A reused registration that got no answer is dropped: the next attempt registers for whichever account is
+            // chosen. The viewer's plain no (access_denied) and failures after the code keep it.
+            if let reused, !answered, defaults.string(forKey: Self.clientIDKey) == reused {
+                defaults.removeObject(forKey: Self.clientIDKey)
+                Diagnostics.shared.record(.info, "assistant", "signin dropped registration")
+            }
             if failure.kind == .cancelled, failure.code == nil { throw AgentFailure(.cancelled, L10n.text("Sign-in was cancelled.")) }
             throw failure
         }
     }
 
     /// Stops a sign-in waiting for the browser (the viewer closed the sheet).
+    /// An attempt still loading OpenAI's configuration or starting its listener has no listener to stop yet: it ends at
+    /// its next step, rather than open the browser afterwards and wait for an answer nobody gives.
     public func cancelSignIn() {
+        cancelled = attempt
         listener?.cancel()
         listener = nil
     }
@@ -444,8 +494,9 @@ import Security
     }
 }
 
-/// The sign-in's redirect listener on 127.0.0.1: waits for `GET <path>?…&state=<state>`, answers with a short page
-/// and hands back the query. Other requests get a 404 and the wait goes on.
+/// The sign-in's redirect listener on 127.0.0.1: waits for `GET <path>?…&state=<state>` and hands back the query. A
+/// refusal is answered with a short page at once; a code's page waits for `reply` (once the code is exchanged) or
+/// `redirect` (the retry's authorization, in the same browser session). Other requests get a 404 and the wait goes on.
 final class LoopbackListener: @unchecked Sendable {
     let port: UInt16
     private let listener: NWListener
@@ -454,6 +505,8 @@ final class LoopbackListener: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: CheckedContinuation<[String: String], Error>?
     private var result: Result<[String: String], Error>?
+    /// The browser's request for the callback with a code, answered by `reply` or `redirect`.
+    private var held: NWConnection?
 
     private init(listener: NWListener, port: UInt16, path: String, state: String) {
         self.listener = listener; self.port = port; self.path = path; self.state = state
@@ -508,7 +561,26 @@ final class LoopbackListener: @unchecked Sendable {
         }
     }
 
-    func cancel() { finish(.failure(CancellationError())) }
+    func cancel() {
+        finish(.failure(CancellationError()))
+        reply(done: false)
+    }
+
+    /// Answers the page waiting on the code: signed in, or not finished.
+    func reply(done: Bool) {
+        guard let connection = lock.withLock({ () -> NWConnection? in defer { held = nil }; return held }) else { return }
+        send(connection, status: "200 OK", text: done ? L10n.text("Signed in. You can return to Yingxia.") : L10n.text("Sign-in didn't finish. You can return to Yingxia."))
+    }
+
+    /// Sends the page waiting on the code on to `url`. False when no page waits (it was answered or went away).
+    func redirect(to url: URL) -> Bool {
+        guard let connection = lock.withLock({ () -> NWConnection? in defer { held = nil }; return held }) else { return false }
+        let location = url.absoluteString
+        guard !location.contains("\r"), !location.contains("\n") else { send(connection, status: "400 Bad Request", text: ""); return false }
+        let response = Data("HTTP/1.1 302 Found\r\nLocation: \(location)\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+        return true
+    }
 
     func stop() { listener.cancel() }
 
@@ -550,7 +622,15 @@ final class LoopbackListener: @unchecked Sendable {
             return
         }
         let done = query["error"] == nil
-        send(connection, status: "200 OK", text: done ? L10n.text("Signed in. You can return to Yingxia.") : L10n.text("Sign-in didn't finish. You can return to Yingxia."))
+        // The first code's page waits: "Signed in" only once the code is exchanged, or on to the retry's authorization.
+        let holds = done && lock.withLock { () -> Bool in
+            guard result == nil, held == nil else { return false }
+            held = connection
+            return true
+        }
+        if !holds {
+            send(connection, status: "200 OK", text: done ? L10n.text("Signed in. You can return to Yingxia.") : L10n.text("Sign-in didn't finish. You can return to Yingxia."))
+        }
         finish(.success(query))
     }
 

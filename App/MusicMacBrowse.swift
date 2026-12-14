@@ -104,7 +104,7 @@ struct MusicCollectionTile: View {
         #if os(tvOS)
         // Watch Now's and Discover's card: the cover lifts and the captions move down from under it.
         RouteLink { MusicCollectionView(collection: collection) } label: {
-            WatchNowTVCover(title: collection.title, detail: collection.subtitle ?? collection.platform.name, poster: collection.artwork,
+            WatchNowTVCover(title: ContentText.display(collection.title), detail: collection.subtitle.map { ContentText.display($0) } ?? collection.platform.name, poster: collection.artwork,
                             square: true, symbol: collection.kind == .album ? "square.stack" : "music.note.list")
         }
         .cardButton()
@@ -116,7 +116,7 @@ struct MusicCollectionTile: View {
                     .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.black.opacity(hovering ? 0.12 : 0)) }
                     .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(collection.title).font(Self.titleFont).foregroundStyle(.primary).lineLimit(1)
+                    Text(ContentText.display(collection.title)).font(Self.titleFont).foregroundStyle(.primary).lineLimit(1)
                     Text(collection.subtitle ?? collection.platform.name).font(Self.subtitleFont).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -277,6 +277,8 @@ private struct MusicSongCell: View {
             Button { store.music.addToUpNext([track]) } label: { Label(L10n.text("Add to Up Next"), systemImage: "text.line.last.and.arrowtriangle.forward") }
             MusicPlaylistMenu(tracks: [track])
             MusicArtistMenu(track: track)
+            MusicAlbumMenu(track: track)
+            MusicVideoMenuItem(track: track)
             Divider()
             MusicDownloadMenuItems(tracks: [track])
         }
@@ -285,6 +287,7 @@ private struct MusicSongCell: View {
             MusicArtwork(url: track.artwork, size: MusicBrowseMetrics.songArt)
                 .overlay { if current || hovering { MusicPlayingBadge(current: current) } }
             labels(current: current, title: 12.5, artist: 11.5)
+            MusicRowHeart(track: track, revealed: hovering)
             MusicTrackMenu(tracks: [track])
         }
         .padding(.vertical, 7)
@@ -300,9 +303,9 @@ private struct MusicSongCell: View {
 
     private func labels(current: Bool, title: CGFloat, artist: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(track.title).font(.system(size: title, weight: .medium)).lineLimit(1)
+            Text(track.displayTitle).font(.system(size: title, weight: .medium)).lineLimit(1)
                 .foregroundStyle(current ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.primary))
-            Text(track.artistLine).font(.system(size: artist)).foregroundStyle(.secondary).lineLimit(1)
+            Text(track.displayArtistLine).font(.system(size: artist)).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -327,6 +330,8 @@ private struct MusicPlayingBadge: View {
 struct MusicTrackMenu: View {
     @Environment(Store.self) private var store
     let tracks: [MusicTrack]
+    /// A saved song on a cached page offers to write its file out.
+    var export: (() -> Void)?
     var body: some View {
         Menu {
             if tracks.count == 1, let track = tracks.first {
@@ -336,9 +341,16 @@ struct MusicTrackMenu: View {
             Button { store.music.playNext(tracks) } label: { Label(L10n.text("Play Next"), systemImage: "text.line.first.and.arrowtriangle.forward") }
             Button { store.music.addToUpNext(tracks) } label: { Label(L10n.text("Add to Up Next"), systemImage: "text.line.last.and.arrowtriangle.forward") }
             MusicPlaylistMenu(tracks: tracks)
-            if tracks.count == 1, let track = tracks.first { MusicArtistMenu(track: track) }
+            if tracks.count == 1, let track = tracks.first {
+                MusicArtistMenu(track: track)
+                MusicAlbumMenu(track: track)
+                MusicVideoMenuItem(track: track)
+            }
             Divider()
             MusicDownloadMenuItems(tracks: tracks)
+            if let export {
+                Button(L10n.text("Export"), systemImage: "square.and.arrow.up", action: export)
+            }
         } label: {
             Image(systemName: "ellipsis").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 26, height: 26).contentShape(.rect)
@@ -354,6 +366,10 @@ struct MusicTrackMenu: View {
 struct MusicSongTable: View {
     let tracks: [MusicTrack]
     var numbered = false
+    /// A saved song on a cached page offers to write its file out; nil in the rest of the app.
+    var export: ((MusicTrack) -> Void)?
+    /// The page's edit mode (#2022, #4486): while it is on, a click picks a song.
+    var picker: MusicSongPicker?
     let play: (Int) -> Void
     @State private var width: CGFloat = 800
 
@@ -365,6 +381,7 @@ struct MusicSongTable: View {
                     Text(L10n.text("Song")).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 48)
                     Text(L10n.text("Artist")).frame(width: artist, alignment: .leading)
                     Text(L10n.text("Album")).frame(width: album, alignment: .leading)
+                    Color.clear.frame(width: 26, height: 1)
                     Text(L10n.text("Time")).frame(width: 44, alignment: .trailing)
                     Color.clear.frame(width: 26, height: 1)
                 }
@@ -373,7 +390,9 @@ struct MusicSongTable: View {
                 .overlay(alignment: .bottom) { Divider() }
             }
             ForEach(Array(tracks.enumerated()), id: \.offset) { index, track in
-                MusicSongTableRow(index: index, track: track, numbered: numbered, artist: artist, album: album) { play(index) }
+                let exporter = export.map { exporter in { exporter(track) } }
+                MusicSongTableRow(index: index, track: track, numbered: numbered, artist: artist, album: album,
+                                  export: exporter, picker: picker) { play(index) }
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
@@ -387,12 +406,18 @@ private struct MusicSongTableRow: View {
     let numbered: Bool
     let artist: CGFloat
     let album: CGFloat
+    /// A saved song on a cached page offers to write its file out.
+    let export: (() -> Void)?
+    let picker: MusicSongPicker?
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         let current = store.music.track?.id == track.id
+        let picking = picker?.active == true
+        let picked = picking && picker?.contains(track) == true
         HStack(spacing: 12) {
+            if picking { MusicPickMark(on: picked) }
             if numbered {
                 Group {
                     if current { MusicActivityMark() }
@@ -406,48 +431,64 @@ private struct MusicSongTableRow: View {
                     .overlay { if current || hovering { MusicPlayingBadge(current: current) } }
             }
             HStack(spacing: 6) {
-                Text(track.title).lineLimit(1)
+                Text(track.displayTitle).lineLimit(1)
                     .fontWeight(current ? .semibold : .regular)
                     .foregroundStyle(current ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.primary))
                 ForEach(track.tags.sorted(), id: \.self) { Pill(text: $0.name) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if !numbered {
-                Text(track.artistLine).lineLimit(1).foregroundStyle(.secondary).frame(width: artist, alignment: .leading)
-                Text(track.album ?? "").lineLimit(1).foregroundStyle(.secondary).frame(width: album, alignment: .leading)
+                Text(track.displayArtistLine).lineLimit(1).foregroundStyle(.secondary).frame(width: artist, alignment: .leading)
+                Text(track.displayAlbum ?? "").lineLimit(1).foregroundStyle(.secondary).frame(width: album, alignment: .leading)
             }
+            // Liked songs keep a rose heart; the others show one on hover (#3182).
+            MusicRowHeart(track: track, revealed: hovering && !picking).frame(width: 26).opacity(picking ? 0 : 1).disabled(picking)
             Text(track.duration.map(MusicTime.text) ?? "").monospacedDigit().foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
-            MusicTrackMenu(tracks: [track])
+            MusicTrackMenu(tracks: [track], export: export).opacity(picking ? 0 : 1).disabled(picking)
         }
         .font(.system(size: 13))
         .padding(.horizontal, 10).padding(.vertical, numbered ? 9 : 6)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(hovering ? 0.05 : 0)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(picked ? AnyShapeStyle(Brand.accent.opacity(0.14)) : AnyShapeStyle(Color.primary.opacity(hovering ? 0.05 : 0))))
         .overlay(alignment: .bottom) { Divider().padding(.leading, numbered ? 46 : 58) }
         .contentShape(.rect)
-        .onTapGesture(perform: action)
+        .onTapGesture { tap(picking) }
         .onHover { hovering = $0 }
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(current ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction(.default, action)
+        .accessibilityAddTraits(current || picked ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default) { tap(picking) }
+    }
+
+    private func tap(_ picking: Bool) {
+        if picking, let picker { picker.toggle(track) } else { action() }
     }
 }
 
-/// Every song a search found, as a table.
+/// Every song a search found, as a table. Select picks several to add to a playlist at once (#4486).
 struct MusicSongsPage: View {
     @Environment(Store.self) private var store
     let title: String
     let tracks: [MusicTrack]
+    @State private var picker = MusicSongPicker(.list)
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Text(title).font(.largeTitle.weight(.bold))
-                MusicSongTable(tracks: tracks) { store.music.play(MusicQueue(tracks: tracks, start: $0)) }
+                HStack(alignment: .firstTextBaseline) {
+                    Text(title).font(.largeTitle.weight(.bold))
+                    Spacer()
+                    if !picker.active, !tracks.isEmpty {
+                        Button(L10n.text("Select")) { withAnimation(.smooth(duration: 0.2)) { picker.begin() } }
+                            .accessibilityIdentifier("music.select")
+                    }
+                }
+                MusicSongTable(tracks: tracks, picker: picker) { store.music.play(MusicQueue(tracks: tracks, start: $0)) }
             }
             .pageContainer()
         }
         .screenBackdrop()
         .navigationTitle(title)
         .toolbar(removing: .title)
+        .musicPickerBar(picker, tracks: tracks)
     }
 }
 
@@ -457,15 +498,20 @@ struct MusicCollectionHeader: View {
     @Environment(Store.self) private var store
     let collection: MusicCollection
     let tracks: [MusicTrack]
+    /// Apple Music's cover of the album, when its catalog has it (`MusicLargeArtwork`).
+    var apple: String?
+    /// The page's edit mode, which Select starts (#4486).
+    var picker: MusicSongPicker?
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 28) {
-            MusicArtwork(url: collection.artwork, size: 236, symbol: collection.kind == .album ? "square.stack" : "music.note.list")
+            MusicLargeArtwork(url: collection.artwork, lookup: .album(apple), size: 236,
+                              symbol: collection.kind == .album ? "square.stack" : "music.note.list")
                 .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
             VStack(alignment: .leading, spacing: 4) {
-                Text(collection.title).font(.system(size: 26, weight: .bold)).lineLimit(2)
+                Text(ContentText.display(collection.title)).font(.system(size: 26, weight: .bold)).lineLimit(2)
                 if let subtitle = collection.subtitle {
-                    Text(subtitle).font(.system(size: 22)).lineLimit(1)
+                    Text(ContentText.display(subtitle)).font(.system(size: 22)).lineLimit(1)
                         .foregroundStyle(collection.kind == .album ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.secondary))
                 }
                 Text(details).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 2)
@@ -483,9 +529,17 @@ struct MusicCollectionHeader: View {
                         Image(systemName: "plus").frame(width: 34, height: 34)
                     }
                     .buttonStyle(MusicHeaderButtonStyle()).help(L10n.text("Add to Up Next")).accessibilityLabel(L10n.text("Add to Up Next"))
+                    .disabled(store.music.isUpNextTail(tracks))
                     MusicDownloadButton(tracks: tracks, collection: collection, side: 34).buttonStyle(MusicHeaderButtonStyle())
                     MusicCollectionLikeButton(collection: collection, iconOnly: true, side: 34).buttonStyle(MusicHeaderButtonStyle())
                         .help(L10n.text(store.favorites.contains(collection) ? "Unlike" : "Like"))
+                    if let picker, !picker.active {
+                        Button { withAnimation(.smooth(duration: 0.2)) { picker.begin() } } label: {
+                            Image(systemName: "checkmark.circle").frame(width: 34, height: 34)
+                        }
+                        .buttonStyle(MusicHeaderButtonStyle()).help(L10n.text("Select")).accessibilityLabel(L10n.text("Select"))
+                        .accessibilityIdentifier("music.select")
+                    }
                 }
                 .disabled(tracks.isEmpty)
             }
@@ -496,7 +550,7 @@ struct MusicCollectionHeader: View {
 
     private var details: String {
         [L10n.text(collection.kind == .album ? "Album" : "Playlist"), collection.year,
-         collection.trackCount.map { L10n.text("%lld songs", $0) }, collection.platform.name]
+         collection.trackCount.map { MusicCount.songs($0) }, collection.platform.name]
             .compactMap { $0 }.joined(separator: " · ")
     }
 }

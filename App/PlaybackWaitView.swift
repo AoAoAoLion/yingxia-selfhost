@@ -13,6 +13,8 @@ struct PlaybackWait: Equatable {
     var caption: String?
     /// Points to the other lines, under the ⋯ button, drawn with that button's own symbol.
     var suggestsLines = false
+    /// The other lines are a live channel's, in the Channel List rather than under Episodes.
+    var linesInChannelList = false
     /// The small print, once the wait has run `detailsAfter`: the download's speed and size, and the player's last steps.
     var detail: String?
     var steps: [String] = []
@@ -29,35 +31,46 @@ struct PlaybackWait: Equatable {
     var appearAfter: TimeInterval = 0
     /// When the wait began, if it began before this view (see `PlaybackWaitView.init`).
     var since: Date? = nil
+    /// Whether the other lines are a live channel's, for the player that owns the sheet to open.
+    var linesInChannelList = false
+    /// Opens the Episodes or Channel List sheet, where the player offers one; nil leaves the hint as words.
+    var openLines: (() -> Void)? = nil
     let state: @MainActor (TimeInterval) -> PlaybackWait
-    /// Fades in, but goes at once: the first frame takes its place with no crossfade.
+    /// Fades in, but goes at once: the start's wait leaves through its dots by itself (`PlaybackWaitLayer`).
     static let transition = AnyTransition.asymmetric(insertion: .opacity, removal: .identity)
     var view: some View {
-        PlaybackWaitView(artwork: artwork, starting: starting, showsWords: showsWords, appearAfter: appearAfter, since: since, state: state).id(starting)
+        PlaybackWaitView(artwork: artwork, starting: starting, showsWords: showsWords, appearAfter: appearAfter,
+                         since: since, openLines: openLines, state: state).id(starting)
     }
 }
 
 /// While a video gets ready: its artwork across the whole player, blurred, and one line of words over it. It sits in
 /// the player's content overlay, under AVKit's own controls, so a tap still reaches them, and nothing of it covers
-/// their rows.
+/// their rows. Only the line hint itself takes a tap, when the player gives it somewhere to go (#5117).
 struct PlaybackWaitView: View {
     let artwork: PlaybackArtwork
     let starting: Bool
     var showsWords = true
     var appearAfter: TimeInterval = 0
+    var openLines: (() -> Void)? = nil
     let state: @MainActor (TimeInterval) -> PlaybackWait
     @State private var started: Date
     @State private var poster: CGImage?
+    /// Settings › Playback › Loading Animation, read once a wait begins.
+    @State private var pattern = DotPattern.current
+    /// Classic (`LoadingStyle`): the spinner and the light sweep from before the dots.
+    @State private var classic = LoadingStyle.isClassic
 
     /// A view made again mid-wait (the Mac's player view is remade when its controls come) picks up where the last one
     /// was: the wait's own start, and the cover already decoded, in its first frame. Starting over, the cover went and
     /// faded back and the words hid again, as if the video had loaded and then gone back to waiting.
     init(artwork: PlaybackArtwork, starting: Bool, showsWords: Bool = true, appearAfter: TimeInterval = 0, since: Date? = nil,
-         state: @escaping @MainActor (TimeInterval) -> PlaybackWait) {
+         openLines: (() -> Void)? = nil, state: @escaping @MainActor (TimeInterval) -> PlaybackWait) {
         self.artwork = artwork
         self.starting = starting
         self.showsWords = showsWords
         self.appearAfter = appearAfter
+        self.openLines = openLines
         self.state = state
         _started = State(initialValue: since ?? Date())
         _poster = State(initialValue: starting ? artwork.poster.flatMap { PosterPalette.cachedImage($0, headers: artwork.headers) } : nil)
@@ -70,15 +83,17 @@ struct PlaybackWaitView: View {
             let layout = Self.layout(size: proxy.size, picture: picture)
             ZStack {
                 if starting {
+                    Group {
                     // Behind an error only the colours stay, so the message has the stage to itself.
                     if showsWords { artwork(in: proxy.size, picture: picture) } else { ambient }
+                }
+                .allowsHitTesting(false)
                 }
                 if showsWords { words(in: proxy.size, layout: layout) }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .ignoresSafeArea()
-        .allowsHitTesting(false)
         .environment(\.colorScheme, .dark)
         .task(id: artwork.poster) {
             guard starting, poster == nil, let url = artwork.poster else { return }
@@ -107,24 +122,34 @@ struct PlaybackWaitView: View {
         .clipped()
     }
 
-    /// The artwork filling the whole player, blurred, whatever its shape; a dark band with the light passing over it
-    /// where the picture will be when there is none.
-    @ViewBuilder private func artwork(in size: CGSize, picture: CGRect) -> some View {
-        if let poster {
-            Color.black.overlay {
-                Image(decorative: poster, scale: 1).resizable().scaledToFill()
-                    .blur(radius: max(16, min(size.width, size.height) * 0.04), opaque: true)
-                    .overlay(Color.black.opacity(0.3))
-            }
-            .frame(width: size.width, height: size.height).clipped()
-            .transition(.opacity)
-        } else {
-            ZStack {
+    /// The artwork filling the whole player, blurred, whatever its shape, or plain black when
+    /// there is none (Classic: a dark band where the picture will be); either way the chosen pattern's dots breathe across the whole player (`BreathingField`).
+    private func artwork(in size: CGSize, picture: CGRect) -> some View {
+        ZStack {
+            if let poster {
+                Color.black.overlay {
+                    Image(decorative: poster, scale: 1).resizable().scaledToFill()
+                        .blur(radius: max(16, min(size.width, size.height) * 0.04), opaque: true)
+                        .overlay(Color.black.opacity(0.3))
+                }
+                .frame(width: size.width, height: size.height).clipped()
+                .transition(.opacity)
+            } else {
                 Color.black
-                LinearGradient(colors: [Color(white: 0.15), Color(white: 0.06)], startPoint: .top, endPoint: .bottom)
-                    .overlay { if !reduceMotion { LightSweep() } }
-                    .frame(width: picture.width, height: picture.height).clipped()
-                    .position(x: picture.midX, y: picture.midY)
+                // Classic marks where the picture will be with a lighter band; the dots fill the player on plain black.
+                if classic {
+                    LinearGradient(colors: [Color(white: 0.15), Color(white: 0.06)], startPoint: .top, endPoint: .bottom)
+                        .overlay { if !reduceMotion { LightSweep() } }
+                        .frame(width: picture.width, height: picture.height).clipped()
+                        .position(x: picture.midX, y: picture.midY)
+                }
+            }
+            if !classic {
+                // Over the whole player, not just where the picture will be: in portrait that left a band of dots
+                // across the middle of a blurred screen.
+                BreathingField(pattern: pattern)
+                    .frame(width: size.width, height: size.height)
+                    .position(x: size.width / 2, y: size.height / 2)
             }
         }
     }
@@ -144,8 +169,8 @@ struct PlaybackWaitView: View {
 
     @MainActor private static func layout(size: CGSize, picture: CGRect) -> WaitLayout {
         #if os(iOS)
-        // AVKit puts its play button over the middle of the picture: the card is centred on it, in both orientations.
-        let axis = controlsAxis(width: size.width), centre = picture.midY
+        // The player draws its own play/pause button dead centre of the picture; centre the words on that axis.
+        let axis = size.width / 2, centre = picture.midY
         if size.height > size.width * 1.2 {
             // Upright: clear of the title bar above, with the words hanging under the card, clear of the scrubber.
             let half = max(40, min(size.height * 0.19, centre - 176, size.height - 230 - centre))
@@ -164,29 +189,11 @@ struct PlaybackWaitView: View {
         // don't jump when the controls come and go.
         return WaitLayout(card: picture, axis: size.width / 2, wordsTop: size.height / 2 + 34 + 22)
         #else
-        // AVKit spins its own wheel in the middle: the words stay low, above the transport bar.
+        // The words stay low, above the transport bar. AVKit's own wheel in the middle is hidden while they or the dots
+        // show (`TitleSafePlayerController.hidesLoadingIndicator`).
         return WaitLayout(card: picture, axis: size.width / 2, wordsBottom: bottomGap)
         #endif
     }
-
-    #if os(iOS)
-    /// Where AVKit centres its play button. On an iPhone held sideways it lays its controls out from the camera side's
-    /// safe inset to 8 pt from the other edge (measured on iOS 26.5), so the button sits off the screen's middle.
-    /// The player's overlay gets no safe area of its own, so this reads the window's.
-    @MainActor private static func controlsAxis(width: CGFloat) -> CGFloat {
-        guard UIDevice.current.userInterfaceIdiom == .phone,
-              let scene = UIApplication.shared.appWindowScene, scene.activationState == .foregroundActive,
-              let window = scene.keyWindow ?? scene.windows.first,
-              // A phone held sideways. iPhone Duo's inner display is regular both ways and keeps the camera elsewhere.
-              window.traitCollection.verticalSizeClass == .compact else { return width / 2 }
-        let insets = window.safeAreaInsets
-        switch scene.interfaceOrientation {
-        case .landscapeRight: return (insets.left + width - 8) / 2 // camera on the left
-        case .landscapeLeft: return (8 + width - insets.right) / 2 // camera on the right
-        default: return width / 2
-        }
-    }
-    #endif
 
     private func words(in size: CGSize, layout: WaitLayout) -> some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
@@ -194,39 +201,56 @@ struct PlaybackWaitView: View {
             let wait = elapsed >= appearAfter ? state(elapsed) : nil
             let stack = VStack(spacing: 10) {
                 if let wait {
-                    HStack(spacing: 10) {
-                        ProgressView().appControlSize(.small).tint(.white)
-                        // A new message replaces the old with a soft blur rather than two lines crossing.
-                        line(wait, inline: layout.inlineCaption).lineLimit(1)
-                            .id("\(wait.message)|\(wait.caption ?? "")|\(wait.suggestsLines)").transition(.blurReplace)
-                    }
-                    .font(Self.pillFont)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, Self.pillPadding * 1.6).padding(.vertical, Self.pillPadding)
-                    .glassSurface(.regular, in: Capsule())
-                    if !layout.inlineCaption, let caption = caption(wait) {
-                        caption.font(Self.captionFont).foregroundStyle(.white.opacity(0.66))
-                            .multilineTextAlignment(.center).lineLimit(2)
-                            .frame(maxWidth: Self.captionWidth)
-                            .transition(.opacity)
-                    }
+                    message(wait, layout: layout)
                     if wait.detail != nil || !wait.steps.isEmpty {
                         WaitDetails(detail: wait.detail, steps: Array(wait.steps.suffix(layout.inlineCaption ? 1 : 2)))
                             .frame(maxWidth: Self.captionWidth)
                             .transition(.opacity)
+                            .allowsHitTesting(false)
                     }
                 }
             }
             .animation(.smooth(duration: 0.45), value: wait)
             .padding(.horizontal, 24)
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: wait?.suggestsLines == true && openLines != nil ? .contain : .combine)
             VStack(spacing: 0) {
-                if let top = layout.wordsTop { Color.clear.frame(height: top) } else { Spacer(minLength: 0) }
+                if let top = layout.wordsTop { Spacer(minLength: 0).frame(height: top) } else { Spacer(minLength: 0) }
                 stack
-                if layout.wordsTop == nil { Color.clear.frame(height: layout.wordsBottom) } else { Spacer(minLength: 0) }
+                if layout.wordsTop == nil { Spacer(minLength: 0).frame(height: layout.wordsBottom) } else { Spacer(minLength: 0) }
             }
             .frame(width: size.width, height: size.height)
             .offset(x: layout.axis - size.width / 2)
+        }
+    }
+
+    @ViewBuilder private func message(_ wait: PlaybackWait, layout: WaitLayout) -> some View {
+        let content = VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                if classic { ProgressView().appControlSize(.small).tint(.white) }
+                else { BreathingDots(size: Self.markSize, color: .white) }
+                // A new message replaces the old with a soft blur rather than two lines crossing.
+                line(wait, inline: layout.inlineCaption).lineLimit(1)
+                    .id("\(wait.message)|\(wait.caption ?? "")|\(wait.suggestsLines)").transition(.blurReplace)
+            }
+            .font(Self.pillFont)
+            .foregroundStyle(.white)
+            .padding(.horizontal, Self.pillPadding * 1.6).padding(.vertical, Self.pillPadding)
+            .playerSurface(.regular, in: Capsule(), backed: true)
+            if !layout.inlineCaption, let caption = caption(wait) {
+                caption.font(Self.captionFont).foregroundStyle(.white.opacity(0.66))
+                    .multilineTextAlignment(.center).lineLimit(2)
+                    .frame(maxWidth: Self.captionWidth)
+                    .transition(.opacity)
+            }
+        }
+        // The whole message is a button (#5117) when it suggests another line.
+        // No contentShape: the pill and caption take the tap, the gap between them does not.
+        if wait.suggestsLines, let openLines {
+            Button(action: openLines) { content }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("player.wait.openLines")
+        } else {
+            content.allowsHitTesting(false)
         }
     }
 
@@ -242,8 +266,9 @@ struct PlaybackWaitView: View {
         #if os(tvOS)
         return Text(L10n.text("Another line may be faster:")) + Text(" ") + Text(Image(systemName: "ellipsis.circle")) + Text(" › " + L10n.text("Episodes"))
         #else
-        // The player's Episodes button (#524).
-        return Text(L10n.text("Another line may be faster:")) + Text(" ") + Text(Image(systemName: PlayerEpisodesSheet.symbol)) + Text(" " + L10n.text("Episodes"))
+        // The player's Episodes button (#524), or for a live channel's lines its Channel List button.
+        let (symbol, button) = wait.linesInChannelList ? (PlayerChannelsSheet.symbol, L10n.text("Channel List")) : (PlayerEpisodesSheet.symbol, L10n.text("Episodes"))
+        return Text(L10n.text("Another line may be faster:")) + Text(" ") + Text(Image(systemName: symbol)) + Text(" " + button)
         #endif
     }
 
@@ -251,23 +276,27 @@ struct PlaybackWaitView: View {
     private static let pillFont = Font.callout.weight(.medium)
     private static let captionFont = Font.caption
     private static let pillPadding: CGFloat = 16
+    private static let markSize: CGFloat = 30
     private static let captionWidth: CGFloat = 900
-    /// Clears the transport bar, which tvOS shows by itself while a video loads (its scrubber sits about 175 pt up).
-    private static let bottomGap: CGFloat = 250
+    /// Clears the transport bar, which tvOS shows by itself while a video loads: its scrubber sits about 175 pt up, and
+    /// the row of round buttons over it reaches about 280 pt up, so the words and their small print end above that.
+    private static let bottomGap: CGFloat = 320
     #elseif os(macOS)
     private static let pillFont = Font.callout.weight(.medium)
     private static let captionFont = Font.footnote
     private static let pillPadding: CGFloat = 10
+    private static let markSize: CGFloat = 16
     private static let captionWidth: CGFloat = 520
     #else
     private static let pillFont = Font.subheadline.weight(.medium)
     private static let captionFont = Font.footnote
     private static let pillPadding: CGFloat = 11
+    private static let markSize: CGFloat = 18
     private static let captionWidth: CGFloat = 520
     #endif
 }
 
-/// A wait's small print, under its words or spinner: how the download goes, then the last steps, the newest brightest.
+/// A wait's small print, under its words or loading mark: how the download goes, then the last steps, the newest brightest.
 struct WaitDetails: View {
     var detail: String?
     var steps: [String] = []
@@ -284,7 +313,8 @@ struct WaitDetails: View {
     }
 }
 
-/// A soft band of warm light that crosses the artwork every few seconds, as if the picture were developing.
+/// Classic's wait (`LoadingStyle`): a soft band of warm light that crosses the artwork every few seconds, as if the
+/// picture were developing.
 private struct LightSweep: View {
     private static let light = Color(red: 1, green: 0.93, blue: 0.83)
     var body: some View {

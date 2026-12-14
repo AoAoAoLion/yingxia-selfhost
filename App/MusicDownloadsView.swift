@@ -8,6 +8,9 @@ struct MusicDownloadsView: View {
     /// Inside the Downloads page, which has its own title.
     var embedded = false
     @State private var confirmsDeleteAll = false
+    @State private var exportRequest: CachedExportRequest?
+    /// Several saved songs at once (#2022): deleted, added to a playlist, queued or liked together.
+    @State private var picker = MusicSongPicker(.downloads)
     private var library: MusicDownloadLibrary { .shared }
 
     /// Most recently saved first.
@@ -29,6 +32,8 @@ struct MusicDownloadsView: View {
             .confirmationDialog(L10n.text("Delete all cached songs?"), isPresented: $confirmsDeleteAll, titleVisibility: .visible) {
                 Button(L10n.text("Delete Cached Items"), role: .destructive) { library.remove(library.items.map(\.id)) }
             }
+            .cachedExport($exportRequest)
+            .musicPickerBar(picker, tracks: tracks)
             #if DEBUG
             // `-qaPlayDownloaded 1` plays the newest saved song as soon as there is one.
             .task(id: tracks.first?.id) {
@@ -51,7 +56,11 @@ struct MusicDownloadsView: View {
         let pending = library.pending
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: MusicLayout.rowSpacing) {
+                #if os(tvOS)
+                if picker.active { MusicPickerBar(picker: picker, tracks: tracks).padding(.bottom, 20) } else { header(tracks).padding(.bottom, 20) }
+                #else
                 header(tracks).padding(.bottom, 20)
+                #endif
                 if library.items.isEmpty {
                     EmptyResults(symbol: "arrow.down.circle", title: L10n.text("No Cached Songs"),
                                  message: L10n.text("Cache a song, album or playlist from its menu to listen without a connection."))
@@ -84,7 +93,9 @@ struct MusicDownloadsView: View {
                         SectionHeader(title: L10n.text(library.collections.isEmpty ? "Cached" : "Songs")).padding(.top, 24).padding(.bottom, 8)
                     }
                     ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                        MusicTrackRow(track: track) { store.music.play(MusicQueue(tracks: tracks, start: index, source: Self.title)) }
+                        MusicTrackRow(track: track, picker: picker, pickable: tracks, export: exportAction(track)) {
+                            store.music.play(MusicQueue(tracks: tracks, start: index, source: Self.title))
+                        }
                     }
                 }
             }
@@ -131,7 +142,7 @@ struct MusicDownloadsView: View {
             #if os(macOS)
             if !embedded { Text(Self.title).font(.largeTitle.weight(.bold)) }
             #endif
-            Text([L10n.text("%lld songs", tracks.count), DownloadFormat.size(library.size)].joined(separator: " · "))
+            Text([MusicCount.songs(tracks.count), DownloadFormat.size(library.size)].joined(separator: " · "))
                 .font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 Group {
@@ -151,10 +162,26 @@ struct MusicDownloadsView: View {
                         .controlButton()
                         .help(L10n.text("Delete Cached Items"))
                 }
+                if !tracks.isEmpty, !picker.active { MusicSelectButton(picker: picker).labelStyle(.iconOnly).controlButton().help(L10n.text("Select")) }
             }
             .fixedSize()
             .tvFocusSection()
         }
+    }
+
+    /// A saved song's menu exports its file; one still on its way, or gone from disk, has nothing to export. Apple TV
+    /// has no share sheet or Files app, so its menu leaves the item out.
+    private func exportAction(_ track: MusicTrack) -> (() -> Void)? {
+        #if os(tvOS)
+        return nil
+        #else
+        guard let item = library.item(for: track), item.status == .completed else { return nil }
+        return {
+            let items = CachedExport.songs([item], in: library)
+            guard !items.isEmpty else { return }
+            exportRequest = CachedExportRequest(items: items)
+        }
+        #endif
     }
 }
 
@@ -165,6 +192,7 @@ struct MusicDownloadedCollectionView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var confirmsRemove = false
+    @State private var exportRequest: CachedExportRequest?
     private var library: MusicDownloadLibrary { .shared }
 
     var body: some View {
@@ -187,12 +215,15 @@ struct MusicDownloadedCollectionView: View {
                         .padding(.bottom, 12)
                     }
                     #if os(macOS)
-                    MusicSongTable(tracks: tracks, numbered: collection.kind == .album) {
+                    MusicSongTable(tracks: tracks, numbered: collection.kind == .album, export: { track in
+                        exportAction(track)?()
+                    }) {
                         store.music.play(MusicQueue(tracks: tracks, start: $0, collection: collection))
                     }
                     #else
                     ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                        MusicTrackRow(track: track, number: collection.kind == .album ? index + 1 : nil) {
+                        MusicTrackRow(track: track, number: collection.kind == .album ? index + 1 : nil,
+                                      export: exportAction(track)) {
                             store.music.play(MusicQueue(tracks: tracks, start: index, collection: collection))
                         }
                     }
@@ -202,11 +233,12 @@ struct MusicDownloadedCollectionView: View {
                 .pageContainer()
             }
             .screenBackdrop()
-            .screenTitle(collection.title)
+            .screenTitle(ContentText.display(collection.title))
             #if os(macOS)
             .toolbar(removing: .title)
             #endif
             .musicPlayerInset()
+            .cachedExport($exportRequest)
             #if os(tvOS)
             .onPlayPauseCommand { store.music.toggle() }
             #else
@@ -215,7 +247,7 @@ struct MusicDownloadedCollectionView: View {
                     .help(L10n.text("Remove from Cache")).accessibilityLabel(L10n.text("Remove from Cache"))
             }
             #endif
-            .confirmationDialog(collection.title, isPresented: $confirmsRemove, titleVisibility: .visible) {
+            .confirmationDialog(ContentText.display(collection.title), isPresented: $confirmsRemove, titleVisibility: .visible) {
                 Button(L10n.text("Remove from Cache"), role: .destructive) { library.remove(collection: id); dismiss() }
             }
         } else {
@@ -229,8 +261,8 @@ struct MusicDownloadedCollectionView: View {
                 MusicArtwork(url: collection.artwork, size: MusicLayout.header, symbol: collection.kind == .album ? "square.stack" : "music.note.list")
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L10n.text(collection.kind == .album ? "Album" : "Playlist")).font(.caption.weight(.semibold)).foregroundStyle(Brand.accent)
-                    Text(collection.title).font(.title2.weight(.bold)).lineLimit(2)
-                    Text([collection.subtitle, L10n.text("%lld songs", tracks.count)].compactMap { $0 }.joined(separator: " · "))
+                    Text(ContentText.display(collection.title)).font(.title2.weight(.bold)).lineLimit(2)
+                    Text([collection.subtitle, MusicCount.songs(tracks.count)].compactMap { $0 }.joined(separator: " · "))
                         .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                 }
             }
@@ -258,6 +290,21 @@ struct MusicDownloadedCollectionView: View {
             .tvFocusSection()
         }
     }
+
+    /// A saved song's menu exports its file; one still on its way, or gone from disk, has nothing to export. Apple TV
+    /// has no share sheet or Files app, so its menu leaves the item out.
+    private func exportAction(_ track: MusicTrack) -> (() -> Void)? {
+        #if os(tvOS)
+        return nil
+        #else
+        guard let item = library.item(for: track), item.status == .completed else { return nil }
+        return {
+            let items = CachedExport.songs([item], in: library)
+            guard !items.isEmpty else { return }
+            exportRequest = CachedExportRequest(items: items)
+        }
+        #endif
+    }
 }
 
 /// A saved album or playlist as its cover, title and song count; it opens the songs saved from it.
@@ -271,7 +318,7 @@ private struct MusicDownloadedTile: View {
         let saved = MusicDownloadLibrary.shared.items(in: entry).filter { $0.status == .completed }.count
         #if os(tvOS)
         RouteLink { MusicDownloadedCollectionView(id: entry.id) } label: {
-            WatchNowTVCover(title: collection.title, detail: L10n.text("%lld songs", saved), poster: collection.artwork,
+            WatchNowTVCover(title: ContentText.display(collection.title), detail: MusicCount.songs(saved), poster: collection.artwork,
                             square: true, symbol: collection.kind == .album ? "square.stack" : "music.note.list")
         }
         .cardButton()
@@ -282,8 +329,8 @@ private struct MusicDownloadedTile: View {
                     .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.black.opacity(hovering ? 0.12 : 0)) }
                     .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(collection.title).font(Self.titleFont).foregroundStyle(.primary).lineLimit(1)
-                    Text(L10n.text("%lld songs", saved)).font(Self.subtitleFont).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+                    Text(ContentText.display(collection.title)).font(Self.titleFont).foregroundStyle(.primary).lineLimit(1)
+                    Text(MusicCount.songs(saved)).font(Self.subtitleFont).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             .frame(width: size, alignment: .leading)
@@ -433,7 +480,7 @@ struct MusicDownloadsLink: View {
     }
 
     private func details(_ library: MusicDownloadLibrary) -> String {
-        var parts = [L10n.text("%lld songs", library.completed.count)]
+        var parts = [MusicCount.songs(library.completed.count)]
         // Failed songs wait for Retry on the page; only those on their way count here.
         let running = library.pending.filter { $0.status != .failed }.count
         if running > 0 { parts.append(L10n.text("%lld caching", running)) }
@@ -449,8 +496,8 @@ struct MusicDownloadMenuItems: View {
     var body: some View {
         let library = MusicDownloadLibrary.shared
         let saved = tracks.compactMap { library.item(for: $0) }
-        if tracks.contains(where: { $0.source != nil }) {
-            // A source's episode (#289) downloads from its video page.
+        if tracks.contains(where: { $0.source != nil || $0.ids[.local] != nil }) {
+            // A source's episode (#289) downloads from its video page; a local song is a file here already.
             EmptyView()
         } else if !tracks.isEmpty, saved.count == tracks.count {
             Button(role: .destructive) { library.remove(saved.map(\.id)) } label: {

@@ -104,6 +104,69 @@ final class TVNavigationUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Can't play this right now"].exists, "The stream failed before Back was pressed")
     }
 
+    /// Back with the picture bare closes the player at once while Press Back Twice to Stop is off. The player answers
+    /// AVKit's question before it closes, and closes itself: AVKit's own close left it on screen.
+    func testBackClosesThePlayingPicture() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "home", "-qaPlayURL", "http://127.0.0.1:8776/clip.mp4", "-qaIsolatedData", "1",
+                               "-tv.backTwiceToStop", "NO", "-qaPlaybackProbe", "YES", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        let player = app.descendants(matching: .any)["player.qa.position"]
+        _ = waiting.waitForExistence(timeout: 15)
+        for _ in 0..<30 where waiting.exists { sleep(1) }
+        sleep(6)
+        XCTAssertTrue(player.exists, "The player is not open")
+        XCUIRemote.shared.press(.menu)
+        sleep(3)
+        XCTAssertFalse(app.descendants(matching: .any)["player.backAgain"].exists)
+        XCTAssertFalse(player.exists, "Back did not close the player")
+        XCTAssertEqual(app.state, .runningForeground, "Back left the app")
+    }
+
+    /// Press Back Twice to Stop (#1907, #2456): with the picture bare, the first Back only says so; a Back that hides
+    /// the transport bar does just that; a second Back soon after the first closes the player.
+    func testBackTwiceToStopKeepsTheFirstBack() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "home", "-qaPlayURL", "http://127.0.0.1:8776/clip.mp4", "-qaIsolatedData", "1",
+                               "-tv.backTwiceToStop", "YES", "-qaPlaybackProbe", "YES", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        let hint = app.descendants(matching: .any)["player.backAgain"]
+        // In the player only (`-qaPlaybackProbe`): gone once it closes.
+        let player = app.descendants(matching: .any)["player.qa.position"]
+        _ = waiting.waitForExistence(timeout: 15)
+        for _ in 0..<30 where waiting.exists { sleep(1) }
+        // The transport bar shows as the picture starts; let it go.
+        sleep(6)
+        snap("before-back")
+        XCTAssertTrue(player.exists, "The player is not open")
+        remote.press(.menu)
+        let said = hint.waitForExistence(timeout: 2)
+        snap("first-back")
+        XCTAssertTrue(said, "The first Back did not say a second one stops (player open: \(player.exists))")
+        XCTAssertTrue(player.exists, "The first Back closed the player")
+        // Past the window, the next Back only says it again.
+        sleep(4)
+        XCTAssertFalse(hint.exists, "The note stayed")
+        // With the transport bar up, Back hides it and nothing more.
+        remote.press(.select); sleep(2)
+        remote.press(.menu); sleep(1)
+        snap("bar-back")
+        XCTAssertFalse(hint.exists, "Back that hid the transport bar was held as a first Back")
+        XCTAssertTrue(player.exists, "Back that hid the transport bar closed the player")
+        sleep(3)
+        remote.press(.menu)
+        XCTAssertTrue(hint.waitForExistence(timeout: 2), "Back after the window did not say so again")
+        remote.press(.menu); sleep(3)
+        snap("second-back")
+        XCTAssertFalse(hint.exists)
+        XCTAssertEqual(app.state, .runningForeground, "Back left the app")
+        XCTAssertFalse(player.exists, "The second Back did not close the player")
+    }
+
     /// Subtitle Files lists files only; it says where the video's own subtitles are, which people looked for here (#1524).
     func testSubtitleFilesSaysWhereTheVideosOwnSubtitlesAre() throws {
         let app = XCUIApplication()
@@ -133,6 +196,89 @@ final class TVNavigationUITests: XCTestCase {
         let note = "The video's own subtitles are under the speech bubble button."
         XCTAssertTrue(app.descendants(matching: .any)[note].exists || app.staticTexts.containing(NSPredicate(format: "label == %@", note)).count > 0,
                       "The note is missing")
+    }
+
+    /// Subtitle Style in the transport bar changes the look on the playing video (#3734, #3560): it used to open
+    /// Settings' editor over the player, which took the player off screen, so the video stopped and loaded again.
+    func testSubtitleStyleChangesWithoutReloading() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "home", "-qaPlayURL", "http://127.0.0.1:8776/clip.mp4", "-qaIsolatedData", "1",
+                               "-autoPlayNextEpisode", "NO", "-qaPlaybackProbe", "YES", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? focused.label : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        let waiting = app.descendants(matching: .any)["player.waiting"]
+        let player = app.descendants(matching: .any)["player.qa.position"]
+        _ = waiting.waitForExistence(timeout: 15)
+        for _ in 0..<30 where waiting.exists { sleep(1) }
+        sleep(1)
+        remote.press(.up); sleep(2)
+        var trail = [focus()]
+        for _ in 0..<16 where !focus().hasPrefix("Subtitle Style") { remote.press(.right); sleep(1); trail.append(focus()) }
+        snap("bar")
+        XCTAssertTrue(focus().hasPrefix("Subtitle Style"), "Subtitle Style was not reached: \(trail)")
+        remote.press(.select); sleep(2)
+        snap("menu")
+        trail = [focus()]
+        for _ in 0..<6 where !focus().hasPrefix("Size") { remote.press(.down); sleep(1); trail.append(focus()) }
+        XCTAssertTrue(focus().hasPrefix("Size"), "Size was not reached: \(trail)")
+        remote.press(.select); sleep(2)
+        trail = [focus()]
+        for _ in 0..<10 where !focus().hasPrefix("160%") { remote.press(.down); sleep(1); trail.append(focus()) }
+        snap("sizes")
+        XCTAssertTrue(focus().hasPrefix("160%"), "160% was not reached: \(trail)")
+        let before = Double(player.value as? String ?? "") ?? -1
+        remote.press(.select)
+        // The player stays: no waiting screen, and the position keeps going on from where it was.
+        var reloaded = false
+        for _ in 0..<6 { if waiting.exists || !player.exists { reloaded = true }; sleep(1) }
+        snap("after")
+        let after = Double(player.value as? String ?? "") ?? -1
+        XCTAssertFalse(reloaded, "The video loaded again")
+        XCTAssertGreaterThan(after, before, "Playback did not go on (\(before) -> \(after))")
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+
+    /// A danmaku server's page with two or more servers: the remote reaches Move to Top, Move Up and Remove (#3644,
+    /// #3973). The whole page used to be one focusable view around its rows, so none of them could be selected.
+    func testDanmakuServerPageRowsTakeFocus() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "settings", "-qaPage", "danmaku-style", "-qaIsolatedData", "1",
+                               "-danmakuServers", "(\"https://one.example\", \"https://two.example\", \"https://three.example\")",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? focused.label : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        sleep(4)
+        // A notice about a newer version can cover the page at launch, with its OK in focus.
+        if app.buttons["OK"].exists { remote.press(.select); sleep(2) }
+        var trail = [focus()]
+        for _ in 0..<30 where !focus().hasPrefix("Danmaku Servers") { remote.press(.down); sleep(1); trail.append(focus()) }
+        XCTAssertTrue(focus().hasPrefix("Danmaku Servers"), "Danmaku Servers was not reached: \(trail)")
+        remote.press(.select); sleep(2)
+        trail = [focus()]
+        for _ in 0..<8 where !focus().contains("three.example") { remote.press(.down); sleep(1); trail.append(focus()) }
+        snap("servers")
+        XCTAssertTrue(focus().contains("three.example"), "The third server was not reached: \(trail)")
+        remote.press(.select); sleep(2)
+        let first = focus()
+        snap("server page")
+        XCTAssertTrue(first.hasPrefix("Move to Top"), "Focus is not on Move to Top: \(first)")
+        remote.press(.down); sleep(1)
+        let second = focus()
+        remote.press(.down); sleep(1)
+        let third = focus()
+        snap("remove focused")
+        XCTAssertTrue(second.hasPrefix("Move Up"), "Down from Move to Top did not reach Move Up: \(second)")
+        XCTAssertTrue(third.hasPrefix("Remove"), "Down from Move Up did not reach Remove: \(third)")
+        // Back still goes back, not out of the app.
+        remote.press(.menu); sleep(2)
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertTrue(focus().contains("three.example"), "Back did not return to the servers: \(focus())")
     }
 
     /// A source page searches from the remote: the search keyboard has no return key, so a Search
@@ -629,6 +775,117 @@ final class TVNavigationUITests: XCTestCase {
         snap("after choosing")
         XCTAssertEqual(app.state, .runningForeground)
         XCTAssertFalse(panel.exists, "The Episodes tab stayed open after choosing an episode")
+    }
+
+    /// Who watched a title, with the Siri Remote, against the live servers (Clayface, TMDB movie 1400940, has an audience):
+    /// Right from the title page's actions reaches the audience row, which opens the Audience page; a person opens their
+    /// profile, whose top (member card, points) Up scrolls back to; Menu then steps back to Discover. The row sat below the
+    /// actions' foot in a focus section of its own, out of Right's path, and nothing on the profile above its rows took focus.
+    func testAudienceFromTheTitlePageToAProfileAndBackToDiscover() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "discover", "-qaIsolatedData", "1", "-qaDiscoverOpen", "movie:1400940",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? "\(focused.elementType.rawValue):\(focused.identifier):\(focused.label)" : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        // The website's message about recommended sources, when it shows.
+        if app.buttons["OK"].waitForExistence(timeout: 15) { remote.press(.select); sleep(2) }
+
+        // 1. The title page, then Right to the audience row.
+        let find = app.buttons["discover.findSources"]
+        XCTAssertTrue(find.waitForExistence(timeout: 60), "The title page did not open")
+        let audience = app.buttons["discover.detail.audience"]
+        XCTAssertTrue(audience.waitForExistence(timeout: 30), "The title page has no audience row")
+        sleep(3)
+        for _ in 0..<5 where !audience.hasFocus { remote.press(.right); sleep(1) }
+        snap("title page, audience row focused")
+        XCTAssertTrue(audience.hasFocus, "Right did not reach the audience row; focus is \(focus())")
+
+        // 2. It opens the Audience page, where a person takes focus.
+        remote.press(.select)
+        let person = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'audience.person.'")).firstMatch
+        XCTAssertTrue(person.waitForExistence(timeout: 30), "The Audience page did not open")
+        sleep(3)
+        // Focus starts on the header's poster (XCUITest doesn't report focus on a plain focusable view, but nothing else
+        // has it and the page is at its top); Down reaches the people.
+        snap("audience page")
+        let header = app.descendants(matching: .any)["audience.header"]
+        XCTAssertTrue(header.exists && header.frame.minY > 0, "The Audience page did not open at its top: \(header.frame)")
+        XCTAssertFalse(personFocused0(app).exists, "Focus did not start at the top of the Audience page")
+        let personFocused = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'audience.person.' AND hasFocus == true")).firstMatch
+        for _ in 0..<4 where !personFocused.exists { remote.press(.down); sleep(1) }
+        snap("audience page, person focused")
+        XCTAssertTrue(personFocused.exists, "No person on the Audience page took focus; focus is \(focus())")
+
+        // 3. A profile: down into its rows, then Up back to the member card at the top.
+        remote.press(.select)
+        let card = app.descendants(matching: .any)["audience.profile.card"]
+        XCTAssertTrue(card.waitForExistence(timeout: 30), "The profile did not open")
+        sleep(5)
+        snap("profile opened")
+        for _ in 0..<4 { remote.press(.down); sleep(1) }
+        snap("profile scrolled down, focus \(focus())")
+        let watched = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'discover.title.profile.watched.'")).firstMatch
+        if watched.exists { XCTAssertGreaterThan(watched.frame.height, 300, "Watched Lately is not Discover's poster row") }
+        for _ in 0..<8 where !card.hasFocus { remote.press(.up); sleep(1) }
+        sleep(1)
+        snap("profile top")
+        XCTAssertTrue(card.hasFocus, "Up did not reach the top of the profile; focus is \(focus())")
+        // The points under the card show in full.
+        let days = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Days Active'")).firstMatch
+        XCTAssertTrue(days.exists && days.frame.minY > 0 && days.frame.maxY < app.frame.maxY, "The profile's points are cut off: \(days.frame)")
+
+        // 4. Menu steps back: the Audience page, the title page, Discover.
+        remote.press(.menu); sleep(3)
+        XCTAssertFalse(card.exists, "Menu did not leave the profile; focus is \(focus())")
+        XCTAssertTrue(person.exists, "Menu did not return to the Audience page")
+        remote.press(.menu); sleep(3)
+        XCTAssertTrue(find.exists && audience.exists, "Menu did not return to the title page; focus is \(focus())")
+        remote.press(.menu); sleep(3)
+        snap("back on Discover")
+        XCTAssertEqual(app.state, .runningForeground, "Menu left the app")
+        XCTAssertFalse(find.exists, "Menu did not leave the title page; focus is \(focus())")
+        XCTAssertTrue(app.buttons["discover.pageDot.0"].waitForExistence(timeout: 10), "Menu did not return to Discover")
+    }
+
+    /// Back with the sidebar open over Discover's title page returns to Discover. It went to Watch Now, and choosing
+    /// Discover again showed the title page again: there was no way back to Discover's first page.
+    func testBackOnTheSidebarOverATitlePageReturnsToDiscover() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-qaSection", "discover", "-qaIsolatedData", "1", "-qaDiscoverOpen", "movie:1400940",
+                               "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let remote = XCUIRemote.shared
+        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        func focus() -> String { focused.exists ? "\(focused.elementType.rawValue):\(focused.identifier):\(focused.label)" : "none" }
+        func snap(_ name: String) { let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = name; shot.lifetime = .keepAlways; add(shot) }
+        if app.buttons["OK"].waitForExistence(timeout: 15) { remote.press(.select); sleep(2) }
+        let find = app.buttons["discover.findSources"]
+        XCTAssertTrue(find.waitForExistence(timeout: 60), "The title page did not open")
+        sleep(3)
+        // Into the page, then Left past its first column to the sidebar.
+        remote.press(.right); sleep(1)
+        for _ in 0..<3 { remote.press(.left); sleep(1) }
+        let onSidebar = focus()
+        snap("sidebar over the title page")
+        remote.press(.menu); sleep(3)
+        snap("after Back")
+        XCTAssertEqual(app.state, .runningForeground, "Back on the sidebar (focus was \(onSidebar)) left the app")
+        XCTAssertFalse(find.exists, "Back on the sidebar (focus was \(onSidebar)) did not leave the title page")
+        let discover = app.buttons["discover.pageDot.0"]
+        XCTAssertTrue(discover.waitForExistence(timeout: 10),
+                      "Back on the sidebar (focus was \(onSidebar)) did not return to Discover; focus is \(focus())")
+        // On Discover's first page, Back on the sidebar goes to Watch Now as before.
+        remote.press(.menu); sleep(3)
+        snap("second Back")
+        XCTAssertEqual(app.state, .runningForeground, "The second Back left the app")
+        XCTAssertFalse(discover.exists, "The second Back on the sidebar did not go to Watch Now; focus is \(focus())")
+    }
+
+    private func personFocused0(_ app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'audience.person.' AND hasFocus == true")).firstMatch
     }
 
     /// Poster titles are part of their card's label, so look for the text anywhere in a label.

@@ -33,6 +33,13 @@ public enum SeasonTitles {
         return (core, season)
     }
 
+    /// Whether switching from one line to another changes season: both lines name different seasons (#5715).
+    /// Lines naming no season (4K线) never count, so ordinary lines are unchanged.
+    public static func isSeasonChange(from: String, to: String) -> Bool {
+        guard let fromSeason = parse(from).season, let toSeason = parse(to).season else { return false }
+        return fromSeason != toSeason
+    }
+
     /// What to search the source for: the title without its season.
     public static func query(for title: String) -> String { parse(title).core }
 
@@ -67,6 +74,15 @@ public enum SeasonTitles {
             if bySeason[season] == nil { bySeason[season] = result }
         }
         return bySeason.keys.sorted().map { Found(season: $0, video: bySeason[$0]!) }
+    }
+
+    /// The seasons below the highest one found that the answers left out (#1627): a source answering the title's
+    /// search with only its first few seasons lists 1–4 and then this one and the next, skipping those between.
+    /// Lowest first, at most `limit`.
+    public static func gaps(in seasons: [Found], limit: Int = 20) -> [Int] {
+        let have = Set(seasons.map(\.season))
+        guard let top = have.max(), top > 1 else { return [] }
+        return Array((1..<top).filter { !have.contains($0) }.prefix(limit))
     }
 
     private static func seasonMatch(in title: String) -> (Range<String.Index>, Int)? {

@@ -41,6 +41,10 @@ struct ContainerRescueTests {
         #expect(ContainerRescue.refusedContainer(error("AVFoundationErrorDomain", -11828, under: error(NSOSStatusErrorDomain, -12847))))
         #expect(ContainerRescue.refusedContainer(error("AVFoundationErrorDomain", -11829)))
         #expect(ContainerRescue.refusedContainer(error("AVFoundationErrorDomain", -11800, under: error(NSOSStatusErrorDomain, -12848))))
+        // -11848 "incompatible asset" with underlying CoreMedia -15517 (#3459): the same refusal for a container
+        // AVPlayer recognises but won't play, so it reaches the rescue instead of the error screen.
+        #expect(ContainerRescue.refusedContainer(error("AVFoundationErrorDomain", -11848, under: error("CoreMediaErrorDomain", -15517))))
+        #expect(ContainerRescue.refusedContainer(error("CoreMediaErrorDomain", -15517)))
         #expect(!ContainerRescue.refusedContainer(error("AVFoundationErrorDomain", -11850, under: error("CoreMediaErrorDomain", -12939))))
         #expect(!ContainerRescue.refusedContainer(error(NSURLErrorDomain, -1004)))
         #expect(!ContainerRescue.refusedContainer(nil))
@@ -289,6 +293,20 @@ final class FlakyServer: URLProtocol, @unchecked Sendable {
         guard case .nothing = await ContainerRescue.plan(for: FlakyServer.link("plain", budget: 0), headers: [:], hinted: false, renewal: nil, session: FlakyServer.session) else {
             Issue.record("a refused link is left to the player's own handling"); return
         }
+    }
+
+    /// An MP4 behind a sound file's name (#2210) is found by its bytes; a real MP3 and a refused link are left alone.
+    @Test func aVideoBehindASoundNameIsFoundByItsBytes() async throws {
+        var mp4 = Data([0, 0, 0, 0x20] + Array("ftypisom".utf8)); mp4.append(file(5000))
+        FlakyServer.add("episode.mp3", mp4, type: "audio/mpeg")
+        var mp3 = Data("ID3".utf8); mp3.append(file(5000))
+        FlakyServer.add("song.mp3", mp3, type: "audio/mpeg")
+        let video = await ContainerRescue.hiddenVideoType(for: FlakyServer.link("episode.mp3", budget: 5), headers: [:], session: FlakyServer.session)
+        #expect(video == "video/mp4")
+        let song = await ContainerRescue.hiddenVideoType(for: FlakyServer.link("song.mp3", budget: 5), headers: [:], session: FlakyServer.session)
+        #expect(song == nil)
+        let refused = await ContainerRescue.hiddenVideoType(for: FlakyServer.link("episode.mp3", budget: 0), headers: [:], session: FlakyServer.session)
+        #expect(refused == nil)
     }
 }
 

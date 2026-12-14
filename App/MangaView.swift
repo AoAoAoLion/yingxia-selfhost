@@ -14,9 +14,21 @@ struct MangaView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Layout.sectionSpacing) {
                         if !store.history.isEmpty {
-                            MangaShelfRow(title: L10n.text("Continue Reading"), comics: store.history.prefix(20).map(\.comic),
-                                          captions: Dictionary(store.history.prefix(20).map { ($0.id, MangaProgressText.short($0)) }, uniquingKeysWith: { a, _ in a }),
-                                          route: Route { AnyView(MangaLibraryView(kind: .history)) })
+                            let history = Array(store.history.prefix(20))
+                            let captions = Dictionary(history.map { ($0.id, MangaProgressText.short($0)) }, uniquingKeysWith: { a, _ in a })
+                            MangaShelfRow(title: L10n.text("Continue Reading"), comics: history.map(\.comic), captions: captions,
+                                          route: Route { AnyView(MangaLibraryView(kind: .history)) }) { comic in
+                                MangaComicLink(comic: comic, caption: captions[comic.identity])
+                                    // The same removal the full Continue Reading list offers: long press on iOS/tvOS,
+                                    // right click on the Mac. Without it this shelf could only open a comic, never remove one.
+                                    .contextMenu {
+                                        if let progress = store.history.first(where: { $0.id == comic.identity }) {
+                                            Button(L10n.text("Remove from History"), systemImage: "trash", role: .destructive) {
+                                                store.forget(progress)
+                                            }
+                                        }
+                                    }
+                            }
                         }
                         if !store.favorites.isEmpty {
                             // Those with new chapters first, saying how many (#1105).
@@ -25,9 +37,20 @@ struct MangaView: View {
                                           captions: MangaProgressText.updates(favorites.map(\.comic)), showsSource: store.sources.count > 1,
                                           route: Route { AnyView(MangaLibraryView(kind: .favorites)) })
                         }
+                        if !store.bookmarks.isEmpty {
+                            // Comics with bookmarked chapters (#3721), each under its latest; its page lists them all.
+                            let latest = MangaLibrary.bookmarkedComics(store.bookmarks).prefix(30)
+                            MangaShelfRow(title: L10n.text("Bookmarks"), comics: latest.map(\.comic),
+                                          captions: Dictionary(latest.map { ($0.comic.identity, $0.chapterTitle) }, uniquingKeysWith: { a, _ in a }),
+                                          route: Route { AnyView(MangaLibraryView(kind: .bookmarks)) })
+                        }
+                        #if !os(tvOS)
+                        // Comics with chapters cached to read offline (#3700).
+                        MangaCachedShelf()
+                        #endif
                         if store.sources.isEmpty {
                             EmptyResults(symbol: "books.vertical", title: L10n.text("No Comic Sources"),
-                                         message: L10n.text("Add comic sources in Settings › Comic Sources to read comics here."))
+                                         message: L10n.text("Add comic sources under Sources › Comic Sources to read comics here."))
                         } else {
                             #if os(tvOS)
                             MangaSourceBar()
@@ -38,7 +61,8 @@ struct MangaView: View {
                         }
                     }
                     .padding(.vertical, Layout.gutter)
-                    .frame(maxWidth: Layout.maxWidth).frame(maxWidth: .infinity)
+                    // Leading: with nothing wider under it, the source's heading was centred on the page (#3851).
+                    .frame(maxWidth: Layout.maxWidth, alignment: .leading).frame(maxWidth: .infinity)
                 }
             }
         }
@@ -75,7 +99,7 @@ private struct MangaWelcome: View {
                 .frame(width: icon, height: icon).background(Brand.accent.opacity(0.14), in: Circle())
                 .accessibilityHidden(true)
             Text(L10n.text("Read Comics")).font(.system(size: titleSize, weight: .bold))
-            Text(L10n.text("Add comic sources in Settings › Comic Sources to read comics here."))
+            Text(L10n.text("Add comic sources under Sources › Comic Sources to read comics here."))
                 .font(.system(size: text)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: width)
             // Goes straight to the sources. On Apple TV it is also the page's only focusable control: with none, focus
             // had nowhere to land when the section opened directly, and Back did nothing.
@@ -115,13 +139,25 @@ private struct MangaSourceBar: View {
 /// One source's explore pages (shelves or a grid), with its categories and ranking a tap away.
 struct MangaSourceBrowse: View {
     let source: String
+    @Environment(Store.self) private var store
     @Environment(\.openRoute) private var openRoute
     @State private var info: MangaSourceInfo?
     @State private var failure: String?
     @State private var page = 0
     @State private var shelves: [MangaShelf] = []
     @State private var loadingShelves = false
+    /// The explore page answered, so no shelves means it had none rather than that it hasn't loaded yet.
+    @State private var shelvesLoaded = false
+    /// The explore page the shelves hold, so coming back to this tab does not fetch them again (#4711).
+    @State private var loadedPage: Int?
     @State private var shelfFailure: String?
+
+    private var explorePinScope: String { PinnedTabs.scope(kind: "mangaExplore", owner: source) }
+    /// The explore pages as (position, page) pairs — `page` selects and loads by the source's own index, which is
+    /// fixed by the source's config and so is the pin's identity too — with the pinned ones first.
+    private func orderedExplore(_ info: MangaSourceInfo) -> [EnumeratedSequence<[MangaSourceInfo.ExplorePage]>.Element] {
+        store.pinnedTabs.arrange(Array(info.explore.enumerated()), scope: explorePinScope, id: { "\($0.offset)" })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
@@ -140,12 +176,18 @@ struct MangaSourceBrowse: View {
                 ProgressView().frame(maxWidth: .infinity).padding(40)
             }
         }
-        .task { await load() }
+        // Once: `.task` runs again each time the page shows, as on switching back to the Manga tab, and
+        // refetching the source's info each time is the refresh the report sees (#4711; novels, #4360).
+        // A source update rebuilds this view by its revision identity, so the guard blocks nothing.
+        .task { if info == nil { await load() } }
     }
 
     private func load() async {
         failure = nil
         do { info = try await MangaRuntime.shared.info(source) } catch { failure = error.mangaMessage }
+        if page == 0, let info, let pin = store.pinnedTabs.firstPinned(Array(info.explore.enumerated()), scope: explorePinScope, id: { "\($0.offset)" }) {
+            page = pin.offset
+        }
     }
 
     #if !os(tvOS)
@@ -161,7 +203,7 @@ struct MangaSourceBrowse: View {
                     if hasCategories { openRoute?(Route { AnyView(MangaCategoriesView(source: source)) }) }
                 } label: {
                     HStack(spacing: 6) {
-                        Text(info.name).lineLimit(1)
+                        Text(ContentText.display(info.name)).lineLimit(1)
                         if hasCategories { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
                     }
                     .font(.subheadline.weight(.semibold))
@@ -171,10 +213,26 @@ struct MangaSourceBrowse: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("manga.source.open")
+                // Search this source alone, not every installed one (#4098).
+                Button { openRoute?(Route { AnyView(MangaSourceSearchView(source: source)) }) } label: {
+                    Image(systemName: "magnifyingglass").font(.subheadline.weight(.semibold))
+                        .frame(width: SourceStrip.controlSize, height: SourceStrip.controlSize)
+                        .glassOrFill(.regular.interactive(), Color.primary.opacity(0.06), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("Search This Source"))
+                .accessibilityIdentifier("manga.source.search")
                 MangaSourceSwitch()
             }
             if info.explore.count > 1 {
-                SourceStrip(items: info.explore.indices.map { .init(id: "\($0)", name: info.text(info.explore[$0].title)) }, selection: "\(page)") { page = Int($0) ?? 0 }
+                SourceStrip(items: orderedExplore(info).map { .init(id: "\($0.offset)", name: info.text($0.element.title),
+                                                                   pinned: store.pinnedTabs.contains(scope: explorePinScope, id: "\($0.offset)")) },
+                            selection: "\(page)", select: { page = Int($0) ?? 0 },
+                            actions: { id in AnyView(PinTabButton(pinned: store.pinnedTabs.contains(scope: explorePinScope, id: id)) {
+                                store.pinnedTabs.toggle(scope: explorePinScope, id: id)
+                                if store.pinnedTabs.contains(scope: explorePinScope, id: id) { page = Int(id) ?? 0 }
+                            }) })
             }
         }
         .padding(.horizontal, DiscoverLayout.gutter)
@@ -190,25 +248,33 @@ struct MangaSourceBrowse: View {
 
     @ViewBuilder private func header(_ info: MangaSourceInfo) -> some View {
         let hasCategories = !info.categoryParts.isEmpty || !info.rankingOptions.isEmpty
-        if info.explore.count > 1 || hasCategories {
-            ChipRow {
-                HStack(spacing: 10) {
-                    if info.explore.count > 1 {
-                        ForEach(Array(info.explore.enumerated()), id: \.offset) { index, item in
-                            Chip(title: info.text(item.title), selected: index == page) { page = index }
-                        }
-                    }
-                    if hasCategories {
-                        RouteLink { MangaCategoriesView(source: source) } label: {
-                            Label(info.text(info.categoryTitle ?? "").isEmpty ? L10n.text("Categories") : info.text(info.categoryTitle ?? ""), systemImage: "square.grid.2x2")
-                        }
-                        .mangaPill()
+        ChipRow {
+            HStack(spacing: 10) {
+                if info.explore.count > 1 {
+                    ForEach(orderedExplore(info), id: \.offset) { index, item in
+                        let pinned = store.pinnedTabs.contains(scope: explorePinScope, id: "\(index)")
+                        Chip(title: info.text(item.title), selected: index == page, symbol: pinned ? "pin.fill" : nil) { page = index }
+                            .pinTabMenu(pinned: pinned) {
+                                store.pinnedTabs.toggle(scope: explorePinScope, id: "\(index)")
+                                if !pinned { page = index }
+                            }
                     }
                 }
+                // Search this source alone, not every installed one (#4098).
+                RouteLink { MangaSourceSearchView(source: source) } label: {
+                    Label(L10n.text("Search This Source"), systemImage: "magnifyingglass")
+                }
+                .mangaPill()
+                if hasCategories {
+                    RouteLink { MangaCategoriesView(source: source) } label: {
+                        Label(info.text(info.categoryTitle ?? "").isEmpty ? L10n.text("Categories") : info.text(info.categoryTitle ?? ""), systemImage: "square.grid.2x2")
+                    }
+                    .mangaPill()
+                }
             }
-            .padding(.horizontal, Layout.gutter)
-            .tvFocusSection()
         }
+        .padding(.horizontal, Layout.gutter)
+        .tvFocusSection()
     }
 
     @ViewBuilder private func content(_ info: MangaSourceInfo) -> some View {
@@ -225,6 +291,9 @@ struct MangaSourceBrowse: View {
                         EmptyResults(symbol: "exclamationmark.triangle", title: L10n.text("Unable to Load"), message: shelfFailure, action: L10n.text("Try Again")) {
                             Task { await loadShelves() }
                         }
+                    } else if shelvesLoaded, shelves.isEmpty, !loadingShelves {
+                        // A page that parsed to nothing (the site sent another page, say) said nothing at all (#3851).
+                        EmptyResults(symbol: "books.vertical", title: L10n.text("No Comics"))
                     }
                     ForEach(shelves) { shelf in
                         MangaShelfRow(title: info.text(shelf.title), comics: shelf.comics, route: shelfRoute(shelf, info))
@@ -240,13 +309,23 @@ struct MangaSourceBrowse: View {
     }
 
     private func loadShelves() async {
-        loadingShelves = true; shelfFailure = nil
+        // The task runs again on every appearance; the page already held needs no refetch (#4711).
+        // A failed load records nothing, so Try Again still retries.
+        let requested = page
+        guard loadedPage != requested else { return }
+        loadingShelves = true; shelfFailure = nil; shelvesLoaded = false
         defer { loadingShelves = false }
         do {
-            let result = try await MangaRuntime.shared.explore(source, page: page, cursor: nil)
+            let result = try await MangaRuntime.shared.explore(source, page: requested, cursor: nil)
             await MangaImages.shared.prepareCovers(source: source, urls: result.shelves.flatMap { $0.comics.map(\.cover) })
             shelves = result.shelves
-        } catch { shelves = []; shelfFailure = error.mangaMessage }
+            shelvesLoaded = true
+            loadedPage = requested
+        } catch {
+            // Not this page any more: going back to the page held before must fetch it again, not show
+            // this failure as its shelves.
+            shelves = []; shelfFailure = error.mangaMessage; loadedPage = nil
+        }
     }
 }
 
@@ -319,7 +398,7 @@ struct MangaCategoriesView: View {
         }
         .background { Backdrop() }
         .screenTitle(info.map { $0.text($0.categoryTitle ?? "") }.flatMap { $0.isEmpty ? nil : $0 } ?? L10n.text("Categories"))
-        .task { info = try? await MangaRuntime.shared.info(source) }
+        .task { if info == nil { info = try? await MangaRuntime.shared.info(source) } }
     }
 }
 
@@ -390,7 +469,7 @@ struct MangaCategoryComicsView: View {
         .background { Backdrop() }
         .screenTitle(title)
         .task {
-            info = try? await MangaRuntime.shared.info(source)
+            if info == nil { info = try? await MangaRuntime.shared.info(source) }
             if values.isEmpty, let info { values = MangaOptionRows.defaults(info.categoryOptions) }
         }
     }
@@ -398,8 +477,16 @@ struct MangaCategoryComicsView: View {
 
 struct MangaRankingView: View {
     let source: String
+    @Environment(Store.self) private var store
     @State private var info: MangaSourceInfo?
     @State private var option = ""
+
+    private var rankingPinScope: String { PinnedTabs.scope(kind: "mangaRanking", owner: source) }
+    private func pinned(_ choice: (value: String, text: String)) -> Bool { store.pinnedTabs.contains(scope: rankingPinScope, id: choice.value) }
+    private func orderedOptions(_ info: MangaSourceInfo) -> [(value: String, text: String)] {
+        store.pinnedTabs.arrange(info.rankingOptions, scope: rankingPinScope, id: { $0.value })
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Layout.headerSpacing) {
@@ -407,14 +494,23 @@ struct MangaRankingView: View {
                     #if os(tvOS)
                     ChipRow {
                         HStack(spacing: 10) {
-                            ForEach(info.rankingOptions, id: \.value) { choice in
-                                Chip(title: info.text(choice.text), selected: choice.value == option) { option = choice.value }
+                            ForEach(orderedOptions(info), id: \.value) { choice in
+                                Chip(title: info.text(choice.text), selected: choice.value == option, symbol: pinned(choice) ? "pin.fill" : nil) { option = choice.value }
+                                    .pinTabMenu(pinned: pinned(choice)) {
+                                        store.pinnedTabs.toggle(scope: rankingPinScope, id: choice.value)
+                                        if !pinned(choice) { option = choice.value }
+                                    }
                             }
                         }
                     }
                     .padding(.horizontal, Layout.gutter)
                     #else
-                    SourceStrip(items: info.rankingOptions.map { .init(id: $0.value, name: info.text($0.text)) }, selection: option) { option = $0 }
+                    SourceStrip(items: orderedOptions(info).map { .init(id: $0.value, name: info.text($0.text), pinned: pinned($0)) },
+                                selection: option, select: { option = $0 },
+                                actions: { id in AnyView(PinTabButton(pinned: store.pinnedTabs.contains(scope: rankingPinScope, id: id)) {
+                                    store.pinnedTabs.toggle(scope: rankingPinScope, id: id)
+                                    if store.pinnedTabs.contains(scope: rankingPinScope, id: id) { option = id }
+                                }) })
                         .padding(.horizontal, Layout.gutter)
                     #endif
                     if !option.isEmpty {
@@ -428,8 +524,8 @@ struct MangaRankingView: View {
         .background { Backdrop() }
         .screenTitle(L10n.text("Ranking"))
         .task {
-            info = try? await MangaRuntime.shared.info(source)
-            if option.isEmpty { option = info?.rankingOptions.first?.value ?? "" }
+            if info == nil { info = try? await MangaRuntime.shared.info(source) }
+            if option.isEmpty, let info { option = orderedOptions(info).first?.value ?? "" }
         }
     }
 }
@@ -475,34 +571,70 @@ struct MangaSearchView: View {
     }
 }
 
+/// Searches one chosen source rather than every installed one (#4098). Reached from that source's browse page, so
+/// viewers who already know where a title lives don't have to pick it out of the all-sources shelves. Reuses the
+/// results view (and its search options) that a shelf's "See All" already opens.
+struct MangaSourceSearchView: View {
+    let source: String
+    @State private var query = ""
+    @State private var submitted = ""
+    var body: some View {
+        Group {
+            if submitted.isEmpty {
+                EmptyResults(symbol: "magnifyingglass", title: L10n.text("Search This Source"),
+                             message: L10n.text("Search this source by comic title or author."))
+            } else {
+                MangaSourceResults(source: source, keyword: submitted)
+            }
+        }
+        .catalogSearchable(text: $query, prompt: L10n.text("Comic title or author"))
+        .onSearchSubmit { submitted = query.trimmingCharacters(in: .whitespacesAndNewlines) }
+        #if os(tvOS)
+        // The tvOS keyboard has no return key that submits: search as the text settles.
+        .task(id: query) {
+            try? await Task.sleep(for: .milliseconds(900))
+            if !Task.isCancelled { submitted = query.trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+        #endif
+        .screenTitle(L10n.text("Search This Source"))
+    }
+}
+
 private struct MangaSearchShelf: View {
     let source: MangaInstalledSource
     let keyword: String
     @State private var comics: [MangaComic]?
     @State private var failure: String?
+    /// The keyword the shown results (or the empty result) belong to.
+    @State private var loadedKeyword: String?
     var body: some View {
         Group {
             if let comics, !comics.isEmpty {
                 MangaShelfRow(title: source.name, comics: comics,
                               route: Route { [source, keyword] in AnyView(MangaSourceResults(source: source.key, keyword: keyword)) })
             } else if comics == nil, failure == nil {
-                HStack(spacing: 10) { Text(source.name).font(.headline); ProgressView() }.padding(.horizontal, Layout.gutter)
+                HStack(spacing: 10) { Text(ContentText.display(source.name)).font(.headline); ProgressView() }.padding(.horizontal, Layout.gutter)
             } else {
                 HStack(spacing: 8) {
-                    Text(source.name).font(.headline)
+                    Text(ContentText.display(source.name)).font(.headline)
                     Text(failure ?? L10n.text("No results")).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                 }
                 .padding(.horizontal, Layout.gutter)
             }
         }
         .task(id: keyword) {
+            // Returning from a detail page re-runs the task, which re-searched every source (#3236). Keep results
+            // already fetched for this keyword; a failed search still retries on return, and a new keyword still
+            // searches. Whether the task re-runs on return is standard SwiftUI behaviour, not device-verified.
+            guard loadedKeyword != keyword else { return }
             comics = nil; failure = nil
             do {
                 let info = try await MangaRuntime.shared.info(source.key)
-                guard info.canSearch else { comics = []; return }
+                guard info.canSearch else { comics = []; loadedKeyword = keyword; return }
                 let page = try await MangaRuntime.shared.search(source.key, keyword: keyword, options: MangaOptionRows.defaults(info.searchOptions).map(Optional.some), cursor: nil)
                 await MangaImages.shared.prepareCovers(source: source.key, urls: page.comics.map(\.cover))
                 comics = page.comics
+                loadedKeyword = keyword
             } catch { failure = error.mangaMessage }
         }
     }
@@ -530,8 +662,10 @@ struct MangaSourceResults: View {
         .background { Backdrop() }
         .screenTitle(keyword)
         .task {
-            info = try? await MangaRuntime.shared.info(source)
-            if values.isEmpty, let info { values = MangaOptionRows.defaults(info.searchOptions) }
+            if info == nil { info = try? await MangaRuntime.shared.info(source) }
+            if values.isEmpty, let info {
+                values = MangaOptionRows.defaults(info.searchOptions.filter { $0.type != "multi-select" })
+            }
         }
     }
 }
@@ -539,7 +673,7 @@ struct MangaSourceResults: View {
 // MARK: - Library
 
 struct MangaLibraryView: View {
-    enum Kind { case favorites, history }
+    enum Kind { case favorites, history, bookmarks }
     let kind: Kind
     @State private var store = MangaStore.shared
     var body: some View {
@@ -556,13 +690,17 @@ struct MangaLibraryView: View {
                         MangaComicLink(comic: progress.comic, caption: MangaProgressText.short(progress))
                             .contextMenu { Button(L10n.text("Remove from History"), systemImage: "trash", role: .destructive) { store.forget(progress) } }
                     }
+                case .bookmarks:
+                    ForEach(MangaLibrary.bookmarkedComics(store.bookmarks)) { bookmark in
+                        MangaComicLink(comic: bookmark.comic, caption: bookmark.chapterTitle)
+                    }
                 }
             }
             .padding(Layout.gutter)
             .frame(maxWidth: Layout.maxWidth).frame(maxWidth: .infinity)
         }
         .background { Backdrop() }
-        .screenTitle(kind == .favorites ? L10n.text("Favorites") : L10n.text("Continue Reading"))
+        .screenTitle(title)
         #if !os(tvOS)
         .toolbar {
             if kind == .history, !store.history.isEmpty {
@@ -570,6 +708,16 @@ struct MangaLibraryView: View {
             }
         }
         #endif
+    }
+}
+
+extension MangaLibraryView {
+    var title: String {
+        switch kind {
+        case .favorites: L10n.text("Favorites")
+        case .history: L10n.text("Continue Reading")
+        case .bookmarks: L10n.text("Bookmarks")
+        }
     }
 }
 
@@ -630,7 +778,7 @@ private struct MangaSourceSwitch: View {
     var body: some View {
         Menu {
             Picker(L10n.text("Comic Sources"), selection: Binding(get: { store.currentSource?.key ?? "" }, set: { store.selectedSource = $0 })) {
-                ForEach(store.sources) { Text($0.name).tag($0.key) }
+                ForEach(store.sources) { Text(ContentText.display($0.name)).tag($0.key) }
             }
             .pickerStyle(.inline)
         } label: {

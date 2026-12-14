@@ -4,7 +4,7 @@ import Observation
 @MainActor @Observable public final class SearchModel {
     public var draft = ""
     public var selectedSource: String?
-    public var results: [SearchSourceResult] = []
+    public var results: [SearchSourceResult] = [] { didSet { revision &+= 1 } }
     public private(set) var activeSources: [SearchSourceActivity] = []
     /// Sources this search has yet to ask, in the order it asks them; each leaves the list as it starts.
     public private(set) var waitingSources: [Site] = []
@@ -27,7 +27,7 @@ import Observation
     /// every result, the source chips) and scrolling a long list stuttered (#910). Nothing has to redraw when it changes.
     @ObservationIgnored public var scrollID: String?
     /// Later result pages, in the order they arrived, so the grid only ever grows at its end.
-    public private(set) var batches: [SearchBatch] = []
+    public private(set) var batches: [SearchBatch] = [] { didSet { revision &+= 1 } }
     public private(set) var loadingMore = false
     /// The next page to ask each source for; `Int.max` once a source has no more.
     private var nextPage: [String: Int] = [:]
@@ -39,22 +39,70 @@ import Observation
     /// Changes only with a new search, unlike `generation`, which pausing also changes.
     private var runID = UUID()
     private static let sourceKey = "searchSource"
+    /// With this on, a chosen source is the whole search: the others are never asked (#3307).
+    public static let restrictsKey = "searchRestrictsToSource"
+    /// 按来源: the results as each source's own, under a row of source chips (`GlobalSearchView`); off, one card per work.
+    public static let bySourceKey = "searchBySource"
+    /// Exact titles only: results whose title is exactly the keyword (`SearchTitleGroups.isExact`), for sources
+    /// that answer a search with loosely related titles. Off (fuzzy) is every result, as before.
+    public static let exactKey = "searchExactTitles"
     /// When the current run began and how many sources were already done, for a time estimate.
     public private(set) var runStart: (date: Date, completed: Int)?
     private var generation = UUID()
     private(set) var task: Task<Void, Never>?
+    /// Sources that started and answers that came in since the page last changed. They are applied together, at most
+    /// `batchInterval` apart: each change redraws the whole search page (summary, every source chip, the results), and
+    /// a 200-source search changed it about 13 times a second, so scrolling while it ran stuttered (#3961).
+    @ObservationIgnored private var pendingStarts: [Site] = []
+    @ObservationIgnored private var pendingResults: [SearchSourceResult] = []
+    @ObservationIgnored private var batchTask: Task<Void, Never>?
+    static let batchInterval: Duration = .milliseconds(250)
+    /// While the viewer scrolls the results or the source chips, batches wait (`holdUpdates`), up to this long.
+    static let longestHold: Duration = .seconds(2)
+    @ObservationIgnored private var holders = Set<String>()
+
+    /// Holds batches back while `holder` (a scroll view) is scrolling, so the page under a moving finger doesn't
+    /// change; what came in meanwhile shows as soon as it stops, or after `longestHold`.
+    public func holdUpdates(_ hold: Bool, for holder: String) {
+        if hold { holders.insert(holder); return }
+        holders.remove(holder)
+        if holders.isEmpty, !pendingStarts.isEmpty || !pendingResults.isEmpty { applyPending() }
+    }
 
     private let http: HTTPClient
-    private struct Cached {
-        let results: [SearchSourceResult]
-        let created: Date
-        let cost: SearchPayloadBudget.Cost
-    }
-    private var cache: [String: Cached] = [:]
-    private var payloadBudget = SearchPayloadBudget()
+    /// Every answer streams to disk as it arrives (#4932): first pages, so searching the same words again within
+    /// five minutes answers from there, and the cards that no longer fit the memory window (`payloadBudget`).
+    private let store: SearchResultStore?
+    private let owner = UUID().uuidString
+    /// This search's run in `store`.
+    @ObservationIgnored private var storeRun: Int?
+    /// The cards kept in memory: about 1% of the device's memory (`SearchPayloadBudget.window`).
+    var payloadBudget = SearchPayloadBudget()
+    /// What this search may still put on disk.
+    @ObservationIgnored private var diskBudget = SearchPayloadBudget.disk
+    /// Sources whose cards wait on disk: from which page on, and how many. Their answers in `results` keep only the
+    /// page count; `videos(for:)` reads the cards back.
+    private var spilled: [String: (from: Int, count: Int)] = [:] { didSet { revision &+= 1 } }
+    /// The disk cards read last, so a chip opened again doesn't read them again.
+    @ObservationIgnored private var diskCards: [(source: String, videos: [Video])] = []
+    /// False once an answer of this search couldn't be written: then it can't answer a repeated search.
+    @ObservationIgnored private var persisted = true
     private var subscriptionID: String?
     /// Each source's position in `SourceStrategy` order, or the viewer's own; matches are listed in this order.
-    private var rank: [String: Int] = [:]
+    private var rank: [String: Int] = [:] { didSet { revision &+= 1 } }
+    /// Changes with `results`, `batches` and `rank`, so what is worked out from them is worked out once per change.
+    @ObservationIgnored private var revision = 0
+    /// The answers in source order and each source's videos, for `revision`. The search page reads them several
+    /// times per redraw, once per source chip too, and it redraws each time a source starts or answers: sorting
+    /// every answer each time kept the main thread busy for nearly half of a 200-source search, and scrolling
+    /// the results or the chips while it ran dropped frames (#3961).
+    @ObservationIgnored private var derivedCache: Derived?
+    private struct Derived {
+        let revision: Int
+        let matches: [SearchSourceResult]
+        let videos: [String: [Video]]
+        let videoCount: Int
+    }
     private var excluded: @MainActor (Site) -> Bool = { _ in false }
     /// The viewer's source order; while it is on, it replaces `SourceStrategy`'s.
     public var order: SourceOrder?
@@ -63,22 +111,55 @@ import Observation
     @ObservationIgnored public var onResult: (@MainActor (SearchSourceResult) -> Void)?
     /// Progress can advance without a retained answer when its payload does not fit.
     @ObservationIgnored public var onProgress: (@MainActor () -> Void)?
-    public init(http: HTTPClient = HTTPClient()) { self.http = http }
+    public init(http: HTTPClient = HTTPClient(), store: SearchResultStore? = .shared) { self.http = http; self.store = store }
+    deinit { store?.discard(owner: owner) }
 
     public var failures: [SearchSourceResult] { results.filter { $0.error != nil } }
-    public var matches: [SearchSourceResult] {
-        results.filter { $0.page?.videos.isEmpty == false }.enumerated().sorted { lhs, rhs in
+    public var matches: [SearchSourceResult] { derived.matches }
+    public var videoCount: Int { derived.videoCount }
+
+    /// A source's results so far: its first page, then each later page. Cards past the memory window are read
+    /// back from disk.
+    public func videos(for source: String) -> [Video] {
+        let place = spilled[source]
+        // All of a source spilled from its first page: nothing of it in memory, and no need to work out `derived`.
+        let memory = place?.from == 1 ? [] : derived.videos[source] ?? []
+        guard let place, let store, let storeRun else { return memory }
+        if let hit = diskCards.first(where: { $0.source == source }) { return memory + hit.videos }
+        let disk = store.videos(run: storeRun, source: source, from: place.from)
+        diskCards = [(source, disk)] + diskCards.prefix(2)
+        return memory + disk
+    }
+
+    /// How many results a source has, without reading cards from disk.
+    public func videoCount(for source: String) -> Int { (derived.videos[source]?.count ?? 0) + (spilled[source]?.count ?? 0) }
+
+    /// An answer with all its cards, read back from disk if they wait there: for the one source the page shows.
+    public func complete(_ result: SearchSourceResult) -> SearchSourceResult {
+        guard spilled[result.id] != nil else { return result }
+        return SearchSourceResult(site: result.site, page: CatalogPage(videos: videos(for: result.id), pageCount: result.page?.pageCount ?? 1), error: result.error)
+    }
+
+    private var derived: Derived {
+        // Read here so a view that asks for any of these is redrawn when they change: the cache itself isn't observed.
+        let results = results, batches = batches, rank = rank, spilled = spilled
+        if let derivedCache, derivedCache.revision == revision { return derivedCache }
+        let matches = results.filter { $0.page?.videos.isEmpty == false || spilled[$0.id] != nil }.enumerated().sorted { lhs, rhs in
             let left = rank[lhs.element.id] ?? .max, right = rank[rhs.element.id] ?? .max
             return left == right ? lhs.offset < rhs.offset : left < right
         }.map(\.element)
-    }
-    public var videoCount: Int { matches.reduce(0) { $0 + Set(videos(for: $1.id).map(\.id)).count } }
-
-    /// A source's results so far: its first page, then each later page.
-    public func videos(for source: String) -> [Video] {
-        var seen = Set<String>()
-        return ((results.first { $0.id == source }?.page?.videos ?? []) + batches.filter { $0.source == source }.flatMap(\.videos))
-            .filter { seen.insert($0.id).inserted }
+        var videos: [String: [Video]] = [:], seen: [String: Set<String>] = [:]
+        func add(_ list: [Video], to source: String) {
+            for video in list where seen[source, default: []].insert(video.id).inserted { videos[source, default: []].append(video) }
+        }
+        // The first answer per source counts, as `record` keeps it.
+        var firsts = Set<String>()
+        for result in results where firsts.insert(result.id).inserted { add(result.page?.videos ?? [], to: result.id) }
+        for batch in batches { add(batch.videos, to: batch.source) }
+        let value = Derived(revision: revision, matches: matches, videos: videos,
+                            videoCount: matches.reduce(0) { $0 + (videos[$1.id]?.count ?? 0) + (spilled[$1.id]?.count ?? 0) })
+        derivedCache = value
+        return value
     }
 
     /// Shows one source's results (nil: every source). The choice carries over to later searches.
@@ -133,12 +214,17 @@ import Observation
                 let fresh = answer.videos.filter { known.insert($0.id).inserted }
                 self.nextPage[result.id] = fresh.isEmpty ? Int.max : page + 1
                 if !fresh.isEmpty {
-                    guard self.payloadBudget.reserve(SearchPayloadBudget.cost(fresh)) else {
+                    let cost = SearchPayloadBudget.cost(fresh)
+                    // A source whose cards went to disk keeps adding there, so its pages stay in order.
+                    if self.spilled[result.id] == nil, self.reserveCards(cost) {
+                        self.batches.append(SearchBatch(source: result.id, page: page, videos: fresh))
+                    } else if self.spill(result.id, page: page, videos: fresh, cost: cost) {
+                        self.resultLimitMessage = SearchPayloadBudget.message
+                    } else {
                         self.nextPage[result.id] = .max
                         self.resultLimitMessage = SearchPayloadBudget.message
                         continue
                     }
-                    self.batches.append(SearchBatch(source: result.id, page: page, videos: fresh))
                 }
             }
             if self.runID == run, self.pageGeneration == pageToken {
@@ -155,11 +241,14 @@ import Observation
     private func clearPages() {
         cancelPages()
         batches = []; nextPage = [:]; pageFailures = [:]; loadingMore = false; runID = UUID()
-        payloadBudget = SearchPayloadBudget()
+        payloadBudget = SearchPayloadBudget(); diskBudget = .disk; spilled = [:]; diskCards = []; persisted = true
         resultLimitMessage = nil; omittedSources = []
     }
 
     public func stop() {
+        // What already came in counts: an answer isn't asked again for having waited for the next batch.
+        applyPending()
+        holders = []
         generation = UUID()
         task?.cancel(); task = nil
         activeSources = []; waitingSources = []
@@ -192,8 +281,25 @@ import Observation
         draft = ""; keyword = ""; results = []; completed = 0; total = 0; paused = []; asking = []
         selectedSource = nil; scrollID = nil; stopped = false
         clearPages()
-        cache = [:]; subscriptionID = nil
+        store?.discard(owner: owner); storeRun = nil; subscriptionID = nil
         excluded = { _ in false }
+    }
+
+    /// The sites a search asks: all that eligibility allows, or — with the chosen-source restriction on
+    /// (`restrictsKey`, #3307) — only the one the viewer chose, so the others are never asked at all.
+    private static func restricted(_ sites: [Site], to chosen: String?) -> [Site] {
+        guard UserDefaults.standard.bool(forKey: restrictsKey), let chosen else { return sites }
+        return sites.filter { $0.id == chosen }
+    }
+
+    /// The source chosen in an earlier search, for this one to show again. Only where the page shows that choice: with
+    /// the source chips (by source), or as the whole search (`restrictsKey`). By title has no chips, so a chip kept from
+    /// an earlier search, or from a build before By Title, narrowed the results to that one source with nothing on the
+    /// page to say so or undo it: hundreds of results counted, a few or none shown, or "Searching…" until that one
+    /// source answered (#5065, #5075, #5107).
+    static func carriedChoice(_ defaults: UserDefaults = .standard) -> String? {
+        guard defaults.bool(forKey: bySourceKey) || defaults.bool(forKey: restrictsKey) else { return nil }
+        return defaults.string(forKey: sourceKey)
     }
 
     public static func eligible(_ sites: [Site], jarURL: URL?, excluding hidden: (Site) -> Bool) -> [Site] {
@@ -219,32 +325,49 @@ import Observation
         let now = Date()
         paused = eligible.filter { SourceHealth.shared.paused($0, origin: config.origin, now: now) }
         let held = Set(paused.map(\.id))
-        let sites = eligible.filter { !held.contains($0.id) }
-        asking = Set(sites.map(\.key))
-        let preferred = UserDefaults.standard.string(forKey: Self.sourceKey)
+        var sites = eligible.filter { !held.contains($0.id) }
+        let preferred = Self.carriedChoice()
         selectedSource = sites.contains { $0.id == preferred } ? preferred : nil; scrollID = nil
+        // #3307: with the chosen-source restriction on, the chosen source is the whole search and the others are
+        // never asked, so a long list of them answers in the time of one. A chosen source that isn't in this
+        // subscription leaves every source in.
+        sites = Self.restricted(sites, to: selectedSource)
+        asking = Set(sites.map(\.key))
         rank = Dictionary(arrange(eligible, config: config, failing: failing(config)).enumerated().map { ($1.id, $0) }) { first, _ in first }
         total = sites.count
-        if let hit = cache[value], Date().timeIntervalSince(hit.created) < 300,
-           hit.results.count == total, Set(hit.results.map(\.id)) == asking {
-            results = hit.results
-            completed = results.count
-            for result in results { _ = payloadBudget.reserve(SearchPayloadBudget.cost(result)) }
+        // The same words within five minutes: the answers come from disk, through the same memory window.
+        if let store, let hit = store.reusable(owner: owner, keyword: value, identity: identity),
+           hit.answers.count == total, Set(hit.answers.map(\.source)) == asking {
+            let byID = Dictionary(sites.map { ($0.id, $0) }) { first, _ in first }
+            storeRun = hit.run; store.resume(owner: owner, run: hit.run)
+            for answer in hit.answers {
+                guard let site = byID[answer.source] else { continue }
+                let page = answer.error == nil ? CatalogPage(videos: store.videos(run: hit.run, source: answer.source), pageCount: answer.pageCount) : nil
+                if let kept = retain(SearchSourceResult(site: site, page: page, error: answer.error), persist: false) { results.append(kept) }
+                else { omittedSources.insert(answer.source) }
+            }
+            completed = results.count + omittedSources.count
             stopped = false
             return
         }
+        beginRun(value, identity: identity)
         run(sites, config: config)
     }
 
     public func resume(config: Subscription, retryFailures: Bool = false) {
-        guard !busy, !keyword.isEmpty, retryFailures || completed < total else { return }
+        guard !keyword.isEmpty, retryFailures || (!busy && completed < total) else { return }
+        // #3522: a search of many sources runs for minutes, and Retry was disabled all that time, so it looked broken.
+        // Retrying while sources are still answering stops this run; the next asks the failed sources and the rest.
+        let interrupted = busy
+        if interrupted { stop() }
         let finished = Set(results.map(\.id)).union(omittedSources)
         let failed = Set(failures.map(\.id))
         // A retry also asks the sources paused for failing: the viewer asked for them.
         let held = Set(paused.map(\.id))
-        let sites = Self.eligible(config.sites, jarURL: config.spiderURL, excluding: excluded).filter {
-            retryFailures ? failed.contains($0.id) || held.contains($0.id) : !finished.contains($0.id) && !held.contains($0.id)
-        }
+        let sites = Self.restricted(Self.eligible(config.sites, jarURL: config.spiderURL, excluding: excluded).filter {
+            retryFailures ? failed.contains($0.id) || held.contains($0.id) || (interrupted && !finished.contains($0.id))
+                : !finished.contains($0.id) && !held.contains($0.id)
+        }, to: selectedSource)
         if retryFailures {
             results.removeAll { failed.contains($0.id) }; completed = results.count + omittedSources.count
             rebuildPayloadBudget()
@@ -282,6 +405,7 @@ import Observation
                 await self.receive(result, token: token)
             }
             guard self.generation == token else { return }
+            self.applyPending()
             self.busy = false; self.task = nil; self.activeSources = []; self.waitingSources = []
             if self.completed == self.total {
                 self.cacheResults(keyword)
@@ -310,40 +434,114 @@ import Observation
         for batch in batches { _ = payloadBudget.reserve(SearchPayloadBudget.cost(batch.videos)) }
     }
 
-    func retain(_ result: SearchSourceResult) -> SearchSourceResult? {
-        let trimmed = SearchSourceResult(site: result.site, page: result.page.map(SearchPayloadBudget.trimmed), error: result.error)
-        if payloadBudget.reserve(SearchPayloadBudget.cost(trimmed)) { return trimmed }
+    /// The answer as this search keeps it: whole while it fits the memory window; past it, its cards go to disk and
+    /// the answer keeps only its page count (`spilled`); an answer too large even for a window of its own, or once
+    /// the disk allowance is used up too, is kept as a failure. `persist`: also streamed to disk, as every first
+    /// page is (not when it was read from there).
+    func retain(_ result: SearchSourceResult, persist: Bool = true) -> SearchSourceResult? {
+        var page = result.page.map(SearchPayloadBudget.trimmed)
+        if let videos = page?.videos {
+            // One card per id, as `videos(for:)` lists them: the counts of cards on disk are counted the same way.
+            var seen = Set<String>()
+            let unique = videos.filter { seen.insert($0.id).inserted }
+            if unique.count < videos.count { page = CatalogPage(videos: unique, pageCount: page?.pageCount ?? 1) }
+        }
+        let trimmed = SearchSourceResult(site: result.site, page: page, error: result.error)
+        let cost = SearchPayloadBudget.cost(trimmed)
+        if page?.videos.isEmpty ?? true ? payloadBudget.reserve(cost) : reserveCards(cost) {
+            if persist { write(trimmed, cost: cost) }
+            return trimmed
+        }
         resultLimitMessage = SearchPayloadBudget.message
+        if let page, !page.videos.isEmpty, cost.bytes <= payloadBudget.maximumBytes, cost.items <= payloadBudget.maximumItems {
+            let kept = SearchSourceResult(site: result.site, page: CatalogPage(videos: [], pageCount: page.pageCount), error: nil)
+            let keptCost = SearchPayloadBudget.cost(kept)
+            if storeRun != nil, payloadBudget.reserve(keptCost) {
+                if !persist || diskBudget.reserve(cost) {
+                    spilled[result.id] = (1, page.videos.count)
+                    if persist { write(trimmed, cost: cost) }
+                    return kept
+                }
+                payloadBudget.release(keptCost)
+            }
+        }
         // An error retains its Site too. It needs its own successful reservation; never smuggle an
         // oversized source configuration (or another result after the item cap) into the failure list.
         let failure = SearchSourceResult(site: result.site, page: nil, error: SearchPayloadBudget.message)
         return payloadBudget.reserve(SearchPayloadBudget.cost(failure)) ? failure : nil
     }
 
+    /// With a run on disk, cards leave room in the window for the entries of sources whose cards go there.
+    private func reserveCards(_ cost: SearchPayloadBudget.Cost) -> Bool {
+        storeRun == nil ? payloadBudget.reserve(cost) : payloadBudget.reserveCards(cost)
+    }
+
+    /// Starts this search's run on disk; the owner's runs a repeated search can no longer use are deleted.
+    func beginRun(_ keyword: String, identity: String) {
+        storeRun = store?.begin(owner: owner, keyword: keyword, identity: identity)
+    }
+
+    /// A search every source answered, all of it on disk, answers the same words again for five minutes.
     private func cacheResults(_ keyword: String) {
-        cache[keyword] = nil
-        guard resultLimitMessage == nil else { return }
-        let cost = results.reduce(SearchPayloadBudget.Cost(bytes: keyword.utf8.count + 32)) { $0 + SearchPayloadBudget.cost($1) }
-        guard cost.bytes <= 12 << 20, cost.items <= 12_000 else { return }
-        cache = cache.filter { Date().timeIntervalSince($0.value.created) < 300 }
-        while cache.count >= 6 || cache.values.reduce(cost.bytes, { $0 + $1.cost.bytes }) > 12 << 20 ||
-              cache.values.reduce(cost.items, { $0 + $1.cost.items }) > 12_000 {
-            guard let oldest = cache.min(by: { $0.value.created < $1.value.created })?.key else { break }
-            cache[oldest] = nil
-        }
-        cache[keyword] = Cached(results: results, created: Date(), cost: cost)
+        guard resultLimitMessage == nil, omittedSources.isEmpty, persisted, let storeRun else { return }
+        store?.finish(run: storeRun)
+    }
+
+    /// Streams a first page (or an error) to disk, in the order answers arrive.
+    private func write(_ result: SearchSourceResult, cost: SearchPayloadBudget.Cost) {
+        guard let store, let storeRun else { return }
+        // Cards already in memory count against the disk allowance too; past it the search is no longer whole there.
+        guard spilled[result.id] != nil || diskBudget.reserve(cost) else { persisted = false; return }
+        store.append(run: storeRun, source: result.id, page: 1, videos: result.page?.videos ?? [],
+                     answer: (completed, result.error, result.page?.pageCount ?? 1))
+    }
+
+    /// Puts a later page of a source on disk instead of in memory; false when the disk allowance is used up.
+    private func spill(_ source: String, page: Int, videos: [Video], cost: SearchPayloadBudget.Cost) -> Bool {
+        guard let store, let storeRun, diskBudget.reserve(cost) else { return false }
+        store.append(run: storeRun, source: source, page: page, videos: videos)
+        let place = spilled[source]
+        spilled[source] = (place?.from ?? page, (place?.count ?? 0) + videos.count)
+        diskCards.removeAll { $0.source == source }
+        return true
     }
 
     private func started(_ site: Site, token: UUID) {
         guard generation == token else { return }
-        guard !activeSources.contains(where: { $0.id == site.id }), !results.contains(where: { $0.id == site.id }) else { return }
-        activeSources.append(SearchSourceActivity(site: site, started: Date()))
-        waitingSources.removeAll { $0.id == site.id }
+        pendingStarts.append(site)
+        applySoon()
     }
 
     private func receive(_ result: SearchSourceResult, token: UUID) {
         guard generation == token else { return }
-        record(result)
+        pendingResults.append(result)
+        applySoon()
+    }
+
+    private func applySoon() {
+        guard batchTask == nil else { return }
+        batchTask = Task { [weak self] in
+            let start = ContinuousClock.now
+            repeat {
+                try? await Task.sleep(for: Self.batchInterval)
+                guard !Task.isCancelled else { return }
+            } while self?.holders.isEmpty == false && ContinuousClock.now - start < Self.longestHold
+            self?.applyPending()
+        }
+    }
+
+    /// The starts, then the answers, that came in since the last batch.
+    private func applyPending() {
+        batchTask?.cancel(); batchTask = nil
+        let starts = pendingStarts, answers = pendingResults
+        pendingStarts = []; pendingResults = []
+        for site in starts where !activeSources.contains(where: { $0.id == site.id }) && !results.contains(where: { $0.id == site.id }) {
+            activeSources.append(SearchSourceActivity(site: site, started: Date()))
+            waitingSources.removeAll { $0.id == site.id }
+        }
+        // An answer can end the search (`onProgress`): the rest of the batch then belongs to the search that ended.
+        let token = generation
+        for answer in answers where generation == token { record(answer) }
     }
 
     /// First answer wins within a run, including callbacks from a resumed source. Retrying failures
@@ -356,7 +554,8 @@ import Observation
         completed += 1
         if let result = retain(result) {
             results.append(result)
-            onResult?(result)
+            // A page that reads each answer once gets all of it, even when its cards wait on disk.
+            onResult?(complete(result))
         } else {
             omittedSources.insert(result.id)
         }

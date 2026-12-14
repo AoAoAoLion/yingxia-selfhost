@@ -9,6 +9,9 @@ import Foundation
 public enum TMDBMatch {
     /// Settings › Look Up on TMDB.
     public static let key = "tmdbLookups"
+    /// Settings › Keep the Source's Own Intro (#3381): the matched source's synopsis leads, TMDB's overview follows.
+    public static let introKey = "tmdbKeepSourceIntro"
+    public static var keepsSourceIntro: Bool { UserDefaults.standard.bool(forKey: introKey) }
     public static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
     static let endpoint = URL(string: "https://yingxia-tmdb.getmegaportal.com/v1/")!
 
@@ -26,6 +29,7 @@ public enum TMDBMatch {
         case "zh-Hans": "zh-CN"
         case "zh-Hant": "zh-TW"
         case "ja": "ja-JP"
+        case "ko": "ko-KR"
         default: "en-US"
         }
     }
@@ -44,7 +48,7 @@ public enum TMDBMatch {
 
         /// From the details (`video`) and, for what details often leave out, the list's card.
         public init(video: Video, listVideo: Video? = nil, source: SourceRef? = nil, language: String = TMDBMatch.language) {
-            title = video.name
+            title = TMDBMatch.lookupTitle(video.name)
             year = video.year ?? listVideo?.year
             remarks = video.remarks.isEmpty ? listVideo?.remarks ?? "" : video.remarks
             synopsis = String(video.synopsis.prefix(600))
@@ -58,15 +62,35 @@ public enum TMDBMatch {
         }
     }
 
+    /// The title a lookup is of: the source's name with its bracketed notes gone ("（臻彩）", "[国语]", "【4K】") — they say
+    /// nothing about which TMDB work it is, and a name like "青春共体（臻彩）" read as a different title than "青春共体",
+    /// so the poster wall and TMDB's artwork never came (#5397). The season a title names stays: the Worker matches
+    /// the series, and its answer says which season this is.
+    /// Only when a title is left without them: a name that is all notes ("【两京十五日】"), or a file name whose title is
+    /// the bracketed part ("[4.8GB]E13.mp4【两京十五日】"), is looked up whole, as before.
+    static func lookupTitle(_ name: String) -> String {
+        let core = name.replacingOccurrences(of: #"[\[【(（][^\]】)）]*[\]】)）]"#, with: " ", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " -_·:：,，.。|/"))
+        // What is left names a work when it has a letter outside ASCII (青春共体) or three ASCII ones (The Body), a
+        // video file's extension aside: "E13.mp4", "4K" or "S01E01" alone name none.
+        let stem = core.replacingOccurrences(of: #"\.(mp4|mkv|avi|ts|mov|flv|rmvb|m4v|wmv|webm|iso)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+        let letters = stem.unicodeScalars.filter(CharacterSet.letters.contains)
+        let namesAWork = letters.contains { !$0.isASCII } || letters.count >= 3
+        return namesAWork ? core : name
+    }
+
     /// Sources whose videos aren't on TMDB: the recommended sources that say so (`yingxia.tmdb` false: short dramas,
-    /// uploads), and music sources. Each subscription picks its own keys, so a music source is known by its spider
-    /// (csp_MusicGuard); never by its name, which would skip video sources that happen to use such a word.
+    /// uploads), and music, audiobook and radio sources. Each subscription picks its own keys, so such a source is known by
+    /// its spider (csp_MusicGuard, csp_Tingshu275Guard); never by its name, which would skip video sources that happen to
+    /// use such a word. An audiobook's novel was matched to a same-named anime or drama (#1240).
     public static func skipsSource(key: String, api: String) -> Bool {
         skipsSource(recommended: CloudSources.site(where: { $0.key == key }), api: api)
     }
     static func skipsSource(recommended site: Site?, api: String) -> Bool {
         if let site, case .bool(false)? = site.yingxia["tmdb"] { return true }
-        return api.localizedCaseInsensitiveContains("music")
+        if api.localizedCaseInsensitiveContains("music") { return true }
+        return AudioSources.audioClasses.contains { api.localizedCaseInsensitiveContains($0) }
     }
 
     /// Labels a source puts on AI-generated videos and short dramas, which aren't on TMDB: in the category
@@ -222,6 +246,8 @@ public enum TMDBMatch {
         /// Every other name TMDB lists for the work, for matching sources that list it under one of them (#2608).
         /// Absent in details saved before it was added. A `var`: a `let` with a default value is never decoded.
         public var otherNames: [String]? = nil
+        /// Other sites' scores (IMDb, Trakt, Rotten Tomatoes…), when the Worker has them. Absent in older caches.
+        public var ratings: ExternalRatings? = nil
     }
 
     public struct Match: Codable, Hashable, Sendable {
@@ -354,6 +380,13 @@ public extension TMDBMatch.Details {
         let numbered = numbers.compactMap { $0 }
         // Most names carry a number, and different ones: go by them. Otherwise go by position.
         let useNumbers = numbered.count * 10 >= names.count * 6 && Set(numbered).count * 10 >= numbered.count * 8
+        // Unless two names say they are the same episode (2026-11-19 第6期上 and 第6期下): the list then holds parts or
+        // cuts of episodes, not TMDB's episodes one by one, and its order lines up with none of them. Going by position
+        // gave the parts other episodes' pictures, names and lengths (#1577).
+        if !useNumbers {
+            let stated = names.compactMap(TMDBMatch.statedEpisodeNumber)
+            if Set(stated).count < stated.count { return names.map { _ in nil } }
+        }
         // Seasons before this one, for numbers that run on across seasons.
         let before = seasons.filter { $0.number >= 1 && $0.number < season.number }.reduce(0) { $0 + $1.episodeCount }
         let count = season.episodes.count
@@ -371,32 +404,59 @@ public extension TMDBMatch.Details {
 }
 
 extension TMDBMatch {
-    /// The episode number in a source's episode name: after S01E, EP, E or 第, else the first number that isn't a year
-    /// or a resolution (1080P, 4K). nil when there is none.
+    /// The episode number in a source's episode name: after S01E, EP, E or 第, else the first number that isn't a year,
+    /// a resolution (1080P, 4K), part of a word (mp4, H264, HDR10) or a frame rate (60FPS). nil when there is none.
     public static func episodeNumber(_ name: String) -> Int? {
-        var text = Substring(name)
-        // A leading size tag: "[1.18GB] S01E41.mkv".
-        if text.hasPrefix("["), let end = text.firstIndex(of: "]") { text = text[text.index(after: end)...] }
-        // Only whole runs of one to four digits: a date (20251220期) or a size (1.18) is not an episode.
-        func number(_ digits: Substring) -> Int? { digits.count <= 4 ? Int(digits) : nil }
-        if let match = text.firstMatch(of: /[Ss]\d{1,2}\s*[Ee][Pp]?\s*(\d+)/) { return number(match.1) }
-        if let match = text.firstMatch(of: /(?:第|[Ee][Pp]?\s*)(\d+)/) { return number(match.1) }
+        let text = withoutSizeTag(name)
+        if let stated = stated(in: text) { return stated.value }
         for match in text.matches(of: /\d+(?:\.\d+)?/) {
             let digits = text[match.range]
-            guard !digits.contains("."), let value = number(digits) else { continue }
+            guard !digits.contains("."), let value = wholeNumber(digits) else { continue }
             let after = text[match.range.upperBound...].first.map { String($0).lowercased() } ?? ""
             if after == "p" || after == "k" { continue }
+            // An extension, codec or frame rate is no episode: an episode tile showed "4K.mp4" as 04 and
+            // "4KHQHDR60FPS" as 60 (#4096).
+            if let before = text[..<match.range.lowerBound].last, before.isASCII, before.isLetter { continue }
+            if text[match.range.upperBound...].prefix(3).lowercased() == "fps" { continue }
             if digits.count == 4, (1900...2100).contains(value) { continue }
             return value
         }
         return nil
     }
+
+    /// The episode number a name gives after S01E, EP, E or 第 (第6期上, E06), not one that only happens to be in it.
+    static func statedEpisodeNumber(_ name: String) -> Int? {
+        stated(in: withoutSizeTag(name))?.value
+    }
+
+    /// A leading size tag dropped: "[1.18GB] S01E41.mkv".
+    private static func withoutSizeTag(_ name: String) -> Substring {
+        var text = Substring(name)
+        if text.hasPrefix("["), let end = text.firstIndex(of: "]") { text = text[text.index(after: end)...] }
+        return text
+    }
+
+    /// The number after S01E, EP, E or 第, when the name has that mark; `value` is nil when what follows is no
+    /// episode (第20251220期).
+    private static func stated(in text: Substring) -> Stated? {
+        if let match = text.firstMatch(of: /[Ss]\d{1,2}\s*[Ee][Pp]?\s*(\d+)/) { return Stated(value: wholeNumber(match.1)) }
+        if let match = text.firstMatch(of: /(?:第|[Ee][Pp]?\s*)(\d+)/) { return Stated(value: wholeNumber(match.1)) }
+        return nil
+    }
+    private struct Stated { let value: Int? }
+
+    /// Only whole runs of one to four digits: a date (20251220期) or a size (1.18) is not an episode.
+    private static func wholeNumber(_ digits: Substring) -> Int? { digits.count <= 4 ? Int(digits) : nil }
 }
 
 // MARK: Cache
 
 /// Answers on this device by source and video, so a page opened again shows its details at once (a few days, then the
 /// Worker is asked again), and the work the viewer chose for a video, kept until they change it.
+///
+/// The answers are rows of the lookups database in Caches (`LookupDatabase`), read one at a time: opening a title page
+/// no longer decodes every kept answer with its details (up to 600) and writes them all back. The viewer's choices are
+/// their own data: rows of the main profile's `UserDatabase`, copied once from `tmdb-choices.json`.
 public actor TMDBMatchStore {
     public static let shared = TMDBMatchStore()
 
@@ -406,55 +466,68 @@ public actor TMDBMatchStore {
         case none
     }
 
-    struct Entry: Codable {
+    struct Entry {
         let answer: TMDBMatch.Answer
         let saved: Date
     }
 
-    private let cacheURL: URL
+    private let opener: @Sendable () -> Database?
+    /// Opened on first use, off the caller's thread.
+    private lazy var database: Database? = opener()
     private let choicesURL: URL
-    private var entries: [String: Entry]?
     private var choices: [String: Choice]?
-    private static let limit = 600
+    private let choicesOpener: @Sendable () -> Database?
+    /// Where the choices are kept once they are read from it; nil keeps them in `choicesURL`.
+    private var choicesDatabase: Database?
+    static let limit = 600
 
-    init(cacheURL: URL? = nil, choicesURL: URL? = nil) {
-        let fileManager = FileManager.default
-        self.cacheURL = cacheURL ?? fileManager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "tmdb-matches.json")
-        self.choicesURL = choicesURL ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "tmdb-choices.json")
+    /// `database`: where answers are kept (nil keeps none). `choicesURL`: the JSON file the viewer's choices were kept in
+    /// (build 82 and earlier), copied once into `choicesDatabase` and left as it is; they are saved there again when
+    /// that can't be opened. Without `choicesURL` the app's own file and the main profile's `UserDatabase`; with one
+    /// and no `choicesDatabase`, only the file.
+    init(database: @escaping @autoclosure @Sendable () -> Database? = LookupDatabase.shared, choicesURL: URL? = nil,
+         choicesDatabase: (@Sendable () -> Database?)? = nil) {
+        opener = database
+        self.choicesURL = choicesURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "tmdb-choices.json")
+        if let choicesDatabase {
+            choicesOpener = choicesDatabase
+        } else if choicesURL == nil {
+            choicesOpener = { UserDatabase.open(UserDatabase.mainURL) }
+        } else {
+            choicesOpener = { nil }
+        }
     }
 
     public static func key(source: String, video: String) -> String { "\(source)|\(video)" }
 
     public func answer(for key: String, now: Date = Date()) -> TMDBMatch.Answer? {
-        guard let entry = loadEntries()[key] else { return nil }
+        guard let entry = entry(key) else { return nil }
         // A match stands a week; "not found" and an open choice are asked again the next day.
         let keep: TimeInterval = entry.answer.status == .matched ? 7 * 86400 : 86400
         return now.timeIntervalSince(entry.saved) < keep ? entry.answer : nil
     }
 
     /// The last answer kept for the video, however old: a downloaded video shows its match offline too (#653).
-    public func kept(for key: String) -> TMDBMatch.Answer? { loadEntries()[key]?.answer }
+    public func kept(for key: String) -> TMDBMatch.Answer? { entry(key)?.answer }
 
+    /// Keeps the answer; past `limit` answers, the oldest saved go.
     public func save(_ answer: TMDBMatch.Answer, for key: String, now: Date = Date()) {
-        var entries = loadEntries()
-        entries[key] = Entry(answer: answer, saved: now)
-        if entries.count > Self.limit {
-            for old in entries.sorted(by: { $0.value.saved < $1.value.saved }).prefix(entries.count - Self.limit) { entries[old.key] = nil }
+        database?.writeLater { db in
+            try db.execute("INSERT OR REPLACE INTO tmdb_matches(key, saved, answer) VALUES (?, ?, ?)",
+                           [.text(key), .real(now.timeIntervalSince1970), .blob(try JSONEncoder().encode(answer))])
+            try LookupDatabase.cap("tmdb_matches", by: "saved", to: Self.limit, db)
         }
-        self.entries = entries
-        write(entries, to: cacheURL)
     }
 
     /// A kept match with newer details (a series' new episodes). It keeps when it was saved: the match still expires.
     public func update(_ details: TMDBMatch.Details, for key: String) -> TMDBMatch.Answer? {
-        var entries = loadEntries()
-        guard let entry = entries[key], entry.answer.status == .matched else { return nil }
+        guard let entry = entry(key), entry.answer.status == .matched else { return nil }
         let old = entry.answer
         let answer = TMDBMatch.Answer(status: old.status, match: old.match, season: old.season, numbering: old.numbering,
                                       unmatched: old.unmatched, candidates: old.candidates, details: details)
-        entries[key] = Entry(answer: answer, saved: entry.saved)
-        self.entries = entries
-        write(entries, to: cacheURL)
+        database?.writeLater { db in
+            try db.execute("UPDATE tmdb_matches SET answer = ? WHERE key = ?", [.blob(try JSONEncoder().encode(answer)), .text(key)])
+        }
         return answer
     }
 
@@ -464,25 +537,52 @@ public actor TMDBMatchStore {
         var choices = loadChoices()
         choices[key] = choice
         self.choices = choices
-        write(choices, to: choicesURL)
+        if let choicesDatabase {
+            let data = choice.flatMap { try? JSONEncoder().encode($0) }
+            choicesDatabase.writeLater { db in
+                if let data {
+                    try db.execute("INSERT OR REPLACE INTO tmdb_choices(key, choice) VALUES (?, ?)", [.text(key), .blob(data)])
+                } else {
+                    try db.execute("DELETE FROM tmdb_choices WHERE key = ?", [.text(key)])
+                }
+            }
+            return
+        }
+        try? FileManager.default.createDirectory(at: choicesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(choices).write(to: choicesURL, options: .atomic)
     }
 
-    private func loadEntries() -> [String: Entry] {
-        if let entries { return entries }
-        let value = (try? Data(contentsOf: cacheURL)).flatMap { try? JSONDecoder().decode([String: Entry].self, from: $0) } ?? [:]
-        entries = value
-        return value
+    private func entry(_ key: String) -> Entry? {
+        guard let row = try? database?.read({ db in
+            try db.query("SELECT saved, answer FROM tmdb_matches WHERE key = ?", [.text(key)]) { ($0.double(0), $0.data(1)) }.first
+        }), let data = row.1, let answer = try? JSONDecoder().decode(TMDBMatch.Answer.self, from: data) else { return nil }
+        return Entry(answer: answer, saved: Date(timeIntervalSince1970: row.0))
     }
 
     private func loadChoices() -> [String: Choice] {
         if let choices { return choices }
-        let value = (try? Data(contentsOf: choicesURL)).flatMap { try? JSONDecoder().decode([String: Choice].self, from: $0) } ?? [:]
+        let file = (try? Data(contentsOf: choicesURL)).flatMap { try? JSONDecoder().decode([String: Choice].self, from: $0) }
+        if let database = choicesOpener(), let rows = try? database.write({ db in
+            try UserDatabase.importOnce("tmdbChoices", db) {
+                for (key, choice) in file ?? [:] {
+                    try db.execute("INSERT OR REPLACE INTO tmdb_choices(key, choice) VALUES (?, ?)", [.text(key), .blob(try JSONEncoder().encode(choice))])
+                }
+            }
+            return try db.query("SELECT key, choice FROM tmdb_choices") { ($0.string(0), $0.data(1)) }
+        }) {
+            choicesDatabase = database
+            var value: [String: Choice] = [:]
+            for (key, data) in rows {
+                if let key, let data, let choice = try? JSONDecoder().decode(Choice.self, from: data) { value[key] = choice }
+            }
+            choices = value
+            return value
+        }
+        let value = file ?? [:]
         choices = value
         return value
     }
 
-    private func write<T: Encodable>(_ value: T, to url: URL) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(value).write(to: url, options: .atomic)
-    }
+    /// How many answers are kept, for tests.
+    func count() -> Int { (try? database?.read { try $0.scalar("SELECT count(*) FROM tmdb_matches") ?? 0 }) ?? 0 }
 }
