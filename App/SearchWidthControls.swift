@@ -88,6 +88,7 @@ private extension SearchWidths.Lane {
 /// The row in Sources to Search's left column that opens Simultaneous Searches. Under its title: "Default", or each
 /// runtime set otherwise with its width.
 struct SearchWidthTVEntry: View {
+    init(open: @escaping () -> Void) { self.open = open }
     private var values = SearchWidthValues()
     let open: () -> Void
 
@@ -120,6 +121,10 @@ struct SearchWidthTVEntry: View {
 
 /// Simultaneous Searches: one row per runtime with its width, as a page of Settings. Selecting one opens its choices.
 struct SearchWidthTVLanes: View {
+    init(returning: SearchWidths.Lane?, choose: @escaping (SearchWidths.Lane) -> Void) {
+        self.returning = returning
+        self.choose = choose
+    }
     private var values = SearchWidthValues()
     /// The row focused on arrival: the runtime whose choices were just closed, else the first.
     var returning: SearchWidths.Lane?
@@ -160,6 +165,10 @@ struct SearchWidthTVLanes: View {
 /// One runtime's widths, as a Settings choice list: a tick on the current one, "(Default)" beside the default. Picking
 /// one sets it and goes back to the runtimes.
 struct SearchWidthTVChoices: View {
+    init(lane: SearchWidths.Lane, done: @escaping () -> Void) {
+        self.lane = lane
+        self.done = done
+    }
     private var values = SearchWidthValues()
     let lane: SearchWidths.Lane
     let done: () -> Void
