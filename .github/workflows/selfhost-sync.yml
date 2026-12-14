@@ -16,27 +16,16 @@ permissions:
 
 jobs:
   preflight:
-    name: Require a private repository and sync settings
+    name: Test local packaging tools
     runs-on: ubuntu-24.04
     steps:
-      - name: Reject public repositories
-        env:
-          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
-        run: |
-          if [ "$REPOSITORY_PRIVATE" != true ]; then
-            echo 'Refusing to build a sync-enabled IPA in a public repository.' >&2
-            exit 1
-          fi
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Test IPA configuration and packaging
         run: python3 -m unittest discover -s ci -p 'test_configure_selfhost_ipa.py' -v
-      - name: Validate sync configuration without logging it
-        env:
-          SYNC_SERVER: ${{ secrets.SYNC_SERVER || vars.SYNC_SERVER }}
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: python3 Scripts/configure-selfhost-ipa.py --check-config
+
 
   harness:
     name: Test ServerSyncStore against a fake server
@@ -58,7 +47,7 @@ jobs:
   unsigned-app:
     name: Build the ${{ matrix.platform }} app (unsigned artifact)
     needs: preflight
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -74,6 +63,8 @@ jobs:
       - name: Check toolchain and prepare ephemeral runner dependencies
         shell: bash
         run: |
+          newest=$(python3 -c 'import glob,re;print(max(glob.glob("/Applications/Xcode_[0-9]*.app"),key=lambda p:tuple(map(int,re.findall(r"[0-9]+",p)))))')
+          sudo xcode-select -s "$newest"
           xcodebuild -version
           swift --version
           xcrun --sdk iphoneos --show-sdk-version
@@ -109,18 +100,17 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           USE_PACKAGED_RUNTIMES: '1'
         run: Scripts/build-self.sh "$PLATFORM"
-      - name: Configure and package the private IPA
+      - name: Package unconfigured IPA for local personalization
         env:
           PLATFORM: ${{ matrix.platform }}
-          SYNC_SERVER: ${{ secrets.SYNC_SERVER || vars.SYNC_SERVER }}
-          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+
         shell: bash
         run: |
           APP=$(find "build/self-$PLATFORM/Build/Products" -maxdepth 2 -name '*.app' -print -quit)
           test -n "$APP"
           mkdir -p package/Payload
           cp -R "$APP" package/Payload/
-          python3 Scripts/configure-selfhost-ipa.py --app "package/Payload/${APP##*/}" --platform "$PLATFORM"
+          python3 -c 'import plistlib,glob; p=plistlib.load(open(glob.glob("package/Payload/*.app/Info.plist")[0],"rb")); assert not p.get("YingxiaSyncToken") and not p.get("YingxiaSyncServer")'
           IPA="Yingxia-selfhost-1.8.51-90-$PLATFORM-unsigned.ipa"
           (cd package && zip -qry "../$IPA" Payload)
           unzip -tq "$IPA" >/dev/null
