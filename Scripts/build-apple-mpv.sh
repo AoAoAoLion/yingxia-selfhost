@@ -43,8 +43,12 @@ PLACEBO_VERSION=7.360.1
 PLACEBO_COMMIT=cee9b076f2c63104ccfd497fa79c39a867293ec4
 fetch() { # url tag commit dir
   if [ ! -f "$4/meson.build" ]; then
-    rm -rf "$4.download"
-    git -c advice.detachedHead=false clone --quiet --depth 1 --recurse-submodules --shallow-submodules --branch "$2" "$1" "$4.download"
+    for attempt in 1 2 3 4 5; do
+      rm -rf "$4.download"
+      if git -c advice.detachedHead=false clone --quiet --depth 1 --recurse-submodules --shallow-submodules --branch "$2" "$1" "$4.download"; then break; fi
+      if [ "$attempt" = 5 ]; then return 1; fi
+      sleep $((attempt * 12))
+    done
     test "$(git -C "$4.download" rev-parse HEAD)" = "$3"
     rm -rf "$4"; mv "$4.download" "$4"
   fi
