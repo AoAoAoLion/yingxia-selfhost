@@ -231,6 +231,20 @@ struct DiscoverBackdrop: View {
         if to < 1 { stops.append(.init(color: color, location: 1)) }
         return stops
     }
+    private func scrollingCover(_ paint: DiscoverPaint, artWidth: CGFloat, height: CGFloat, fitted: Bool) -> some View {
+        let stretch: CGFloat = max(0, -scrollY) / max(fitted ? height : heroHeight, 1)
+        let zoom: CGFloat = (fitted ? 1.0 : 1.2) + stretch
+        let anchor: UnitPoint = fitted ? .top : .center
+        let shift: CGFloat = -0.78 * (fitted ? max(0, scrollY) : scrollY)
+        let distance: CGFloat = max(0, scrollY - heroHeight * 0.45)
+        let alpha: Double = Double(max(0, 1 - distance / (heroHeight * 0.55)))
+        let artwork = Image(decorative: paint.image, scale: 1).resizable().scaledToFill()
+            .frame(width: artWidth, height: height)
+        let moved = artwork.scaleEffect(zoom, anchor: anchor).offset(y: shift)
+            .opacity(alpha).opacity(videoReady ? 0.0 : 1.0)
+        let clipped = moved.frame(width: artWidth, height: heroHeight, alignment: .top).clipped()
+        return clipped.overlay(coverFade(paint.color, height: height, fitted: fitted))
+    }
     private func coverFade(_ color: Color, height: CGFloat, fitted: Bool) -> LinearGradient {
         let stops: [Gradient.Stop]
         if fitted {
@@ -319,19 +333,7 @@ struct DiscoverBackdrop: View {
                 // The page's width for layout, the whole bleed for the art: in an overlay, so the wider art doesn't
                 // widen the page under the side bars.
                 Color.clear.frame(width: width, height: heroHeight).overlay(alignment: .top) {
-                    Image(decorative: paint.image, scale: 1).resizable().scaledToFill()
-                        .frame(width: artWidth, height: pictureHeight)
-                        // Fitting the width, pulling down stretches it from its top edge, which stays put.
-                        .scaleEffect(fitsWidth ? 1 + max(0, -scrollY) / max(pictureHeight, 1) : 1.2 + max(0, -scrollY) / max(heroHeight, 1),
-                                     anchor: fitsWidth ? .top : .center)
-                        .offset(y: fitsWidth ? -max(0, scrollY) * 0.78 : -scrollY * 0.78)
-                        .opacity(max(0, 1 - max(0, scrollY - heroHeight * 0.45) / (heroHeight * 0.55)))
-                        .opacity(videoReady ? 0 : 1)
-                        .frame(width: artWidth, height: heroHeight, alignment: .top).clipped()
-                        // The foot fades into the colour under it. Drawn over in that colour, not masked: a mask over art
-                        // that moves with the scroll was rendered offscreen again on every frame (#3412). The same
-                        // picture: the art shows through the gradient as it did through the mask.
-                        .overlay(coverFade(paint.color, height: pictureHeight, fitted: fitsWidth))
+                    scrollingCover(paint, artWidth: artWidth, height: pictureHeight, fitted: fitsWidth)
                 }
                 }
             }
